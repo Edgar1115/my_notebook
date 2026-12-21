@@ -1,0 +1,524 @@
+import AppKit
+import DeskTodoCore
+
+/// Scroll view that accepts the first click in an inactive panel.
+final class TodoScrollView: NSScrollView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// The whole card: draws the paper background, masthead, footer and resize
+/// grip, and hosts the input strip, scroll view and small icon buttons.
+final class RootView: NSView, NSTextFieldDelegate {
+    static let cornerRadius: CGFloat = 22
+
+    private enum Metrics {
+        static let headerHeight: CGFloat = 102
+        static let horizontalInset: CGFloat = 16
+        static let inputTop: CGFloat = 112
+        static let inputHeight: CGFloat = 46
+        static let inputToScroll: CGFloat = 8
+        static let footerHeight: CGFloat = 42
+    }
+
+    private let store: TodoStore
+
+    var pinned: Bool = false {
+        didSet {
+            if oldValue != pinned { updatePinButton() }
+        }
+    }
+    var onTogglePin: (() -> Void)?
+    var onHide: (() -> Void)?
+    var onFrameSettled: (() -> Void)?
+
+    private let pinButton: IconButton
+    private let closeButton: IconButton
+    private let inputContainer = InputContainerView()
+    private let scrollView = TodoScrollView()
+    private let listView = ListView()
+
+    private var lastListWidth: CGFloat = -1
+    private var lastListViewportHeight: CGFloat = -1
+    private var resizeGripRect: NSRect = .zero
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+
+    init(frame: NSRect, store: TodoStore) {
+        self.store = store
+        self.pinButton = IconButton(
+            symbol: "pin.fill",
+            symbolSize: 12.5,
+            symbolWeight: .semibold,
+            normalTint: Palette.accent,
+            hoverTint: Palette.accent,
+            hoverBackground: Palette.accent.withAlphaComponent(0.10),
+            pressedBackground: Palette.accent.withAlphaComponent(0.16),
+            label: "取消置顶"
+        )
+        self.closeButton = IconButton(
+            symbol: "xmark",
+            symbolSize: 10.5,
+            symbolWeight: .bold,
+            normalTint: Palette.inkTertiary,
+            hoverTint: Palette.ink,
+            hoverBackground: Palette.ink.withAlphaComponent(0.07),
+            pressedBackground: Palette.ink.withAlphaComponent(0.12),
+            label: "隐藏到菜单栏"
+        )
+        super.init(frame: frame)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    // MARK: - Setup
+
+    private func setup() {
+        wantsLayer = true
+        layer?.cornerRadius = Self.cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        layer?.backgroundColor = Palette.paper.cgColor
+
+        pinButton.target = self
+        pinButton.action = #selector(pinPressed)
+        addSubview(pinButton)
+
+        closeButton.target = self
+        closeButton.action = #selector(closePressed)
+        addSubview(closeButton)
+
+        inputContainer.onClick = { [weak self] in self?.focusInput() }
+        inputContainer.textField.delegate = self
+        addSubview(inputContainer)
+
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.horizontalScrollElasticity = .none
+        scrollView.verticalScrollElasticity = .automatic
+        scrollView.contentView.drawsBackground = false
+        scrollView.documentView = listView
+        addSubview(scrollView)
+
+        listView.onToggle = { [weak self] id in self?.store.toggle(id: id) }
+        listView.onDelete = { [weak self] id in self?.store.delete(id: id) }
+        listView.onCommitEdit = { [weak self] id, title in self?.store.updateTitle(id: id, title: title) }
+        listView.onClearCompleted = { [weak self] in self?.store.clearCompleted() }
+
+        updatePinButton()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(dayChanged(_:)),
+            name: .NSCalendarDayChanged,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(dayChanged(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // MARK: - Debug / snapshot hooks
+
+    var debugInputField: InputTextField { inputContainer.textField }
+    var debugPinButton: NSButton { pinButton }
+    var debugCloseButton: NSButton { closeButton }
+    var debugList: ListView { listView }
+
+    func debugHoverFirstRow() {
+        listView.debugSetFirstRowHovered()
+    }
+
+    func debugEditFirstRow() {
+        listView.debugBeginEditingFirstRow()
+    }
+
+    // MARK: - Layout
+
+    override func layout() {
+        super.layout()
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 0, height > 0 else { return }
+
+        closeButton.frame = NSRect(x: width - 16 - 28, y: 12, width: 28, height: 28)
+        pinButton.frame = NSRect(x: width - 16 - 28 - 30, y: 12, width: 28, height: 28)
+
+        inputContainer.frame = NSRect(
+            x: Metrics.horizontalInset,
+            y: Metrics.inputTop,
+            width: width - Metrics.horizontalInset * 2,
+            height: Metrics.inputHeight
+        )
+
+        let scrollTop = Metrics.inputTop + Metrics.inputHeight + Metrics.inputToScroll
+        let footerTop = height - Metrics.footerHeight
+        scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: max(0, footerTop - scrollTop))
+        resizeGripRect = NSRect(x: width - 28, y: height - 28, width: 28, height: 28)
+
+        refreshListIfNeeded(force: false)
+    }
+
+    /// Rebuilds the visible list for the current data. Called after every store
+    /// mutation and after the window changes size.
+    func reloadAll() {
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        refreshListIfNeeded(force: true)
+        needsDisplay = true
+    }
+
+    private func refreshListIfNeeded(force: Bool) {
+        guard bounds.width > 1, scrollView.bounds.width > 1 else { return }
+        let width = scrollView.contentSize.width
+        let viewport = scrollView.contentSize.height
+        guard width > 1, viewport > 1 else { return }
+        if !force,
+           abs(width - lastListWidth) < 0.5,
+           abs(viewport - lastListViewportHeight) < 0.5 {
+            return
+        }
+        lastListWidth = width
+        lastListViewportHeight = viewport
+        let height = listView.reload(
+            pending: store.pending,
+            completed: store.completed,
+            width: width,
+            viewportHeight: viewport
+        )
+        listView.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    }
+
+    // MARK: - Actions
+
+    @objc private func pinPressed() {
+        onTogglePin?()
+    }
+
+    @objc private func closePressed() {
+        onHide?()
+    }
+
+    @objc private func dayChanged(_ notification: Notification) {
+        needsDisplay = true
+    }
+
+    private func updatePinButton() {
+        if pinned {
+            pinButton.symbolName = "pin.fill"
+            pinButton.normalTint = Palette.accent
+            pinButton.hoverTint = Palette.accent
+            pinButton.hoverBackground = Palette.accent.withAlphaComponent(0.10)
+            pinButton.toolTip = "已置顶 · 点击放回桌面"
+            pinButton.setLabel("放回桌面（取消置顶）")
+        } else {
+            pinButton.symbolName = "pin"
+            pinButton.normalTint = Palette.inkTertiary
+            pinButton.hoverTint = Palette.ink
+            pinButton.hoverBackground = Palette.ink.withAlphaComponent(0.07)
+            pinButton.toolTip = "在桌面层 · 点击始终置顶"
+            pinButton.setLabel("始终置顶")
+        }
+    }
+
+    /// Puts the caret in the input field so the user can type immediately.
+    func focusInput() {
+        guard let window else { return }
+        window.makeKey()
+        window.makeFirstResponder(inputContainer.textField)
+        if let editor = inputContainer.textField.currentEditor() {
+            let length = (inputContainer.textField.stringValue as NSString).length
+            editor.selectedRange = NSRange(location: length, length: 0)
+        }
+    }
+
+    private func submitInput() {
+        let raw = inputContainer.textField.stringValue
+        guard !TodoStore.normalizeTitle(raw).isEmpty else { return }
+        guard store.add(title: raw) != nil else { return }
+        inputContainer.textField.stringValue = ""
+        scrollToTop()
+        if let editor = inputContainer.textField.currentEditor() {
+            editor.selectedRange = NSRange(location: 0, length: 0)
+        }
+    }
+
+    private func scrollToTop() {
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    // MARK: - Input field delegate
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        if let field = obj.object as? NSTextField, field === inputContainer.textField {
+            inputContainer.isFocused = true
+        }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if let field = obj.object as? NSTextField, field === inputContainer.textField {
+            inputContainer.isFocused = false
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === inputContainer.textField else { return false }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) ||
+            commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
+            if textView.hasMarkedText() { return false }
+            submitInput()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            if inputContainer.textField.stringValue.isEmpty {
+                window?.makeFirstResponder(nil)
+            } else {
+                inputContainer.textField.stringValue = ""
+            }
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Keyboard
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
+            switch key {
+            case "n":
+                focusInput()
+                return true
+            case "w":
+                onHide?()
+                return true
+            case "q":
+                NSApp.terminate(nil)
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if !(window?.firstResponder is NSTextView) {
+                focusInput()
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+
+    // MARK: - Mouse: drag & resize
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if resizeGripRect.contains(point) {
+            beginResize()
+            return
+        }
+        if point.y < Metrics.headerHeight {
+            window?.performDrag(with: event)
+            onFrameSettled?()
+            return
+        }
+        window?.makeFirstResponder(nil)
+    }
+
+    private func beginResize() {
+        guard let window else { return }
+        window.makeFirstResponder(nil)
+        let startFrame = window.frame
+        let startMouse = NSEvent.mouseLocation
+        let screen = window.screen ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxWidth = min(
+            WindowGeometry.maxSize.width,
+            max(WindowGeometry.minSize.width, visible.maxX - startFrame.minX - 8)
+        )
+        let maxHeight = min(
+            WindowGeometry.maxSize.height,
+            max(WindowGeometry.minSize.height, startFrame.maxY - visible.minY - 8)
+        )
+
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if next.type == .leftMouseUp { break }
+            let mouse = NSEvent.mouseLocation
+            let dx = mouse.x - startMouse.x
+            let dy = mouse.y - startMouse.y
+            let width = min(max(WindowGeometry.minSize.width, startFrame.width + dx), maxWidth)
+            let height = min(max(WindowGeometry.minSize.height, startFrame.height - dy), maxHeight)
+            let newFrame = NSRect(
+                x: startFrame.minX,
+                y: startFrame.maxY - height,
+                width: width,
+                height: height
+            )
+            window.setFrame(newFrame, display: true)
+            window.invalidateShadow()
+        }
+        onFrameSettled?()
+    }
+
+    // MARK: - Drawing
+
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.paper.setFill()
+        bounds.fill()
+
+        drawHeader()
+        drawFooter()
+
+        Palette.hairline.setFill()
+        let dividerWidth = max(0, bounds.width - Metrics.horizontalInset * 2)
+        NSRect(x: Metrics.horizontalInset, y: Metrics.headerHeight, width: dividerWidth, height: 1).fill()
+        NSRect(
+            x: Metrics.horizontalInset,
+            y: bounds.height - Metrics.footerHeight,
+            width: dividerWidth,
+            height: 1
+        ).fill()
+
+        drawResizeGrip()
+
+        let border = NSBezierPath(
+            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+            xRadius: Self.cornerRadius - 0.5,
+            yRadius: Self.cornerRadius - 0.5
+        )
+        border.lineWidth = 1
+        Palette.border.setStroke()
+        border.stroke()
+    }
+
+    private func drawHeader() {
+        let calendar = Calendar.current
+        let now = Date()
+        let day = calendar.component(.day, from: now)
+        let month = calendar.component(.month, from: now)
+        let year = calendar.component(.year, from: now)
+        let weekdayIndex = calendar.component(.weekday, from: now) - 1
+        let weekdayNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
+        let weekday = weekdayNames[max(0, min(6, weekdayIndex))]
+
+        Draw.text(
+            "\(day)",
+            at: NSPoint(x: 21, y: 10),
+            font: Typography.dayNumber,
+            color: Palette.ink,
+            kern: -1.2
+        )
+
+        let textX: CGFloat = 108
+        Draw.text(weekday, at: NSPoint(x: textX, y: 23), font: Typography.weekday, color: Palette.ink)
+        Draw.text(
+            "\(year)年\(month)月",
+            at: NSPoint(x: textX, y: 47),
+            font: Typography.month,
+            color: Palette.inkSecondary
+        )
+
+        let pending = store.pendingCount
+        let total = store.totalCount
+        let statusText: String
+        if total == 0 {
+            statusText = "写下第一件待办"
+        } else if pending == 0 {
+            statusText = "全部完成，收工"
+        } else {
+            statusText = "还有 \(pending) 件事"
+        }
+
+        let statusPoint = NSPoint(x: textX + 10, y: 65)
+        let statusSize = Draw.textSize(statusText, font: Typography.status)
+        let dotCenter = NSPoint(x: textX + 1.5, y: statusPoint.y + statusSize.height / 2)
+        Palette.accent.setFill()
+        NSBezierPath(
+            ovalIn: NSRect(x: dotCenter.x - 2.5, y: dotCenter.y - 2.5, width: 5, height: 5)
+        ).fill()
+        Draw.text(statusText, at: statusPoint, font: Typography.status, color: Palette.accent)
+    }
+
+    private func drawFooter() {
+        let footerTop = bounds.height - Metrics.footerHeight
+        let midY = footerTop + Metrics.footerHeight / 2
+        let done = store.completedCount
+        let total = store.totalCount
+
+        let summary = total == 0 ? "还没有待办" : "已完成 \(done) / \(total)"
+        let summarySize = Draw.textSize(summary, font: Typography.meta)
+        Draw.text(
+            summary,
+            at: NSPoint(x: 22, y: (midY - summarySize.height / 2).rounded()),
+            font: Typography.meta,
+            color: Palette.inkSecondary
+        )
+
+        let hint = "⌘N 添加"
+        let hintSize = Draw.textSize(hint, font: Typography.meta, kern: 0.1)
+        let hintX = bounds.width - 28 - hintSize.width
+        Draw.text(
+            hint,
+            at: NSPoint(x: hintX, y: (midY - hintSize.height / 2).rounded()),
+            font: Typography.meta,
+            color: Palette.inkTertiary,
+            kern: 0.1
+        )
+
+        let trackX = 22 + summarySize.width + 12
+        let trackHeight: CGFloat = 4
+        let trackWidth = min(92, hintX - 16 - trackX)
+        guard trackWidth >= 24 else { return }
+        let trackRect = NSRect(
+            x: trackX,
+            y: (midY - trackHeight / 2).rounded(),
+            width: trackWidth,
+            height: trackHeight
+        )
+        Palette.track.setFill()
+        NSBezierPath(roundedRect: trackRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
+
+        guard total > 0, done > 0 else { return }
+        let ratio = min(1, max(0, CGFloat(done) / CGFloat(total)))
+        let fillWidth = max(trackHeight, trackWidth * ratio)
+        let fillRect = NSRect(x: trackX, y: trackRect.minY, width: fillWidth, height: trackHeight)
+        Palette.accent.setFill()
+        NSBezierPath(roundedRect: fillRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
+    }
+
+    private func drawResizeGrip() {
+        let width = bounds.width
+        let height = bounds.height
+        let grip = NSBezierPath()
+        for offset in [CGFloat(10), 15, 20] {
+            grip.move(to: NSPoint(x: width - offset - 4.5, y: height - offset))
+            grip.line(to: NSPoint(x: width - offset, y: height - offset - 4.5))
+        }
+        grip.lineWidth = 1.25
+        grip.lineCapStyle = .round
+        Palette.ink.withAlphaComponent(0.20).setStroke()
+        grip.stroke()
+    }
+}

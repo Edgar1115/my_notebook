@@ -1,0 +1,24 @@
+#!/bin/bash
+# Terminal launcher for Desk Todo. Builds the release binary when sources are
+# newer than the last build, then hands the terminal over to the app.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="$ROOT/.build/release/DeskTodo"
+
+needs_build=0
+if [[ ! -x "$BIN" ]]; then
+  needs_build=1
+elif [[ -n "$(find "$ROOT/Sources" "$ROOT/Package.swift" -newer "$BIN" -print -quit 2>/dev/null)" ]]; then
+  needs_build=1
+fi
+
+if [[ "$needs_build" -eq 1 ]]; then
+  echo "正在编译 Desk Todo（首次需要十几秒）…" >&2
+  if ! (cd "$ROOT" && swift build -c release >&2); then
+    echo "编译失败，请检查上面的 Swift 报错。" >&2
+    exit 1
+  fi
+fi
+
+exec "$BIN" "$@"
