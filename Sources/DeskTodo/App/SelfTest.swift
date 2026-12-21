@@ -8,18 +8,28 @@ final class SelfTestRunner {
     private let panel: TodoPanel
     private let rootView: RootView
     private let store: TodoStore
+    private let weeklyStore: WeeklyPlanStore
     private let dataDirectory: URL
     private let todoFileURL: URL
+    private let weeklyFileURL: URL
 
     private var passed = 0
     private var failures: [String] = []
 
-    init(panel: TodoPanel, rootView: RootView, store: TodoStore, dataDirectory: URL) {
+    init(
+        panel: TodoPanel,
+        rootView: RootView,
+        store: TodoStore,
+        weeklyStore: WeeklyPlanStore,
+        dataDirectory: URL
+    ) {
         self.panel = panel
         self.rootView = rootView
         self.store = store
+        self.weeklyStore = weeklyStore
         self.dataDirectory = dataDirectory
         self.todoFileURL = dataDirectory.appendingPathComponent("todos.json")
+        self.weeklyFileURL = dataDirectory.appendingPathComponent("weekly-plans.json")
     }
 
     func run() -> Int32 {
@@ -39,6 +49,12 @@ final class SelfTestRunner {
         checkPinToggle()
         checkClickToRaise()
         checkFinalDeleteAndBlankInput()
+        checkWeeklyTabAndGeneration()
+        checkWeeklyToggleStatsAndPersistence()
+        checkWeeklyNavigationAndWeekView()
+        checkWeeklyReviewAndCategories()
+        checkWeeklyMinLayout()
+        checkEditorSheetsLayout()
 
         print("")
         if failures.isEmpty {
@@ -327,6 +343,385 @@ final class SelfTestRunner {
             doCommandBy: #selector(NSResponder.insertNewline(_:))
         )
         expect(store.totalCount == 0, "只含空格的输入不会创建任务")
+    }
+
+    // MARK: - Weekly plan
+
+    private var weeklyToday: LocalDate { weeklyStore.today }
+    private var weeklyCurrentStart: LocalDate { weeklyStore.currentWeekStart }
+
+    private func weeklyJSONContains(_ needle: String) -> Bool {
+        guard let data = try? Data(contentsOf: weeklyFileURL),
+              let text = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        return text.contains(needle)
+    }
+
+    private func reloadWeekly() -> WeeklyPlanView? {
+        rootView.reloadAll()
+        return rootView.weeklyView
+    }
+
+    private func checkWeeklyTabAndGeneration() {
+        rootView.debugWeeklyTabButton.performClick(nil)
+        guard let weekly = rootView.weeklyView else {
+            expect(false, "点击周计划标签后应创建周计划视图")
+            return
+        }
+        expect(rootView.debugActiveTab == .weekly, "点击周计划标签切换标签页")
+        expect(rootView.debugInputHidden && rootView.debugTodoListHidden, "周计划标签下隐藏待办输入框和列表")
+        expect(!weekly.isHidden, "周计划视图可见")
+        expect(weekly.selectedDate == weeklyToday, "周计划默认选中今天")
+        expect(weekly.selectedWeekStart == weeklyCurrentStart, "周计划默认显示本周")
+        expect(weekly.dayStrip.debugDates.count == 7, "日期选择器展示周一至周日 7 天")
+        expect(weekly.dayStrip.debugDates.first == weeklyCurrentStart, "日期范围从周一开始")
+        expect(weekly.dayStrip.debugSelectedDate == weeklyToday, "日期选择器高亮今天")
+        expect(weekly.documentView.debugShowsDayEmptyState, "没有任务的日期显示空状态")
+
+        let weekday = weeklyToday.weekday(calendar: weeklyStore.calendar)
+        let template = weeklyStore.addTemplate(
+            title: "周计划自检",
+            categoryId: TaskCategory.jobSearchID,
+            weekdays: Weekday.allCases,
+            startMinute: 9 * 60,
+            durationMinutes: 60,
+            appliedInWeekStarting: weeklyCurrentStart,
+            from: weeklyToday
+        )
+        expect(template != nil, "可创建周期任务模板")
+        expect(weeklyStore.templates.count == 1, "周期模板保存到数据层")
+        let todays = weeklyStore.occurrences(on: weeklyToday)
+        expect(todays.contains(where: { $0.title == "周计划自检" && $0.startMinute == 540 }), "新周期任务排入所选日期")
+        expect(todays.allSatisfy { $0.date == weeklyToday }, "所选日期的任务只属于这一天")
+
+        let oneOff = weeklyStore.addOneOff(
+            date: weeklyToday,
+            title: "单次自检",
+            categoryId: TaskCategory.readingID,
+            startMinute: 8 * 60,
+            durationMinutes: 25
+        )
+        expect(oneOff != nil, "可添加单次任务")
+        _ = reloadWeekly()
+        guard let weeklyAfter = rootView.weeklyView else { return }
+        expect(!weeklyAfter.documentView.debugShowsDayEmptyState, "有任务后空状态消失")
+        let rows = weeklyAfter.documentView.debugRows
+        expect(rows.count == 2, "当日列表渲染两条任务")
+        expect(rows.map(\.occurrence.title) == ["单次自检", "周计划自检"], "任务按计划时间排序")
+        expect(rows.first?.occurrence.startMinute == 480 && rows.last?.occurrence.startMinute == 540, "较早的任务排在前")
+        expect(rows.first?.occurrence.templateId == nil, "单次任务不属于周期模板")
+        expect(rows.last?.occurrence.templateId == template?.id, "周期任务关联模板")
+
+        expect(FileManager.default.fileExists(atPath: weeklyFileURL.path), "周计划写入 weekly-plans.json")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: weeklyFileURL.path),
+           let permissions = attrs[.posixPermissions] as? NSNumber {
+            expect(permissions.intValue & 0o777 == 0o600, "周计划文件权限为 0600")
+        } else {
+            expect(false, "无法读取周计划文件权限")
+        }
+        expect(weeklyJSONContains("\"version\" : 1"), "周计划文件包含版本号")
+        expect(weeklyJSONContains("周计划自检"), "周计划内容立即落盘")
+        _ = weekday
+    }
+
+    private func checkWeeklyToggleStatsAndPersistence() {
+        guard let weekly = rootView.weeklyView else {
+            expect(false, "周计划视图不存在")
+            return
+        }
+        guard let oneOffRow = weekly.documentView.debugRows.first(where: { $0.occurrence.title == "单次自检" }) else {
+            expect(false, "找不到单次自检任务行")
+            return
+        }
+        let oneOffId = oneOffRow.occurrence.id
+        oneOffRow.debugCheckButton.performClick(nil)
+        let occurrence = weeklyStore.occurrence(id: oneOffId)
+        expect(occurrence?.isDone == true, "点击复选框完成任务")
+        expect(occurrence?.completedAt != nil, "完成时记录完成时间")
+        expect(occurrence?.actualMinutes == nil, "勾选完成不会自动填入实际时长")
+        let afterToggle = reloadWeekly()
+        expect(afterToggle?.documentView.debugStatRows.first?.title.contains("当日完成率 50%") == true, "当日完成率随勾选更新")
+        let metaBefore = afterToggle?.documentView.debugStatRows.first?.meta ?? ""
+        expect(metaBefore.contains("计划 85 分钟"), "统计展示计划总时长")
+        expect(metaBefore.contains("已勾选计划 25 分钟"), "统计区分已勾选任务的计划时长")
+        expect(metaBefore.contains("实际未记录"), "未记录实际时长时明确显示未记录")
+
+        expect(weeklyStore.setActualMinutes(id: oneOffId, minutes: 20), "可单独记录实际学习时长")
+        let afterActual = reloadWeekly()
+        let metaAfter = afterActual?.documentView.debugStatRows.first?.meta ?? ""
+        expect(metaAfter.contains("实际 20 分钟"), "统计展示实际学习时长")
+        expect(metaAfter.contains("计划 85 分钟"), "记录实际时长不改变计划时长")
+
+        guard let recurringRow = afterActual?.documentView.debugRows.first(where: { $0.occurrence.title == "周计划自检" }) else {
+            expect(false, "找不到周期自检任务行")
+            return
+        }
+        recurringRow.debugCheckButton.performClick(nil)
+        let afterAllDone = reloadWeekly()
+        expect(afterAllDone?.documentView.debugStatRows.first?.title.contains("当日完成率 100%") == true, "全部完成后当日完成率为 100%")
+        let weekMeta = afterAllDone?.documentView.debugStatRows.last?.meta ?? ""
+        expect(weekMeta.contains("实际 20 分钟"), "本周统计汇总实际学习时长")
+
+        // Category duration statistics.
+        let categoryStats = afterAllDone?.documentView.debugCategoryStats ?? []
+        let readingStat = categoryStats.first(where: { $0.name == "阅读" })
+        expect(readingStat?.planned == 25, "分类统计汇总计划时长")
+        expect(readingStat?.completedPlanned == 25, "分类统计区分已勾选任务的计划时长")
+        expect(readingStat?.actual == 20 && readingStat?.actualRecorded == true, "分类统计单独汇总实际学习时长")
+        let jobStat = categoryStats.first(where: { $0.name == "求职" })
+        expect((jobStat?.planned ?? 0) >= 60, "周期任务计入对应分类的计划时长")
+        expect(jobStat?.completedPlanned == 60, "勾选后分类的已勾选计划时长只统计已完成任务")
+        expect((jobStat?.planned ?? 0) >= (jobStat?.completedPlanned ?? 0), "已勾选计划时长不超过分类计划总时长")
+
+        // Persistence across a fresh store instance, with no duplicated generation.
+        let persisted = WeeklyPlanStore(fileURL: weeklyFileURL, calendar: weeklyStore.calendar)
+        persisted.load()
+        expect(persisted.lastLoadIssue == nil, "重新加载周计划文件无错误")
+        expect(persisted.templates.count == 1, "重新加载后周期模板仍在")
+        let persistedToday = persisted.occurrences(on: weeklyToday)
+        expect(persistedToday.count == 2, "重新加载后当日任务不丢失")
+        expect(persistedToday.first(where: { $0.id == oneOffId })?.isDone == true, "重新加载后完成状态保留")
+        expect(persistedToday.first(where: { $0.id == oneOffId })?.actualMinutes == 20, "重新加载后实际时长保留")
+        let totalBefore = persisted.occurrences(inWeekStarting: weeklyCurrentStart).count
+        _ = persisted.ensureWeek(startingAt: weeklyCurrentStart)
+        expect(persisted.occurrences(inWeekStarting: weeklyCurrentStart).count == totalBefore, "重新打开本周不会重复生成周期任务")
+        expect(weeklyJSONContains("\"isDone\" : true"), "完成状态写入周计划文件")
+    }
+
+    private func checkWeeklyNavigationAndWeekView() {
+        guard let weekly = rootView.weeklyView else {
+            expect(false, "周计划视图不存在")
+            return
+        }
+        let start = weeklyCurrentStart
+        let offset = (0..<7).first { start.adding(days: $0, calendar: weeklyStore.calendar) == weeklyToday } ?? 0
+        let firstWeekTotal = weeklyStore.occurrences(inWeekStarting: start).count
+
+        weekly.debugStepWeek(1)
+        let nextStart = start.adding(days: 7, calendar: weeklyStore.calendar)
+        expect(weekly.selectedWeekStart == nextStart, "下一周切换到下周")
+        expect(weekly.selectedDate == nextStart.adding(days: offset, calendar: weeklyStore.calendar), "切周时保留星期几")
+        let nextOccurrences = weeklyStore.occurrences(inWeekStarting: nextStart)
+        expect(nextOccurrences.filter { $0.title == "周计划自检" }.count == 7, "未来一周按模板自动生成 7 天")
+        expect(nextOccurrences.contains(where: { $0.title == "单次自检" }) == false, "单次任务不会重复出现在未来周")
+
+        weekly.debugStepWeek(-1)
+        expect(weekly.selectedWeekStart == start, "上一周回到本周")
+        let currentAfterNav = weeklyStore.occurrences(inWeekStarting: start)
+        expect(currentAfterNav.contains(where: { $0.title == "单次自检" && $0.isDone }), "往返切周不丢失本周完成记录")
+
+        let prevStart = start.adding(days: -7, calendar: weeklyStore.calendar)
+        weekly.debugStepWeek(-1)
+        expect(weekly.selectedWeekStart == prevStart, "可查看历史周")
+        expect(weeklyStore.occurrences(inWeekStarting: prevStart).isEmpty, "模板创建之前的周不会凭空生成任务")
+        expect(weekly.documentView.debugShowsDayEmptyState, "历史空周显示空状态")
+
+        weekly.debugGoToCurrentWeek()
+        expect(weekly.selectedWeekStart == start && weekly.selectedDate == weeklyToday, "回到本周按钮回到今天")
+
+        weekly.debugWeekViewButton.performClick(nil)
+        expect(weekly.isWeekExpanded, "点击周视图展开完整周")
+        expect(weekly.debugWeekViewButton.titleText == "日视图", "展开后按钮变为日视图")
+        expect(weekly.documentView.debugRows.count == firstWeekTotal, "完整周视图渲染整周任务")
+        expect(weekly.documentView.debugHeaderRects.count == 7, "完整周视图包含周一至周日 7 天")
+        weekly.debugWeekViewButton.performClick(nil)
+        expect(!weekly.isWeekExpanded, "再次点击收起周视图")
+        expect(weekly.debugWeekViewButton.titleText == "周视图", "收起后按钮恢复周视图")
+        expect(weekly.documentView.debugRows.count == 2, "日视图只显示所选日期任务")
+
+        // Selecting another day through the day strip.
+        let strip = weekly.dayStrip
+        let otherIndex = (offset + 1) % 7
+        strip.debugSelect(index: otherIndex)
+        expect(weekly.selectedDate == strip.debugDates[otherIndex], "点击日期选择器切换所选日期")
+        expect(weekly.documentView.debugRows.count == weeklyStore.occurrences(on: strip.debugDates[otherIndex]).count, "切换日期后刷新当日任务")
+        strip.debugSelect(index: offset)
+        expect(weekly.selectedDate == weeklyToday, "可切回今天")
+
+        // Delete the single-occurrence task through the row's trash button.
+        guard let interval = reloadWeekly(),
+              let oneOffRow = interval.documentView.debugRows.first(where: { $0.occurrence.title == "单次自检" }) else {
+            expect(false, "找不到待删除的单次任务")
+            return
+        }
+        oneOffRow.debugDeleteButton.performClick(nil)
+        let afterDelete = reloadWeekly()
+        expect(weeklyStore.occurrences(on: weeklyToday).contains(where: { $0.title == "单次自检" }) == false, "删除按钮移除本次任务")
+        expect(afterDelete?.documentView.debugRows.count == 1, "删除后列表刷新")
+        expect(weeklyStore.templates.count == 1, "删除单次任务不影响周期模板")
+    }
+
+    private func checkWeeklyReviewAndCategories() {
+        expect(
+            weeklyStore.setReview(weekStarting: weeklyCurrentStart, review: "本周自检复盘", nextWeekGoals: "下周目标自检"),
+            "可保存周复盘与下周目标"
+        )
+        expect(weeklyStore.review(weekStarting: weeklyCurrentStart)?.review == "本周自检复盘", "周复盘可读取")
+        expect(weeklyJSONContains("下周目标自检"), "周复盘立即写入周计划文件")
+
+        guard let category = weeklyStore.addCategory(name: "自检分类", colorHex: "#123456") else {
+            expect(false, "可新增自定义分类")
+            return
+        }
+        expect(weeklyStore.categories.contains(where: { $0.id == category.id && $0.colorHex == "#123456" }), "自定义分类名称与颜色生效")
+        expect(weeklyStore.updateCategory(id: category.id, name: "自检分类改", colorHex: "#654321"), "可编辑分类名称和颜色")
+        let oneOff = weeklyStore.addOneOff(
+            date: weeklyToday,
+            title: "分类任务",
+            categoryId: category.id,
+            startMinute: nil,
+            timeLabel: "睡前",
+            durationMinutes: 15
+        )
+        expect(oneOff != nil, "无固定开始时间的单次任务可创建")
+        let afterAdd = reloadWeekly()
+        guard let categoryRow = afterAdd?.documentView.debugRows.first(where: { $0.occurrence.title == "分类任务" }) else {
+            expect(false, "找不到分类任务行")
+            return
+        }
+        let meta = WeeklyTaskRowView.metaText(for: categoryRow.occurrence, categoryName: "自检分类改")
+        expect(meta.contains("自检分类改") && meta.contains("睡前") && meta.contains("15 分钟"), "任务行展示分类、无固定时间说明与预计时长")
+        expect(categoryRow.occurrence.startMinute == nil && categoryRow.occurrence.timeLabel == "睡前", "无固定开始时间保留文字说明")
+        expect(categoryRow.occurrence.isDone == false, "新任务默认未完成")
+        expect(weeklyStore.occurrences(on: weeklyToday).last?.title == "分类任务", "无固定时间任务排在固定时间任务之后")
+
+        categoryRow.debugDeleteButton.performClick(nil)
+        let afterCleanup = reloadWeekly()
+        expect(afterCleanup?.documentView.debugRows.count == 1, "删除分类任务后刷新")
+        expect(weeklyStore.deleteCategory(id: category.id), "未被使用的分类可以删除")
+        expect(weeklyJSONContains("本周自检复盘"), "复盘内容保留在文件中")
+    }
+
+    private func checkWeeklyMinLayout() {
+        guard let weekly = rootView.weeklyView else {
+            expect(false, "周计划视图不存在")
+            return
+        }
+        let originalFrame = panel.frame
+        weekly.debugGoToCurrentWeek()
+        let minFrame = NSRect(
+            x: originalFrame.minX,
+            y: originalFrame.maxY - WindowGeometry.minSize.height,
+            width: WindowGeometry.minSize.width,
+            height: WindowGeometry.minSize.height
+        )
+        panel.setFrame(minFrame, display: true)
+        rootView.layoutSubtreeIfNeeded()
+        weekly.reload()
+        rootView.layoutSubtreeIfNeeded()
+
+        expect(rootView.bounds.width == 320 && rootView.bounds.height == 380, "窗口可缩到最小 320×380")
+        expect(weekly.frame.minX >= 0 && weekly.frame.maxX <= rootView.bounds.width + 0.5, "最小尺寸下周计划不超出卡片宽度")
+        expect(weekly.frame.minY >= 0 && weekly.frame.maxY <= rootView.bounds.height + 0.5, "最小尺寸下周计划不超出卡片高度")
+
+        let actionButtons = weekly.debugActionButtons
+        expect(actionButtons.allSatisfy { $0.frame.minX >= 0 && $0.frame.maxX <= weekly.bounds.width + 0.5 }, "最小尺寸下操作按钮都在可见范围内")
+        expect(actionButtons.allSatisfy { $0.frame.maxY <= weekly.debugScrollView.frame.minY + 0.5 }, "操作按钮不遮挡下方滚动区域")
+        let noOverlap = zip(actionButtons, actionButtons.dropFirst()).allSatisfy { lhs, rhs in
+            lhs.frame.maxX <= rhs.frame.minX + 0.5 || lhs.frame.minY != rhs.frame.minY
+        }
+        expect(noOverlap, "最小尺寸下操作按钮互不重叠")
+        expect(weekly.debugScrollView.frame.height >= 60, "最小尺寸下仍保留可用的滚动区域")
+        let doc = weekly.documentView
+        expect(doc.frame.width == weekly.debugScrollView.contentSize.width, "滚动内容宽度匹配视口")
+        expect(doc.debugStatCardRect.maxX <= doc.bounds.width + 0.5, "统计卡片不超出最小宽度")
+        expect(doc.debugHeaderRects.allSatisfy { $0.maxX <= doc.bounds.width + 0.5 }, "日期标题不超出最小宽度")
+        expect(doc.debugRows.allSatisfy { $0.frame.maxX <= doc.bounds.width + 0.5 }, "任务行不超出最小宽度")
+        expect(doc.debugCategoryCardRect.maxX <= doc.bounds.width + 0.5, "分类时长卡片不超出最小宽度")
+        expect(weekly.navBar.frame.maxX <= weekly.bounds.width + 0.5, "周导航栏不超出最小宽度")
+
+        // Expanded agenda at the minimum size also stays inside the card.
+        weekly.setWeekExpanded(true)
+        rootView.layoutSubtreeIfNeeded()
+        expect(doc.debugHeaderRects.count == 7, "最小尺寸下仍可展开完整周视图")
+        expect(doc.debugRows.allSatisfy { $0.frame.maxX <= doc.bounds.width + 0.5 }, "最小尺寸下周视图任务行不溢出")
+        expect(doc.debugRows.allSatisfy { $0.frame.height >= 50 }, "最小尺寸下任务行高度仍可读")
+        weekly.setWeekExpanded(false)
+
+        panel.setFrame(originalFrame, display: true)
+        rootView.layoutSubtreeIfNeeded()
+        weekly.reload()
+
+        // Back to the todo tab; the original todo UI is still intact.
+        rootView.debugTodoTabButton.performClick(nil)
+        expect(rootView.debugActiveTab == .todo, "可切回待办标签")
+        expect(!rootView.debugInputHidden && !rootView.debugTodoListHidden, "切回待办后输入框与列表恢复显示")
+        expect(rootView.weeklyView?.isHidden == true, "待办标签下隐藏周计划视图")
+    }
+
+    private func expectSubviewsInside(_ panel: NSPanel, _ name: String) {
+        guard let content = panel.contentView else {
+            expect(false, "\(name) 缺少内容视图")
+            return
+        }
+        content.layoutSubtreeIfNeeded()
+        let visible = content.subviews.filter { !$0.isHidden }
+        let overflowing = visible.filter { view in
+            let frame = view.frame
+            return frame.minX < -0.5 || frame.minY < -0.5
+                || frame.maxX > content.bounds.width + 0.5
+                || frame.maxY > content.bounds.height + 0.5
+        }
+        expect(overflowing.isEmpty, "\(name) 的控件都位于面板内")
+        if !overflowing.isEmpty {
+            for view in overflowing {
+                print("    overflow: \(type(of: view)) \(view.frame) in \(content.bounds)")
+            }
+        }
+        expect(content.bounds.width >= 400, "\(name) 宽度足够输入")
+        expect(content.bounds.height >= 240, "\(name) 高度足够显示表单")
+    }
+
+    private func checkEditorSheetsLayout() {
+        let today = weeklyToday
+        let addSingle = TaskEditorSheet.debugMakeAdd(store: weeklyStore, date: today, recurring: false)
+        expectSubviewsInside(addSingle, "添加单次任务面板")
+        let addRecurring = TaskEditorSheet.debugMakeAdd(store: weeklyStore, date: today, recurring: true)
+        expectSubviewsInside(addRecurring, "添加周期任务面板")
+        expect(addSingle.frame.width == PlanSheet.width && addRecurring.frame.width == PlanSheet.width, "任务编辑面板宽度一致")
+        expect(addRecurring.frame.height > addSingle.frame.height, "周期任务面板为重复星期留出空间")
+
+        if let occurrence = weeklyStore.occurrences(on: today).first(where: { $0.isRecurring }) {
+            let editRecurring = TaskEditorSheet.debugMakeEdit(store: weeklyStore, occurrence: occurrence)
+            expectSubviewsInside(editRecurring, "编辑周期任务面板")
+            expect(editRecurring.frame.height > addSingle.frame.height, "编辑周期任务面板容纳范围与实际时长")
+        } else {
+            expect(false, "自检找不到可编辑的周期任务")
+        }
+
+        if let oneOff = weeklyStore.addOneOff(
+            date: today,
+            title: "面板自检单次",
+            categoryId: TaskCategory.otherID,
+            startMinute: nil,
+            timeLabel: "睡前",
+            durationMinutes: 20
+        ) {
+            let editOneOff = TaskEditorSheet.debugMakeEdit(store: weeklyStore, occurrence: oneOff)
+            expectSubviewsInside(editOneOff, "编辑单次任务面板")
+            expect(editOneOff.frame.height < addRecurring.frame.height, "单次编辑面板不显示重复星期区域")
+            _ = weeklyStore.deleteOccurrence(id: oneOff.id)
+        } else {
+            expect(false, "无法创建用于编辑面板自检的单次任务")
+        }
+
+        let newTemplate = TemplateEditorSheet.debugMakeNew(store: weeklyStore, selectedDate: today)
+        expectSubviewsInside(newTemplate, "新建周期模板面板")
+        if let template = weeklyStore.templates.first {
+            let editTemplate = TemplateEditorSheet.debugMakeEdit(store: weeklyStore, template: template)
+            expectSubviewsInside(editTemplate, "编辑周期模板面板")
+            expect(editTemplate.frame.height >= newTemplate.frame.height, "编辑模板面板容纳说明文字")
+        } else {
+            expect(false, "自检缺少周期模板")
+        }
+
+        let manager = TemplateManagerSheet.debugMakePanel(store: weeklyStore)
+        expectSubviewsInside(manager, "周期任务管理面板")
+        let category = CategoryManagerSheet.debugMakePanel(store: weeklyStore)
+        expectSubviewsInside(category, "分类管理面板")
+        let review = WeeklyReviewSheet.debugMakePanel(store: weeklyStore, weekStart: weeklyCurrentStart)
+        expectSubviewsInside(review, "周复盘面板")
     }
 
     // MARK: - Helpers

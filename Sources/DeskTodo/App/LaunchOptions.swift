@@ -32,6 +32,9 @@ struct LaunchOptions: Equatable {
     var snapshotOnly = false
     var snapshotHover = false
     var snapshotEdit = false
+    var snapshotTab: String?
+    var snapshotWeekView = false
+    var importWeeklyPath: String?
     var selfTest = false
 
     static let helpText = """
@@ -44,17 +47,24 @@ struct LaunchOptions: Equatable {
       ./todo --foreground    在当前终端前台运行（按 Ctrl+C 退出）
       ./todo --stop          退出当前数据目录的后台实例
       ./todo --status        查看当前数据目录是否在后台运行
+      ./todo --import-weekly <文件>
+                             导入本地周计划模板（应用需先停止；可与 --demo 连用）
 
     选项:
       --demo           使用独立的演示数据（不影响正式待办）
       --foreground     前台运行，占用当前终端
       --stop           请求后台实例退出（可与 --demo 连用）
       --status         查看后台实例状态（可与 --demo 连用）
+      --import-weekly <文件>
+                       导入周计划分类与周期任务模板到 weekly-plans.json
       -h, --help       显示此帮助
       -v, --version    显示版本号
 
     使用:
       · 卡片顶部空白处按住拖动可移动位置，右下角拖动可调整大小
+      · 顶部标签切换「待办」与「周计划」：⌘1 待办、⌘2 周计划
+      · 周计划支持周期任务、单次任务、分类、当日/本周完成率、周视图与周复盘
+      · 导入自己的周计划模板：./todo --import-weekly 模板.json（格式见 README）
       · 默认只在桌面层（不置顶、不遮普通窗口）；点一下卡片会像便签一样浮到其他窗口前面，
         切到其他应用后自动回桌面；点右上角图钉可切换「始终置顶」
       · 输入待办后按回车添加；双击任务文字可编辑
@@ -68,6 +78,8 @@ struct LaunchOptions: Equatable {
       --snapshot-only     渲染快照后退出（需配合 --snapshot）
       --snapshot-hover    快照时模拟悬停第一条待办（显示删除按钮）
       --snapshot-edit     快照时进入第一条待办的编辑状态
+      --snapshot-tab <名称> 快照前切换标签：todo 或 weekly
+      --snapshot-week-view 快照周计划时展开完整周视图（需配合 --snapshot-tab weekly）
       --self-test         运行内置交互冒烟测试后退出
     """
 
@@ -99,6 +111,20 @@ struct LaunchOptions: Equatable {
                 options.snapshotHover = true
             case "--snapshot-edit":
                 options.snapshotEdit = true
+            case "--snapshot-tab":
+                guard index + 1 < arguments.count else {
+                    throw LaunchError.missingValue("--snapshot-tab")
+                }
+                index += 1
+                options.snapshotTab = arguments[index]
+            case "--snapshot-week-view":
+                options.snapshotWeekView = true
+            case "--import-weekly":
+                guard index + 1 < arguments.count else {
+                    throw LaunchError.missingValue("--import-weekly")
+                }
+                index += 1
+                options.importWeeklyPath = arguments[index]
             case "--self-test":
                 options.selfTest = true
             case "--help", "-h":

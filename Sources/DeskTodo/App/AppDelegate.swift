@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dataDirectory: URL!
     private var instanceLock: InstanceLock?
     private var store: TodoStore!
+    private var weeklyStore: WeeklyPlanStore!
     private var settingsStore: SettingsStore!
     private var panel: TodoPanel!
     private var rootView: RootView!
@@ -76,6 +77,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fputs("Desk Todo: \(issue)\n", stderr)
         }
 
+        weeklyStore = WeeklyPlanStore(fileURL: dataDirectory.appendingPathComponent("weekly-plans.json"))
+        weeklyStore.onError = { message in
+            fputs("Desk Todo: \(message)\n", stderr)
+        }
+        weeklyStore.load()
+        if options.demo && !options.selfTest {
+            seedDemoWeeklyIfNeeded()
+        }
+        if let issue = weeklyStore.lastLoadIssue {
+            fputs("Desk Todo: \(issue)\n", stderr)
+        }
+        weeklyStore.ensureCurrentWeek()
+
         setupMainMenu()
 
         let initialFrame = WindowGeometry.initialFrame(
@@ -84,7 +98,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mainScreen: NSScreen.main
         )
         panel = TodoPanel(frame: initialFrame)
-        rootView = RootView(frame: NSRect(origin: .zero, size: initialFrame.size), store: store)
+        rootView = RootView(
+            frame: NSRect(origin: .zero, size: initialFrame.size),
+            store: store,
+            weeklyStore: weeklyStore
+        )
         panel.contentView = rootView
         panel.setFrame(initialFrame, display: false)
         panel.invalidateShadow()
@@ -96,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.onMouseDown = { [weak self] in self?.handleCardClick() }
 
         store.onChange = { [weak self] in self?.rootView?.reloadAll() }
+        weeklyStore.onChange = { [weak self] in self?.rootView?.reloadAll() }
         rootView.reloadAll()
 
         setupStatusItem()
@@ -107,6 +126,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             printStartupBanner()
         }
         showInitialWindow()
+        if options.snapshotTab?.lowercased() == "weekly" {
+            rootView.selectTab(.weekly)
+            if options.snapshotWeekView {
+                rootView.weeklyView?.setWeekExpanded(true)
+            } else {
+                rootView.weeklyView?.reload()
+            }
+        }
         if options.selfTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 self?.runSelfTest()
@@ -122,6 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel: panel,
             rootView: rootView,
             store: store,
+            weeklyStore: weeklyStore,
             dataDirectory: dataDirectory
         )
         let code = runner.run()
@@ -508,6 +536,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func seedDemoWeeklyIfNeeded() {
+        guard weeklyStore.templates.isEmpty else { return }
+        let hasOccurrences = weeklyStore.weeks.contains { !$0.occurrences.isEmpty }
+        guard !hasOccurrences else { return }
+
+        // Generic sample plan for --demo only. Personal schedules belong in a
+        // local import file (see `--import-weekly`), not in the repository.
+        let plan = WeeklyPlanImport(templates: [
+            .init(
+                title: "晨间阅读",
+                categoryName: "阅读",
+                weekdays: Weekday.allCases,
+                startMinute: 8 * 60,
+                durationMinutes: 30
+            ),
+            .init(
+                title: "项目学习",
+                categoryName: "求职",
+                weekdays: [.monday, .tuesday, .wednesday, .thursday, .friday],
+                startMinute: 9 * 60 + 30,
+                durationMinutes: 90
+            ),
+            .init(
+                title: "英语听力",
+                categoryName: "语言学习",
+                weekdays: [.monday, .wednesday, .friday],
+                startMinute: 20 * 60,
+                durationMinutes: 20
+            ),
+            .init(
+                title: "跑步",
+                categoryName: "健身",
+                weekdays: [.tuesday, .thursday, .saturday],
+                startMinute: 18 * 60,
+                durationMinutes: 40
+            ),
+            .init(
+                title: "睡前整理",
+                categoryName: "其他",
+                weekdays: Weekday.allCases,
+                startMinute: nil,
+                timeLabel: "睡前",
+                durationMinutes: 10
+            )
+        ])
+        _ = try? weeklyStore.importPlan(plan)
+
+        // Complete a couple of today's demo tasks so the statistics are alive.
+        let todays = weeklyStore.occurrences(on: weeklyStore.today)
+        if let first = todays.first {
+            weeklyStore.toggleOccurrence(id: first.id)
+            weeklyStore.setActualMinutes(id: first.id, minutes: 25)
+        }
+        if todays.count > 1 {
+            weeklyStore.toggleOccurrence(id: todays[1].id)
+        }
+    }
+
     // MARK: - Console
 
     private func printStartupBanner() {
@@ -516,6 +602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("Desk Todo \(AppInfo.version) 已启动（PID \(getpid())）")
         print("  窗口    \(Int(panel.frame.width))×\(Int(panel.frame.height)) · \(mode)")
         print("  数据    \(AppPaths.displayPath(dataDirectory.appendingPathComponent("todos.json")))")
+        print("  周计划  \(AppPaths.displayPath(dataDirectory.appendingPathComponent("weekly-plans.json")))")
         print("  置顶    点一下卡片会临时浮到其他窗口前，切走后回桌面；右上角图钉切换「始终置顶」")
         if options.daemonChild {
             let stopCommand = options.demo ? "./todo --demo --stop" : "./todo --stop"

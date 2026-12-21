@@ -16,6 +16,9 @@ if options.stop {
 if options.status {
     exit(RunningInstance.status(demo: options.demo))
 }
+if let importPath = options.importWeeklyPath {
+    exit(WeeklyImportCommand.run(filePath: importPath, demo: options.demo))
+}
 
 // Default: detach and return the terminal immediately. Foreground and debug
 // modes run the event loop directly in this process.

@@ -6,21 +6,32 @@ final class TodoScrollView: NSScrollView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// The whole card: draws the paper background, masthead, footer and resize
-/// grip, and hosts the input strip, scroll view and small icon buttons.
+enum CardTab {
+    case todo
+    case weekly
+}
+
+/// The whole card: draws the paper background, masthead, tabs, footer and
+/// resize grip, and hosts the todo input/list or the weekly plan page.
 final class RootView: NSView, NSTextFieldDelegate {
     static let cornerRadius: CGFloat = 22
 
     private enum Metrics {
-        static let headerHeight: CGFloat = 102
+        static let mastheadHeight: CGFloat = 102
+        static let tabRowTop: CGFloat = 102
+        static let tabHeight: CGFloat = 34
+        /// Masthead plus the "待办 / 周计划" tab row.
+        static let headerHeight: CGFloat = 136
         static let horizontalInset: CGFloat = 16
-        static let inputTop: CGFloat = 112
-        static let inputHeight: CGFloat = 46
+        static let inputTop: CGFloat = 144
+        static let inputHeight: CGFloat = 44
         static let inputToScroll: CGFloat = 8
         static let footerHeight: CGFloat = 42
     }
 
     private let store: TodoStore
+    private let weeklyStore: WeeklyPlanStore
+    private(set) var activeTab: CardTab = .todo
 
     var pinned: Bool = false {
         didSet {
@@ -33,9 +44,13 @@ final class RootView: NSView, NSTextFieldDelegate {
 
     private let pinButton: IconButton
     private let closeButton: IconButton
+    private let todoTabButton = TabButton(frame: .zero)
+    private let weeklyTabButton = TabButton(frame: .zero)
     private let inputContainer = InputContainerView()
     private let scrollView = TodoScrollView()
     private let listView = ListView()
+    /// Created lazily the first time the weekly tab is opened.
+    private(set) var weeklyView: WeeklyPlanView?
 
     private var lastListWidth: CGFloat = -1
     private var lastListViewportHeight: CGFloat = -1
@@ -45,8 +60,9 @@ final class RootView: NSView, NSTextFieldDelegate {
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
-    init(frame: NSRect, store: TodoStore) {
+    init(frame: NSRect, store: TodoStore, weeklyStore: WeeklyPlanStore) {
         self.store = store
+        self.weeklyStore = weeklyStore
         self.pinButton = IconButton(
             symbol: "pin.fill",
             symbolSize: 12.5,
@@ -97,6 +113,20 @@ final class RootView: NSView, NSTextFieldDelegate {
         closeButton.action = #selector(closePressed)
         addSubview(closeButton)
 
+        todoTabButton.titleText = "待办"
+        todoTabButton.isSelected = true
+        todoTabButton.toolTip = "待办清单（⌘1）"
+        todoTabButton.target = self
+        todoTabButton.action = #selector(todoTabPressed)
+        addSubview(todoTabButton)
+
+        weeklyTabButton.titleText = "周计划"
+        weeklyTabButton.isSelected = false
+        weeklyTabButton.toolTip = "每周计划、统计与复盘（⌘2）"
+        weeklyTabButton.target = self
+        weeklyTabButton.action = #selector(weeklyTabPressed)
+        addSubview(weeklyTabButton)
+
         inputContainer.onClick = { [weak self] in self?.focusInput() }
         inputContainer.textField.delegate = self
         addSubview(inputContainer)
@@ -142,6 +172,11 @@ final class RootView: NSView, NSTextFieldDelegate {
     var debugPinButton: NSButton { pinButton }
     var debugCloseButton: NSButton { closeButton }
     var debugList: ListView { listView }
+    var debugTodoTabButton: NSButton { todoTabButton }
+    var debugWeeklyTabButton: NSButton { weeklyTabButton }
+    var debugActiveTab: CardTab { activeTab }
+    var debugInputHidden: Bool { inputContainer.isHidden }
+    var debugTodoListHidden: Bool { scrollView.isHidden }
 
     func debugHoverFirstRow() {
         listView.debugSetFirstRowHovered()
@@ -162,6 +197,9 @@ final class RootView: NSView, NSTextFieldDelegate {
         closeButton.frame = NSRect(x: width - 16 - 28, y: 12, width: 28, height: 28)
         pinButton.frame = NSRect(x: width - 16 - 28 - 30, y: 12, width: 28, height: 28)
 
+        todoTabButton.frame = NSRect(x: 16, y: 105, width: 64, height: 26)
+        weeklyTabButton.frame = NSRect(x: 16 + 64 + 4, y: 105, width: 76, height: 26)
+
         inputContainer.frame = NSRect(
             x: Metrics.horizontalInset,
             y: Metrics.inputTop,
@@ -172,18 +210,69 @@ final class RootView: NSView, NSTextFieldDelegate {
         let scrollTop = Metrics.inputTop + Metrics.inputHeight + Metrics.inputToScroll
         let footerTop = height - Metrics.footerHeight
         scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: max(0, footerTop - scrollTop))
+        let weeklyTop = Metrics.headerHeight + 6
+        weeklyView?.frame = NSRect(
+            x: 0,
+            y: weeklyTop,
+            width: width,
+            height: max(0, footerTop - weeklyTop)
+        )
         resizeGripRect = NSRect(x: width - 28, y: height - 28, width: 28, height: 28)
 
         refreshListIfNeeded(force: false)
     }
 
-    /// Rebuilds the visible list for the current data. Called after every store
+    /// Rebuilds the visible views for the current data. Called after every store
     /// mutation and after the window changes size.
     func reloadAll() {
         needsLayout = true
         layoutSubtreeIfNeeded()
         refreshListIfNeeded(force: true)
+        weeklyView?.reload()
         needsDisplay = true
+    }
+
+    // MARK: - Tabs
+
+    private func ensureWeeklyView() -> WeeklyPlanView {
+        if let weeklyView {
+            return weeklyView
+        }
+        let footerTop = bounds.height - Metrics.footerHeight
+        let top = Metrics.headerHeight + 6
+        let view = WeeklyPlanView(
+            frame: NSRect(x: 0, y: top, width: max(1, bounds.width), height: max(0, footerTop - top)),
+            store: weeklyStore
+        )
+        view.isHidden = activeTab != .weekly
+        addSubview(view)
+        weeklyView = view
+        return view
+    }
+
+    func selectTab(_ tab: CardTab) {
+        activeTab = tab
+        todoTabButton.isSelected = tab == .todo
+        weeklyTabButton.isSelected = tab == .weekly
+        inputContainer.isHidden = tab != .todo
+        scrollView.isHidden = tab != .todo
+
+        if tab == .weekly {
+            let view = ensureWeeklyView()
+            view.isHidden = false
+            view.reload()
+        } else {
+            weeklyView?.isHidden = true
+        }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        needsDisplay = true
+    }
+
+    @discardableResult
+    func selectTabForDebug(_ tab: CardTab) -> WeeklyPlanView {
+        selectTab(tab)
+        return ensureWeeklyView()
     }
 
     private func refreshListIfNeeded(force: Bool) {
@@ -213,12 +302,23 @@ final class RootView: NSView, NSTextFieldDelegate {
         onTogglePin?()
     }
 
+    @objc private func todoTabPressed() {
+        selectTab(.todo)
+    }
+
+    @objc private func weeklyTabPressed() {
+        selectTab(.weekly)
+    }
+
     @objc private func closePressed() {
         onHide?()
     }
 
     @objc private func dayChanged(_ notification: Notification) {
         needsDisplay = true
+        // Roll the highlighted "today", regenerate the week if Monday arrived,
+        // and let the weekly document refresh its date-aware state.
+        weeklyView?.reload()
     }
 
     private func updatePinButton() {
@@ -242,6 +342,9 @@ final class RootView: NSView, NSTextFieldDelegate {
     /// Puts the caret in the input field so the user can type immediately.
     func focusInput() {
         guard let window else { return }
+        if activeTab != .todo {
+            selectTab(.todo)
+        }
         window.makeKey()
         window.makeFirstResponder(inputContainer.textField)
         if let editor = inputContainer.textField.currentEditor() {
@@ -305,6 +408,12 @@ final class RootView: NSView, NSTextFieldDelegate {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
             switch key {
+            case "1":
+                selectTab(.todo)
+                return true
+            case "2":
+                selectTab(.weekly)
+                return true
             case "n":
                 focusInput()
                 return true
@@ -322,7 +431,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 36 || event.keyCode == 76 {
+        if activeTab == .todo && (event.keyCode == 36 || event.keyCode == 76) {
             if !(window?.firstResponder is NSTextView) {
                 focusInput()
                 return
@@ -440,15 +549,26 @@ final class RootView: NSView, NSTextFieldDelegate {
             color: Palette.inkSecondary
         )
 
-        let pending = store.pendingCount
-        let total = store.totalCount
         let statusText: String
-        if total == 0 {
-            statusText = "写下第一件待办"
-        } else if pending == 0 {
-            statusText = "全部完成，收工"
+        if activeTab == .todo {
+            let pending = store.pendingCount
+            let total = store.totalCount
+            if total == 0 {
+                statusText = "写下第一件待办"
+            } else if pending == 0 {
+                statusText = "全部完成，收工"
+            } else {
+                statusText = "还有 \(pending) 件事"
+            }
         } else {
-            statusText = "还有 \(pending) 件事"
+            let stats = weeklyStore.weekStats(weekStarting: weeklyStore.currentWeekStart)
+            if stats.totalCount == 0 {
+                statusText = "本周还没有计划"
+            } else if stats.completedCount == stats.totalCount {
+                statusText = "本周全部完成"
+            } else {
+                statusText = "本周完成 \(stats.completedCount) / \(stats.totalCount)"
+            }
         }
 
         let statusPoint = NSPoint(x: textX + 10, y: 65)
@@ -464,10 +584,26 @@ final class RootView: NSView, NSTextFieldDelegate {
     private func drawFooter() {
         let footerTop = bounds.height - Metrics.footerHeight
         let midY = footerTop + Metrics.footerHeight / 2
-        let done = store.completedCount
-        let total = store.totalCount
+        let summary: String
+        let hint: String
+        let ratio: CGFloat?
 
-        let summary = total == 0 ? "还没有待办" : "已完成 \(done) / \(total)"
+        if activeTab == .weekly {
+            let stats = weeklyStore.dayStats(on: weeklyStore.today)
+            let percent = Int((stats.completionRate * 100).rounded())
+            summary = stats.totalCount == 0
+                ? "今天还没有计划"
+                : "今日 \(stats.completedCount)/\(stats.totalCount) · \(percent)%"
+            hint = "⌘1 待办"
+            ratio = stats.totalCount == 0 ? nil : CGFloat(stats.completionRate)
+        } else {
+            let done = store.completedCount
+            let total = store.totalCount
+            summary = total == 0 ? "还没有待办" : "已完成 \(done) / \(total)"
+            hint = "⌘N 添加"
+            ratio = (total > 0 && done > 0) ? CGFloat(done) / CGFloat(total) : nil
+        }
+
         let summarySize = Draw.textSize(summary, font: Typography.meta)
         Draw.text(
             summary,
@@ -476,7 +612,6 @@ final class RootView: NSView, NSTextFieldDelegate {
             color: Palette.inkSecondary
         )
 
-        let hint = "⌘N 添加"
         let hintSize = Draw.textSize(hint, font: Typography.meta, kern: 0.1)
         let hintX = bounds.width - 28 - hintSize.width
         Draw.text(
@@ -500,9 +635,9 @@ final class RootView: NSView, NSTextFieldDelegate {
         Palette.track.setFill()
         NSBezierPath(roundedRect: trackRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
 
-        guard total > 0, done > 0 else { return }
-        let ratio = min(1, max(0, CGFloat(done) / CGFloat(total)))
-        let fillWidth = max(trackHeight, trackWidth * ratio)
+        guard let ratio else { return }
+        let clamped = min(1, max(0, ratio))
+        let fillWidth = max(trackHeight, trackWidth * clamped)
         let fillRect = NSRect(x: trackX, y: trackRect.minY, width: fillWidth, height: trackHeight)
         Palette.accent.setFill()
         NSBezierPath(roundedRect: fillRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()

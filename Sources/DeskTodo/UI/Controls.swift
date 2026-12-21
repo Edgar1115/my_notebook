@@ -225,13 +225,21 @@ final class IconButton: NSButton {
 
 // MARK: - Pill button
 
-/// Compact text button with a rounded hover wash. Used for "清除已完成".
+/// Compact text button with a rounded hover wash. Used for "清除已完成" and
+/// the weekly plan actions. Set `isProminent` for the filled accent style.
 final class PillButton: NSButton {
     var titleText: String = "" {
         didSet {
             setAccessibilityLabel(titleText)
             invalidateIntrinsicContentSize()
             needsDisplay = true
+        }
+    }
+
+    var isProminent: Bool = false {
+        didSet {
+            needsDisplay = true
+            invalidateIntrinsicContentSize()
         }
     }
 
@@ -247,13 +255,19 @@ final class PillButton: NSButton {
         setAccessibilityRole(.button)
     }
 
+    convenience init(title: String, prominent: Bool = false) {
+        self.init(frame: .zero)
+        titleText = title
+        isProminent = prominent
+    }
+
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
     override var intrinsicContentSize: NSSize {
         let width = Draw.textSize(titleText, font: Typography.pill).width
-        return NSSize(width: width + 20, height: 26)
+        return NSSize(width: width + (isProminent ? 24 : 20), height: 26)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -286,17 +300,130 @@ final class PillButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if isHovered || isHighlighted {
-            let alpha: CGFloat = isHighlighted ? 0.17 : 0.10
-            Draw.fillRoundedRect(bounds, radius: 8, color: Palette.accent.withAlphaComponent(alpha))
-        }
-        let tint = (isHovered || isHighlighted) ? Palette.accent : Palette.inkSecondary
         let size = Draw.textSize(titleText, font: Typography.pill)
         let origin = NSPoint(
             x: ((bounds.width - size.width) / 2).rounded(),
             y: ((bounds.height - size.height) / 2).rounded()
         )
+        if isProminent {
+            let base = Palette.accent
+            let fill: NSColor
+            if isHighlighted {
+                fill = base.blended(withFraction: 0.18, of: .black) ?? base
+            } else if isHovered {
+                fill = base.blended(withFraction: 0.08, of: .black) ?? base
+            } else {
+                fill = base
+            }
+            Draw.fillRoundedRect(bounds, radius: 8, color: fill)
+            Draw.text(titleText, at: origin, font: Typography.pill, color: .white)
+            return
+        }
+        if isHovered || isHighlighted {
+            let alpha: CGFloat = isHighlighted ? 0.17 : 0.10
+            Draw.fillRoundedRect(bounds, radius: 8, color: Palette.accent.withAlphaComponent(alpha))
+        }
+        let tint = (isHovered || isHighlighted) ? Palette.accent : Palette.inkSecondary
         Draw.text(titleText, at: origin, font: Typography.pill, color: tint)
+    }
+}
+
+// MARK: - Tab button
+
+/// Top-level tab in the card header ("待办" / "周计划").
+final class TabButton: NSButton {
+    var titleText: String = "" {
+        didSet {
+            setAccessibilityLabel(titleText)
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+
+    var isSelected: Bool = false {
+        didSet {
+            guard oldValue != isSelected else { return }
+            setAccessibilityValue(isSelected ? 1 : 0)
+            needsDisplay = true
+        }
+    }
+
+    private var isHovered = false
+    private var hoverTracking: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        title = ""
+        setButtonType(.momentaryChange)
+        focusRingType = .none
+        setAccessibilityRole(.radioButton)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking {
+            removeTrackingArea(hoverTracking)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard !isHovered else { return }
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard isHovered else { return }
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isHovered || isHighlighted {
+            let alpha: CGFloat = isHighlighted ? 0.14 : 0.07
+            Draw.fillRoundedRect(bounds.insetBy(dx: 2, dy: 2), radius: 8, color: Palette.accent.withAlphaComponent(alpha))
+        }
+        let tint: NSColor
+        if isSelected {
+            tint = Palette.accent
+        } else if isHovered {
+            tint = Palette.ink
+        } else {
+            tint = Palette.inkSecondary
+        }
+        let size = Draw.textSize(titleText, font: Typography.tab)
+        let origin = NSPoint(
+            x: ((bounds.width - size.width) / 2).rounded(),
+            y: ((bounds.height - size.height) / 2 - 1).rounded()
+        )
+        Draw.text(titleText, at: origin, font: Typography.tab, color: tint)
+        if isSelected {
+            let underlineWidth = min(bounds.width - 16, size.width + 4)
+            let underline = NSRect(
+                x: ((bounds.width - underlineWidth) / 2).rounded(),
+                y: bounds.height - 4,
+                width: underlineWidth,
+                height: 2.5
+            )
+            Draw.fillRoundedRect(underline, radius: 1.25, color: Palette.accent)
+        }
     }
 }
 
