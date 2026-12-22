@@ -386,7 +386,8 @@ final class TaskExecutionDetailSheet: NSObject {
 
         var headerBottom = 50 + titleH + 8
         if executions.count > 1 {
-            let totalMinutes = executions.reduce(0) { $0 + $1.effectiveMinutes }
+            let totalSeconds = executions.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
+            let totalMinutes = WeeklyTimerFormat.roundedMinutes(totalSeconds)
             summaryLabel.stringValue = "共 \(executions.count) 条计时记录 · 累计有效 \(totalMinutes) 分钟（已纳入实际学习时长）"
             summaryLabel.frame = NSRect(x: padding, y: headerBottom, width: innerWidth, height: 16)
             form.addSubview(summaryLabel)

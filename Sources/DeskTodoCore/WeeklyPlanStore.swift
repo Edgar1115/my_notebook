@@ -21,6 +21,20 @@ public struct TimerRecoveryNotice: Equatable {
     }
 }
 
+private enum ContinuousMonotonicClock {
+    private static let clock = ContinuousClock()
+    private static let reference = clock.now
+
+    /// Monotonic seconds since process start, including time spent asleep.
+    /// ContinuousClock is unaffected by wall-clock adjustments.
+    static var seconds: TimeInterval {
+        let duration = reference.duration(to: clock.now)
+        let components = duration.components
+        return TimeInterval(components.seconds)
+            + TimeInterval(components.attoseconds) / 1_000_000_000_000_000_000
+    }
+}
+
 /// JSON-backed weekly plan storage. All access is expected on the main thread.
 ///
 /// The file keeps three independent sections: categories, recurring templates
@@ -100,13 +114,13 @@ public final class WeeklyPlanStore {
         calendar: Calendar = .weeklyPlan(),
         fileManager: FileManager = .default,
         now: @escaping () -> Date = Date.init,
-        monotonicNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        monotonicNow: (() -> TimeInterval)? = nil
     ) {
         self.fileURL = fileURL
         self.calendar = calendar
         self.fileManager = fileManager
         self.now = now
-        self.monotonicNow = monotonicNow
+        self.monotonicNow = monotonicNow ?? { ContinuousMonotonicClock.seconds }
 
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -155,25 +169,47 @@ public final class WeeklyPlanStore {
             ?? TaskCategory.otherID
     }
 
-    /// Actual learning minutes are the manual baseline plus the rounded
-    /// effective minutes of every immutable timer execution record. Timer
-    /// contributions are never written into the manual baseline and vice
-    /// versa, so repeated timing cannot overwrite or double count them.
+    /// Actual learning minutes are computed from raw effective seconds first
+    /// and rounded once at the end. Normal records sum manual minutes plus all
+    /// execution records. Legacy migration records preserve an immutable old
+    /// total and only count executions appended after migration plus any new
+    /// manual minutes, so historical data is never silently changed or double
+    /// counted.
     private func combinedActualMinutes(
         manual: Int?,
-        executions: [WeeklyTaskExecution]
+        executions: [WeeklyTaskExecution],
+        migration: LegacyActualMinutesMigration? = nil
     ) -> Int? {
-        let timed = executions.reduce(0) { $0 + $1.effectiveMinutes }
+        if let migration {
+            let included = min(max(0, migration.includedExecutionCount), executions.count)
+            let newExecutions = executions[included...]
+            let legacyMinutes = migration.originalActualMinutes
+            let manualMinutes = manual
+            let legacySeconds = TimeInterval(max(0, legacyMinutes ?? 0) * 60)
+            let manualSeconds = TimeInterval(max(0, manualMinutes ?? 0) * 60)
+            let newTimerSeconds = newExecutions.reduce(0) {
+                $0 + max(0, $1.effectiveSeconds)
+            }
+            if legacyMinutes == nil && manualMinutes == nil && newExecutions.isEmpty {
+                return nil
+            }
+            return WeeklyTimerFormat.roundedMinutes(
+                legacySeconds + manualSeconds + newTimerSeconds
+            )
+        }
+        let manualSeconds = TimeInterval(max(0, manual ?? 0) * 60)
+        let timerSeconds = executions.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
         if manual == nil && executions.isEmpty {
             return nil
         }
-        return max(0, (manual ?? 0) + timed)
+        return WeeklyTimerFormat.roundedMinutes(manualSeconds + timerSeconds)
     }
 
     private func recomputeActualMinutes(_ occurrence: inout WeeklyTaskOccurrence) {
         occurrence.actualMinutes = combinedActualMinutes(
             manual: occurrence.manualActualMinutes,
-            executions: occurrence.executions
+            executions: occurrence.executions,
+            migration: occurrence.actualMinutesMigration
         )
     }
 
@@ -350,9 +386,20 @@ public final class WeeklyPlanStore {
                     normalizedExecutions.append(normalized)
                 }
                 occurrence.executions = normalizedExecutions
+                if var migration = occurrence.actualMinutesMigration {
+                    migration.includedExecutionCount = min(
+                        max(0, migration.includedExecutionCount),
+                        normalizedExecutions.count
+                    )
+                    if let original = migration.originalActualMinutes, original < 0 {
+                        migration.originalActualMinutes = nil
+                    }
+                    occurrence.actualMinutesMigration = migration
+                }
                 occurrence.actualMinutes = combinedActualMinutes(
                     manual: occurrence.manualActualMinutes,
-                    executions: normalizedExecutions
+                    executions: normalizedExecutions,
+                    migration: occurrence.actualMinutesMigration
                 )
                 cleanedOccurrences.append(occurrence)
             }
@@ -1256,6 +1303,26 @@ public final class WeeklyPlanStore {
         return base + runningSegmentSeconds(until: monotonic)
     }
 
+    /// Unified paused-duration calculation shared by live status and final
+    /// execution records. In-process pauses use the monotonic clock (including
+    /// time asleep); only pauses restored from disk without a runtime anchor
+    /// fall back to persisted wall timestamps.
+    private func pausedSeconds(
+        for timer: WeeklyTaskTimer,
+        at wall: Date,
+        monotonic: TimeInterval
+    ) -> TimeInterval {
+        let base = max(0, timer.accumulatedPausedSeconds)
+        guard timer.state == .paused else { return base }
+        if let pauseStart = activePauseMonotonicStart {
+            return base + max(0, monotonic - pauseStart)
+        }
+        if let pausedAt = timer.pausedAt {
+            return base + max(0, wall.timeIntervalSince(pausedAt))
+        }
+        return base
+    }
+
     public func activeTimerStatus(
         at date: Date? = nil,
         monotonicNow: TimeInterval? = nil
@@ -1263,7 +1330,11 @@ public final class WeeklyPlanStore {
         guard let occurrence = activeTimerOccurrence(), let timer = occurrence.timer else { return nil }
         let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
         let active = effectiveSeconds(for: timer, at: timing.monotonic)
-        return (occurrence, timer.status(activeSeconds: active, at: timing.wall))
+        let paused = pausedSeconds(for: timer, at: timing.wall, monotonic: timing.monotonic)
+        return (
+            occurrence,
+            timer.status(activeSeconds: active, pausedSeconds: paused, at: timing.wall)
+        )
     }
 
     public func timerStatus(
@@ -1275,7 +1346,8 @@ public final class WeeklyPlanStore {
         guard let timer = current.timer else { return nil }
         let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
         let active = effectiveSeconds(for: timer, at: timing.monotonic)
-        return timer.status(activeSeconds: active, at: timing.wall)
+        let paused = pausedSeconds(for: timer, at: timing.wall, monotonic: timing.monotonic)
+        return timer.status(activeSeconds: active, pausedSeconds: paused, at: timing.wall)
     }
 
     public func timerStatus(
@@ -1517,15 +1589,11 @@ public final class WeeklyPlanStore {
         }
         let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
         var updated = timer
-        if let pauseStart = activePauseMonotonicStart {
-            updated.accumulatedPausedSeconds = max(0, timer.accumulatedPausedSeconds)
-                + max(0, timing.monotonic - pauseStart)
-        } else if let pausedAt = timer.pausedAt {
-            // Paused across an app restart: no runtime monotonic anchor exists,
-            // so fall back to the persisted wall timestamps.
-            updated.accumulatedPausedSeconds = max(0, timer.accumulatedPausedSeconds)
-                + max(0, timing.wall.timeIntervalSince(pausedAt))
-        }
+        updated.accumulatedPausedSeconds = pausedSeconds(
+            for: timer,
+            at: timing.wall,
+            monotonic: timing.monotonic
+        )
         updated.state = .running
         updated.segmentStartedAt = timing.wall
         updated.pausedAt = nil
@@ -1560,16 +1628,15 @@ public final class WeeklyPlanStore {
         }
         let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
         var effective = max(0, timer.accumulatedSeconds)
-        var paused = max(0, timer.accumulatedPausedSeconds)
         if timer.state == .running {
             effective += runningSegmentSeconds(until: timing.monotonic)
-        } else if let pauseStart = activePauseMonotonicStart {
-            paused += max(0, timing.monotonic - pauseStart)
-        } else if let pausedAt = timer.pausedAt {
-            paused += max(0, timing.wall.timeIntervalSince(pausedAt))
         }
         effective = max(0, effective)
-        paused = max(0, paused)
+        let paused = pausedSeconds(
+            for: timer,
+            at: timing.wall,
+            monotonic: timing.monotonic
+        )
         let execution = WeeklyTaskExecution(
             plannedStartMinute: timer.plannedStartMinute,
             plannedDurationMinutes: timer.plannedDurationMinutes,

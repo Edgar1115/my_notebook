@@ -4,6 +4,20 @@ public enum WeeklyTerminationSaveChoice: Equatable {
     case retry
     case cancel
     case discard
+
+    /// Maps an alert button index to its action. Only an explicit third-button
+    /// choice may discard unsaved data; every unexpected response cancels the
+    /// termination so data is never dropped silently.
+    public init(alertButtonIndex: Int) {
+        switch alertButtonIndex {
+        case 0:
+            self = .retry
+        case 2:
+            self = .discard
+        default:
+            self = .cancel
+        }
+    }
 }
 
 public enum WeeklyTerminationOutcome: Equatable {

@@ -209,14 +209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "重试保存")
         alert.addButton(withTitle: "取消退出")
         alert.addButton(withTitle: "放弃未保存数据并退出")
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            return .retry
-        case .alertSecondButtonReturn:
-            return .cancel
-        default:
-            return .discard
-        }
+        let response = alert.runModal()
+        let buttonIndex = response.rawValue
+            - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        return WeeklyTerminationSaveChoice(alertButtonIndex: buttonIndex)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -343,6 +343,22 @@ public struct WeeklyTaskTemplate: Codable, Equatable, Identifiable {
     }
 }
 
+/// Migration metadata for legacy files whose single `actualMinutes` cannot be
+/// split into a non-negative manual baseline plus raw timer seconds (for
+/// example, the legacy total is smaller than the timer's effective minutes or
+/// was manually cleared). The original historical value and how many existing
+/// execution records were already accounted for are preserved verbatim so
+/// statistics never change silently and older executions are not counted twice.
+public struct LegacyActualMinutesMigration: Codable, Equatable {
+    public var originalActualMinutes: Int?
+    public var includedExecutionCount: Int
+
+    public init(originalActualMinutes: Int?, includedExecutionCount: Int) {
+        self.originalActualMinutes = originalActualMinutes
+        self.includedExecutionCount = max(0, includedExecutionCount)
+    }
+}
+
 /// One planned task on one calendar day. Recurring occurrences keep the
 /// `templateId` they came from, including when only one occurrence is edited;
 /// per-week exception records decide whether that date follows the template.
@@ -363,6 +379,9 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
     /// User-entered actual minutes, kept separate from timer contributions so
     /// later timers or edits never overwrite manual time (and vice versa).
     public var manualActualMinutes: Int?
+    /// Present only when migrating legacy data that could not be split without
+    /// changing the historical total or inventing manual minutes.
+    public var actualMinutesMigration: LegacyActualMinutesMigration?
     /// Active timing session bound to this occurrence, if one exists. Exactly
     /// one occurrence may carry a timer at a time (running or paused).
     public var timer: WeeklyTaskTimer?
@@ -388,6 +407,7 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
         completedAt: Date? = nil,
         actualMinutes: Int? = nil,
         manualActualMinutes: Int? = nil,
+        actualMinutesMigration: LegacyActualMinutesMigration? = nil,
         timer: WeeklyTaskTimer? = nil,
         executions: [WeeklyTaskExecution] = [],
         execution: WeeklyTaskExecution? = nil,
@@ -409,12 +429,17 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
             merged.append(execution)
         }
         self.executions = merged
+        self.actualMinutesMigration = actualMinutesMigration
         if let manualActualMinutes {
             self.manualActualMinutes = manualActualMinutes
+        } else if actualMinutesMigration != nil {
+            self.manualActualMinutes = nil
         } else if merged.isEmpty {
             self.manualActualMinutes = actualMinutes
         } else if let actualMinutes {
-            let timed = merged.reduce(0) { $0 + $1.effectiveMinutes }
+            let timed = WeeklyTimerFormat.roundedMinutes(
+                merged.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
+            )
             self.manualActualMinutes = max(0, actualMinutes - timed)
         } else {
             self.manualActualMinutes = nil
@@ -426,7 +451,7 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, date, title, categoryId, startMinute, timeLabel, durationMinutes
         case templateId, isDone, completedAt, actualMinutes, manualActualMinutes
-        case timer, executions, execution, createdAt
+        case actualMinutesMigration, timer, executions, execution, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -454,17 +479,37 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
         }
         executions = merged
 
+        let storedMigration = try container.decodeIfPresent(
+            LegacyActualMinutesMigration.self,
+            forKey: .actualMinutesMigration
+        )
         if container.contains(.manualActualMinutes) {
             manualActualMinutes = try container.decodeIfPresent(Int.self, forKey: .manualActualMinutes)
+            actualMinutesMigration = storedMigration
+        } else if let storedMigration {
+            manualActualMinutes = nil
+            actualMinutesMigration = storedMigration
         } else if !merged.isEmpty {
-            if let legacyTotal = actualMinutes {
-                let timed = merged.reduce(0) { $0 + $1.effectiveMinutes }
-                manualActualMinutes = max(0, legacyTotal - timed)
+            let rawSeconds = merged.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
+            let roundedTimerMinutes = WeeklyTimerFormat.roundedMinutes(rawSeconds)
+            if let legacyTotal = actualMinutes, legacyTotal >= roundedTimerMinutes {
+                // Normal legacy migration: the old total was manual + timer.
+                manualActualMinutes = legacyTotal - roundedTimerMinutes
+                actualMinutesMigration = nil
             } else {
+                // Legacy total was smaller than the timer contribution or was
+                // manually cleared (nil). Preserve it verbatim as a legacy
+                // base; existing executions remain in history but are not
+                // counted a second time.
                 manualActualMinutes = nil
+                actualMinutesMigration = LegacyActualMinutesMigration(
+                    originalActualMinutes: actualMinutes,
+                    includedExecutionCount: merged.count
+                )
             }
         } else {
             manualActualMinutes = actualMinutes
+            actualMinutesMigration = nil
         }
     }
 
@@ -484,6 +529,7 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
         // Always write the key (even as null) so reloads know manual time is
         // explicitly separated from timer records.
         try container.encode(manualActualMinutes, forKey: .manualActualMinutes)
+        try container.encodeIfPresent(actualMinutesMigration, forKey: .actualMinutesMigration)
         try container.encodeIfPresent(timer, forKey: .timer)
         if !executions.isEmpty {
             try container.encode(executions, forKey: .executions)
@@ -599,10 +645,16 @@ public struct WeeklyTaskTimer: Codable, Equatable {
         return base + max(0, date.timeIntervalSince(anchor))
     }
 
-    public func status(activeSeconds: TimeInterval, at date: Date) -> WeeklyTaskTimerStatus {
+    /// Builds a display status from effective and paused durations that were
+    /// computed by the store's unified monotonic logic. Live status and final
+    /// execution records therefore always agree even after clock changes.
+    public func status(
+        activeSeconds: TimeInterval,
+        pausedSeconds: TimeInterval,
+        at date: Date
+    ) -> WeeklyTaskTimerStatus {
         let active = max(0, activeSeconds)
         let planned = TimeInterval(max(1, plannedDurationMinutes) * 60)
-        let wall = max(0, date.timeIntervalSince(startedAt))
         return WeeklyTaskTimerStatus(
             state: state,
             startedAt: startedAt,
@@ -610,9 +662,20 @@ public struct WeeklyTaskTimer: Codable, Equatable {
             plannedSeconds: planned,
             remainingSeconds: max(0, planned - active),
             overtimeSeconds: max(0, active - planned),
-            pausedSeconds: max(0, wall - active),
+            pausedSeconds: max(0, pausedSeconds),
             isOvertime: active >= planned,
             needsRecoveryConfirmation: needsRecoveryConfirmation
+        )
+    }
+
+    /// Legacy/debug helper that derives paused time from wall timestamps.
+    public func status(activeSeconds: TimeInterval, at date: Date) -> WeeklyTaskTimerStatus {
+        let active = max(0, activeSeconds)
+        let wall = max(0, date.timeIntervalSince(startedAt))
+        return status(
+            activeSeconds: active,
+            pausedSeconds: max(0, wall - active),
+            at: date
         )
     }
 
