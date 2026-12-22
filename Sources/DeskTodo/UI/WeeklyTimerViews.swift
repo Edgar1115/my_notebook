@@ -23,7 +23,8 @@ enum WeeklyTimerPresentation {
         for occurrence: WeeklyTaskOccurrence,
         categoryName: String,
         now: Date,
-        calendar: Calendar
+        calendar: Calendar,
+        timerStatus: WeeklyTaskTimerStatus? = nil
     ) -> String {
         let time = PlanTime.rangeOrLabel(
             startMinute: occurrence.startMinute,
@@ -32,7 +33,9 @@ enum WeeklyTimerPresentation {
         )
         var parts = [categoryName, time, "\(occurrence.durationMinutes) 分钟"]
         if let timer = occurrence.timer {
-            parts.append(statusText(timer.status(at: now)))
+            // Live UI passes the store-computed monotonic status; the wall
+            // fallback is only for static height/debug previews.
+            parts.append(statusText(timerStatus ?? timer.status(at: now)))
         }
         if let execution = occurrence.execution {
             let range = WeeklyTimerFormat.actualRange(
@@ -308,23 +311,32 @@ private extension Optional {
 
 // MARK: - Execution record detail sheet
 
+/// Shows every immutable timer execution saved for an occurrence, newest
+/// first. Older single-record files are already migrated into `executions`,
+/// so both formats render the same history here.
 final class TaskExecutionDetailSheet: NSObject {
     private let occurrence: WeeklyTaskOccurrence
-    private let execution: WeeklyTaskExecution
+    private let executions: [WeeklyTaskExecution]
     private let calendar: Calendar
-    private let width: CGFloat = 430
-    private let panel = PlanSheetWindow(contentSize: NSSize(width: 430, height: 390))
+    private let width: CGFloat = 440
+    private let panel = PlanSheetWindow(contentSize: NSSize(width: 440, height: 390))
     private let form = SheetFormView()
+    private let scrollView = NSScrollView()
+    private let scrollDocument = SheetFormView()
 
     private let headingLabel = SheetStyle.heading("执行记录")
     private let titleLabel = SheetStyle.wrappingLabel("", color: Palette.ink)
-    private var rowLabels: [(name: NSTextField, value: NSTextField)] = []
+    private let summaryLabel = SheetStyle.label("", color: Palette.inkSecondary)
     private let closeButton = PillButton(title: "关闭", prominent: true)
     private let padding = PlanSheet.horizontalPadding
 
-    private init(occurrence: WeeklyTaskOccurrence, execution: WeeklyTaskExecution, calendar: Calendar) {
+    private init(
+        occurrence: WeeklyTaskOccurrence,
+        executions: [WeeklyTaskExecution],
+        calendar: Calendar
+    ) {
         self.occurrence = occurrence
-        self.execution = execution
+        self.executions = executions
         self.calendar = calendar
         super.init()
     }
@@ -334,10 +346,11 @@ final class TaskExecutionDetailSheet: NSObject {
         calendar: Calendar,
         parentWindow: NSWindow?
     ) {
-        guard let execution = occurrence.execution else { return }
+        let records = occurrence.executions
+        guard !records.isEmpty else { return }
         let sheet = TaskExecutionDetailSheet(
             occurrence: occurrence,
-            execution: execution,
+            executions: records,
             calendar: calendar
         )
         sheet.prepareUI()
@@ -348,10 +361,11 @@ final class TaskExecutionDetailSheet: NSObject {
         occurrence: WeeklyTaskOccurrence,
         calendar: Calendar
     ) -> PlanSheetWindow? {
-        guard let execution = occurrence.execution else { return nil }
+        let records = occurrence.executions
+        guard !records.isEmpty else { return nil }
         let sheet = TaskExecutionDetailSheet(
             occurrence: occurrence,
-            execution: execution,
+            executions: records,
             calendar: calendar
         )
         sheet.prepareUI()
@@ -365,48 +379,114 @@ final class TaskExecutionDetailSheet: NSObject {
 
         titleLabel.stringValue = occurrence.title
         titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        let titleH = SheetStyle.wrappedHeight(occurrence.title, font: NSFont.systemFont(ofSize: 12.5, weight: .medium), width: innerWidth)
+        let titleFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        let titleH = SheetStyle.wrappedHeight(occurrence.title, font: titleFont, width: innerWidth)
         titleLabel.frame = NSRect(x: padding, y: 47, width: innerWidth, height: titleH + 2)
         form.addSubview(titleLabel)
 
-        let plannedStart = PlanTime.display(
-            startMinute: execution.plannedStartMinute,
-            timeLabel: nil
-        )
-        let rows: [(String, String)] = [
-            ("计划开始时间", plannedStart),
-            ("预计时长", WeeklyTimerFormat.durationText(minutes: execution.plannedDurationMinutes)),
-            ("实际开始时间", WeeklyTimerFormat.fullTimestamp(execution.actualStartedAt, calendar: calendar)),
-            ("实际完成时间", WeeklyTimerFormat.fullTimestamp(execution.actualCompletedAt, calendar: calendar)),
-            ("累计暂停时长", WeeklyTimerFormat.durationText(seconds: execution.pausedSeconds)),
-            ("实际有效执行", "\(WeeklyTimerFormat.durationText(seconds: execution.effectiveSeconds))（\(execution.effectiveMinutes) 分钟）"),
-            ("时长差值", WeeklyTimerPresentation.detailDifferenceText(execution)),
-            ("完成情况", WeeklyTimerPresentation.detailStatusText(execution))
-        ]
-
-        var y = 50 + titleH + 14
-        let rowHeight: CGFloat = 30
-        for (name, value) in rows {
-            let nameLabel = SheetStyle.label(name, color: Palette.inkSecondary)
-            nameLabel.frame = NSRect(x: padding, y: y + 5, width: 104, height: 16)
-            form.addSubview(nameLabel)
-            let valueLabel = SheetStyle.label(value, font: NSFont.systemFont(ofSize: 12.5, weight: .medium), color: Palette.ink)
-            valueLabel.lineBreakMode = .byTruncatingTail
-            valueLabel.frame = NSRect(x: padding + 112, y: y + 5, width: innerWidth - 112, height: 16)
-            form.addSubview(valueLabel)
-            rowLabels.append((nameLabel, valueLabel))
-            y += rowHeight
+        var headerBottom = 50 + titleH + 8
+        if executions.count > 1 {
+            let totalMinutes = executions.reduce(0) { $0 + $1.effectiveMinutes }
+            summaryLabel.stringValue = "共 \(executions.count) 条计时记录 · 累计有效 \(totalMinutes) 分钟（已纳入实际学习时长）"
+            summaryLabel.frame = NSRect(x: padding, y: headerBottom, width: innerWidth, height: 16)
+            form.addSubview(summaryLabel)
+            headerBottom += 22
         }
 
-        let buttonsY = y + 8
+        let recordGap: CGFloat = 14
+        let headingHeight: CGFloat = 20
+        let rowHeight: CGFloat = 28
+        let rowsPerRecord = 8
+        let recordHeight = headingHeight + 6 + CGFloat(rowsPerRecord) * rowHeight
+        let contentHeight = CGFloat(executions.count) * recordHeight
+            + CGFloat(max(0, executions.count - 1)) * recordGap
+        let scrollTop = headerBottom
+        let bottomReserve: CGFloat = 64
+        let desiredHeight = scrollTop + contentHeight + bottomReserve
+        let panelHeight = min(640, max(330, desiredHeight))
+        let scrollHeight = max(100, panelHeight - scrollTop - bottomReserve)
+
+        scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: scrollHeight)
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = contentHeight > scrollHeight + 0.5
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.horizontalScrollElasticity = .none
+        scrollView.verticalScrollElasticity = .automatic
+
+        let documentWidth = width - 8
+        scrollDocument.frame = NSRect(x: 0, y: 0, width: documentWidth, height: max(contentHeight, 1))
+        scrollView.documentView = scrollDocument
+        form.addSubview(scrollView)
+
+        let contentInnerWidth = documentWidth - padding * 2
+        var y: CGFloat = 2
+        let ordered = Array(executions.reversed())
+        for (offset, execution) in ordered.enumerated() {
+            let ordinal = executions.count - offset
+            let headingText = executions.count == 1
+                ? "本次执行 · \(WeeklyTimerPresentation.detailStatusText(execution))"
+                : "第 \(ordinal) 次计时 · \(WeeklyTimerPresentation.detailStatusText(execution))"
+            let recordHeading = SheetStyle.label(
+                headingText,
+                font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                color: Palette.accent
+            )
+            recordHeading.frame = NSRect(x: padding, y: y, width: contentInnerWidth, height: 18)
+            scrollDocument.addSubview(recordHeading)
+            y += headingHeight + 6
+
+            let plannedStart = PlanTime.display(
+                startMinute: execution.plannedStartMinute,
+                timeLabel: nil
+            )
+            let rows: [(String, String)] = [
+                ("计划开始时间", plannedStart),
+                ("预计时长", WeeklyTimerFormat.durationText(minutes: execution.plannedDurationMinutes)),
+                ("实际开始时间", WeeklyTimerFormat.fullTimestamp(execution.actualStartedAt, calendar: calendar)),
+                ("实际完成时间", WeeklyTimerFormat.fullTimestamp(execution.actualCompletedAt, calendar: calendar)),
+                ("累计暂停时长", WeeklyTimerFormat.durationText(seconds: execution.pausedSeconds)),
+                ("实际有效执行", "\(WeeklyTimerFormat.durationText(seconds: execution.effectiveSeconds))（\(execution.effectiveMinutes) 分钟）"),
+                ("时长差值", WeeklyTimerPresentation.detailDifferenceText(execution)),
+                ("完成情况", WeeklyTimerPresentation.detailStatusText(execution))
+            ]
+            let labelWidth: CGFloat = 104
+            for (name, value) in rows {
+                let nameLabel = SheetStyle.label(name, color: Palette.inkSecondary)
+                nameLabel.frame = NSRect(x: padding, y: y + 5, width: labelWidth, height: 16)
+                scrollDocument.addSubview(nameLabel)
+                let valueLabel = SheetStyle.label(
+                    value,
+                    font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                    color: Palette.ink
+                )
+                valueLabel.lineBreakMode = .byTruncatingTail
+                valueLabel.frame = NSRect(
+                    x: padding + labelWidth + 8,
+                    y: y + 5,
+                    width: max(40, contentInnerWidth - labelWidth - 8),
+                    height: 16
+                )
+                scrollDocument.addSubview(valueLabel)
+                y += rowHeight
+            }
+            y += recordGap
+        }
+
         closeButton.target = self
         closeButton.action = #selector(closePressed)
         closeButton.keyEquivalent = "\u{1b}"
-        closeButton.frame = NSRect(x: padding + innerWidth - 68, y: buttonsY, width: 68, height: 30)
+        closeButton.frame = NSRect(
+            x: padding + innerWidth - 68,
+            y: panelHeight - 20 - 30,
+            width: 68,
+            height: 30
+        )
         form.addSubview(closeButton)
 
-        let height = buttonsY + 30 + 20
-        let size = NSSize(width: width, height: height)
+        let size = NSSize(width: width, height: panelHeight)
         panel.contentView = form
         panel.setContentSize(size)
         form.frame = NSRect(origin: .zero, size: size)

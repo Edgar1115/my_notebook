@@ -357,16 +357,23 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
     public var templateId: UUID?
     public var isDone: Bool
     public var completedAt: Date?
-    /// Actual time the user spent, recorded separately from the plan. Marking
-    /// a task done never fills this in automatically.
+    /// Combined actual learning minutes: manual entry plus every saved timer
+    /// execution record. Marking a task done never fills this in automatically.
     public var actualMinutes: Int?
+    /// User-entered actual minutes, kept separate from timer contributions so
+    /// later timers or edits never overwrite manual time (and vice versa).
+    public var manualActualMinutes: Int?
     /// Active timing session bound to this occurrence, if one exists. Exactly
     /// one occurrence may carry a timer at a time (running or paused).
     public var timer: WeeklyTaskTimer?
-    /// Completed timer execution record. Kept separately from the mutable plan
-    /// fields so later template or plan edits never rewrite what happened.
-    public var execution: WeeklyTaskExecution?
+    /// All completed timer execution records, oldest first. Each record is an
+    /// immutable snapshot so re-timing a task never replaces earlier history.
+    public var executions: [WeeklyTaskExecution]
     public let createdAt: Date
+
+    /// Most recent execution record. Kept as a compatibility accessor for
+    /// callers that only need the latest result.
+    public var execution: WeeklyTaskExecution? { executions.last }
 
     public init(
         id: UUID = UUID(),
@@ -380,7 +387,9 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
         isDone: Bool = false,
         completedAt: Date? = nil,
         actualMinutes: Int? = nil,
+        manualActualMinutes: Int? = nil,
         timer: WeeklyTaskTimer? = nil,
+        executions: [WeeklyTaskExecution] = [],
         execution: WeeklyTaskExecution? = nil,
         createdAt: Date = Date()
     ) {
@@ -395,9 +404,92 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
         self.isDone = isDone
         self.completedAt = completedAt
         self.actualMinutes = actualMinutes
+        var merged = executions
+        if let execution, !merged.contains(execution) {
+            merged.append(execution)
+        }
+        self.executions = merged
+        if let manualActualMinutes {
+            self.manualActualMinutes = manualActualMinutes
+        } else if merged.isEmpty {
+            self.manualActualMinutes = actualMinutes
+        } else if let actualMinutes {
+            let timed = merged.reduce(0) { $0 + $1.effectiveMinutes }
+            self.manualActualMinutes = max(0, actualMinutes - timed)
+        } else {
+            self.manualActualMinutes = nil
+        }
         self.timer = timer
-        self.execution = execution
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, date, title, categoryId, startMinute, timeLabel, durationMinutes
+        case templateId, isDone, completedAt, actualMinutes, manualActualMinutes
+        case timer, executions, execution, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        date = try container.decode(LocalDate.self, forKey: .date)
+        title = try container.decode(String.self, forKey: .title)
+        categoryId = try container.decode(UUID.self, forKey: .categoryId)
+        startMinute = try container.decodeIfPresent(Int.self, forKey: .startMinute)
+        timeLabel = try container.decodeIfPresent(String.self, forKey: .timeLabel)
+        durationMinutes = try container.decode(Int.self, forKey: .durationMinutes)
+        templateId = try container.decodeIfPresent(UUID.self, forKey: .templateId)
+        isDone = try container.decode(Bool.self, forKey: .isDone)
+        completedAt = try container.decodeIfPresent(Date.self, forKey: .completedAt)
+        actualMinutes = try container.decodeIfPresent(Int.self, forKey: .actualMinutes)
+        timer = try container.decodeIfPresent(WeeklyTaskTimer.self, forKey: .timer)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+
+        // New files store `executions`; older files only have a single
+        // `execution`. Read both and de-duplicate an identical legacy mirror.
+        var merged = try container.decodeIfPresent([WeeklyTaskExecution].self, forKey: .executions) ?? []
+        if let legacy = try container.decodeIfPresent(WeeklyTaskExecution.self, forKey: .execution),
+           !merged.contains(legacy) {
+            merged.append(legacy)
+        }
+        executions = merged
+
+        if container.contains(.manualActualMinutes) {
+            manualActualMinutes = try container.decodeIfPresent(Int.self, forKey: .manualActualMinutes)
+        } else if !merged.isEmpty {
+            if let legacyTotal = actualMinutes {
+                let timed = merged.reduce(0) { $0 + $1.effectiveMinutes }
+                manualActualMinutes = max(0, legacyTotal - timed)
+            } else {
+                manualActualMinutes = nil
+            }
+        } else {
+            manualActualMinutes = actualMinutes
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(date, forKey: .date)
+        try container.encode(title, forKey: .title)
+        try container.encode(categoryId, forKey: .categoryId)
+        try container.encodeIfPresent(startMinute, forKey: .startMinute)
+        try container.encodeIfPresent(timeLabel, forKey: .timeLabel)
+        try container.encode(durationMinutes, forKey: .durationMinutes)
+        try container.encodeIfPresent(templateId, forKey: .templateId)
+        try container.encode(isDone, forKey: .isDone)
+        try container.encodeIfPresent(completedAt, forKey: .completedAt)
+        try container.encodeIfPresent(actualMinutes, forKey: .actualMinutes)
+        // Always write the key (even as null) so reloads know manual time is
+        // explicitly separated from timer records.
+        try container.encode(manualActualMinutes, forKey: .manualActualMinutes)
+        try container.encodeIfPresent(timer, forKey: .timer)
+        if !executions.isEmpty {
+            try container.encode(executions, forKey: .executions)
+            try container.encode(executions.last, forKey: .execution)
+        }
+        try container.encode(createdAt, forKey: .createdAt)
     }
 
     public var isRecurring: Bool { templateId != nil }
@@ -424,8 +516,14 @@ public struct WeeklyTaskTimer: Codable, Equatable {
     public var startedAt: Date
     /// Start of the currently running segment; nil while paused.
     public var segmentStartedAt: Date?
-    /// Effective seconds from all completed running segments.
+    /// Effective seconds from all completed running segments that have been
+    /// confirmed to disk (or absorbed at pause/checkpoint/retry).
     public var accumulatedSeconds: TimeInterval
+    /// Confirmed paused duration. The currently open pause is added when the
+    /// user resumes or completes the task.
+    public var accumulatedPausedSeconds: TimeInterval
+    /// Wall-clock timestamp of the last successful checkpoint while running.
+    public var checkpointedAt: Date?
     /// Timestamp when the timer was last paused, if paused.
     public var pausedAt: Date?
     /// Plan values captured when timing began, so template edits during the
@@ -441,6 +539,8 @@ public struct WeeklyTaskTimer: Codable, Equatable {
         startedAt: Date,
         segmentStartedAt: Date? = nil,
         accumulatedSeconds: TimeInterval = 0,
+        accumulatedPausedSeconds: TimeInterval = 0,
+        checkpointedAt: Date? = nil,
         pausedAt: Date? = nil,
         plannedStartMinute: Int? = nil,
         plannedDurationMinutes: Int,
@@ -450,6 +550,8 @@ public struct WeeklyTaskTimer: Codable, Equatable {
         self.startedAt = startedAt
         self.segmentStartedAt = segmentStartedAt
         self.accumulatedSeconds = max(0, accumulatedSeconds)
+        self.accumulatedPausedSeconds = max(0, accumulatedPausedSeconds)
+        self.checkpointedAt = checkpointedAt
         self.pausedAt = pausedAt
         self.plannedStartMinute = plannedStartMinute
         self.plannedDurationMinutes = max(1, plannedDurationMinutes)
@@ -457,7 +559,8 @@ public struct WeeklyTaskTimer: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case state, startedAt, segmentStartedAt, accumulatedSeconds, pausedAt
+        case state, startedAt, segmentStartedAt, accumulatedSeconds
+        case accumulatedPausedSeconds, checkpointedAt, pausedAt
         case plannedStartMinute, plannedDurationMinutes, needsRecoveryConfirmation
     }
 
@@ -468,22 +571,36 @@ public struct WeeklyTaskTimer: Codable, Equatable {
         segmentStartedAt = try container.decodeIfPresent(Date.self, forKey: .segmentStartedAt)
         accumulatedSeconds = max(0, try container.decodeIfPresent(TimeInterval.self, forKey: .accumulatedSeconds) ?? 0)
         pausedAt = try container.decodeIfPresent(Date.self, forKey: .pausedAt)
+        checkpointedAt = try container.decodeIfPresent(Date.self, forKey: .checkpointedAt)
+        if let paused = try container.decodeIfPresent(TimeInterval.self, forKey: .accumulatedPausedSeconds) {
+            accumulatedPausedSeconds = max(0, paused)
+        } else if let pausedAt {
+            // Legacy timers only stored wall timestamps. Preserve the pause
+            // span known when the timer was persisted.
+            accumulatedPausedSeconds = max(
+                0,
+                pausedAt.timeIntervalSince(startedAt) - accumulatedSeconds
+            )
+        } else {
+            accumulatedPausedSeconds = 0
+        }
         plannedStartMinute = try container.decodeIfPresent(Int.self, forKey: .plannedStartMinute)
         plannedDurationMinutes = max(1, try container.decodeIfPresent(Int.self, forKey: .plannedDurationMinutes) ?? 1)
         needsRecoveryConfirmation = try container.decodeIfPresent(Bool.self, forKey: .needsRecoveryConfirmation) ?? false
     }
 
-    /// Effective active seconds at `date`, excluding pauses. Never negative
-    /// even if the system clock moves backwards.
+    /// Effective active seconds using wall timestamps. Kept for legacy/debug
+    /// calculations; live timing uses a monotonic clock through the store.
     public func activeSeconds(at date: Date) -> TimeInterval {
         let base = max(0, accumulatedSeconds)
         guard state == .running else { return base }
         let segmentStart = segmentStartedAt ?? startedAt
-        return base + max(0, date.timeIntervalSince(segmentStart))
+        let anchor = checkpointedAt.map { max(segmentStart, $0) } ?? segmentStart
+        return base + max(0, date.timeIntervalSince(anchor))
     }
 
-    public func status(at date: Date) -> WeeklyTaskTimerStatus {
-        let active = activeSeconds(at: date)
+    public func status(activeSeconds: TimeInterval, at date: Date) -> WeeklyTaskTimerStatus {
+        let active = max(0, activeSeconds)
         let planned = TimeInterval(max(1, plannedDurationMinutes) * 60)
         let wall = max(0, date.timeIntervalSince(startedAt))
         return WeeklyTaskTimerStatus(
@@ -497,6 +614,10 @@ public struct WeeklyTaskTimer: Codable, Equatable {
             isOvertime: active >= planned,
             needsRecoveryConfirmation: needsRecoveryConfirmation
         )
+    }
+
+    public func status(at date: Date) -> WeeklyTaskTimerStatus {
+        status(activeSeconds: activeSeconds(at: date), at: date)
     }
 }
 

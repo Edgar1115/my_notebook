@@ -362,13 +362,13 @@ final class RootView: NSView, NSTextFieldDelegate {
 
     @objc private func systemWillSleep(_ notification: Notification) {
         guard weeklyStore.activeTimerOccurrence()?.timer?.state == .running else { return }
-        _ = weeklyStore.pauseActiveTimerForLifecycle(at: Date())
+        _ = weeklyStore.pauseActiveTimerForLifecycle()
         refreshTimerBar()
     }
 
     // MARK: - Global timer bar
 
-    private func refreshTimerBar(now: Date = Date()) {
+    private func refreshTimerBar(now: Date? = nil) {
         let pending = weeklyStore.hasPendingTimerSave
         let saveError = pending ? (weeklyStore.lastSaveError ?? "计时记录保存失败") : nil
         let wasHidden = timerBar.isHidden
@@ -428,36 +428,36 @@ final class RootView: NSView, NSTextFieldDelegate {
     }
 
     private func timerTicked() {
-        let now = Date()
-        refreshTimerBar(now: now)
-        weeklyView?.refreshTimerDisplay(at: now)
+        // Low-frequency checkpoint: the store only writes once every 30
+        // monotonic seconds have elapsed since the last confirmed save.
+        _ = weeklyStore.checkpointActiveTimerIfNeeded()
+        refreshTimerBar()
+        weeklyView?.refreshTimerDisplay()
     }
 
     private func toggleActiveTimer() {
         guard let active = weeklyStore.activeTimerOccurrence() else { return }
-        let now = Date()
         let succeeded: Bool
         if active.timer?.state == .running {
-            succeeded = weeklyStore.pauseTimer(id: active.id, at: now)
+            succeeded = weeklyStore.pauseTimer(id: active.id)
         } else {
-            succeeded = weeklyStore.resumeTimer(id: active.id, at: now)
+            succeeded = weeklyStore.resumeTimer(id: active.id)
         }
         if !succeeded, let message = weeklyStore.lastTimerError {
             weeklyView?.showTimerExternalError(message)
         }
-        refreshTimerBar(now: now)
-        weeklyView?.refreshTimerDisplay(at: now)
+        refreshTimerBar()
+        weeklyView?.refreshTimerDisplay()
     }
 
     private func completeActiveTimer() {
         guard let active = weeklyStore.activeTimerOccurrence() else { return }
-        let now = Date()
-        let succeeded = weeklyStore.completeTimedTask(id: active.id, at: now)
+        let succeeded = weeklyStore.completeTimedTask(id: active.id)
         if !succeeded, let message = weeklyStore.lastTimerError {
             weeklyView?.showTimerExternalError(message)
         }
-        refreshTimerBar(now: now)
-        weeklyView?.refreshTimerDisplay(at: now)
+        refreshTimerBar()
+        weeklyView?.refreshTimerDisplay()
     }
 
     private func cancelActiveTimer() {

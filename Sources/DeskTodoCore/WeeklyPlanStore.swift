@@ -82,22 +82,31 @@ public final class WeeklyPlanStore {
 
     private let fileManager: FileManager
     private let now: () -> Date
+    private let monotonicNow: () -> TimeInterval
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     /// Set when a corrupt original could not be moved aside; every later write
     /// is refused so the only copy of the original file is never overwritten.
     private var writesBlocked = false
 
+    // Runtime-only monotonic anchors. They are never persisted because a
+    // reboot resets the monotonic clock; loaded timers always start paused.
+    private var activeSegmentMonotonicStart: TimeInterval?
+    private var activePauseMonotonicStart: TimeInterval?
+    private var lastCheckpointMonotonic: TimeInterval?
+
     public init(
         fileURL: URL,
         calendar: Calendar = .weeklyPlan(),
         fileManager: FileManager = .default,
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        monotonicNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.fileURL = fileURL
         self.calendar = calendar
         self.fileManager = fileManager
         self.now = now
+        self.monotonicNow = monotonicNow
 
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -146,6 +155,28 @@ public final class WeeklyPlanStore {
             ?? TaskCategory.otherID
     }
 
+    /// Actual learning minutes are the manual baseline plus the rounded
+    /// effective minutes of every immutable timer execution record. Timer
+    /// contributions are never written into the manual baseline and vice
+    /// versa, so repeated timing cannot overwrite or double count them.
+    private func combinedActualMinutes(
+        manual: Int?,
+        executions: [WeeklyTaskExecution]
+    ) -> Int? {
+        let timed = executions.reduce(0) { $0 + $1.effectiveMinutes }
+        if manual == nil && executions.isEmpty {
+            return nil
+        }
+        return max(0, (manual ?? 0) + timed)
+    }
+
+    private func recomputeActualMinutes(_ occurrence: inout WeeklyTaskOccurrence) {
+        occurrence.actualMinutes = combinedActualMinutes(
+            manual: occurrence.manualActualMinutes,
+            executions: occurrence.executions
+        )
+    }
+
     public func category(id: UUID) -> TaskCategory? {
         categories.first(where: { $0.id == id })
     }
@@ -163,6 +194,12 @@ public final class WeeklyPlanStore {
     /// Loads data from disk. A missing file starts with the starter categories
     /// and no templates; a corrupt (or newer-version) file is moved aside so it
     /// is never silently overwritten.
+    private func resetRuntimeClocks() {
+        activeSegmentMonotonicStart = nil
+        activePauseMonotonicStart = nil
+        lastCheckpointMonotonic = nil
+    }
+
     public func load() {
         lastLoadIssue = nil
         lastSaveError = nil
@@ -170,6 +207,7 @@ public final class WeeklyPlanStore {
         hasPendingTimerSave = false
         timerRecoveryNotice = nil
         writesBlocked = false
+        resetRuntimeClocks()
         guard fileManager.fileExists(atPath: fileURL.path) else {
             categories = TaskCategory.defaultCategories
             templates = []
@@ -257,8 +295,9 @@ public final class WeeklyPlanStore {
                 occurrence.timeLabel = occurrence.startMinute == nil
                     ? WeeklyPlanValidation.normalizedTimeLabel(occurrence.timeLabel)
                     : nil
-                if !WeeklyPlanValidation.validActualMinutes(occurrence.actualMinutes) {
-                    occurrence.actualMinutes = nil
+                if let manual = occurrence.manualActualMinutes,
+                   !WeeklyPlanValidation.validActualMinutes(manual) {
+                    occurrence.manualActualMinutes = nil
                 }
                 if occurrence.isDone {
                     occurrence.completedAt = occurrence.completedAt ?? occurrence.createdAt
@@ -270,6 +309,9 @@ public final class WeeklyPlanStore {
                     normalized.accumulatedSeconds = normalized.accumulatedSeconds.isFinite
                         ? max(0, normalized.accumulatedSeconds)
                         : 0
+                    normalized.accumulatedPausedSeconds = normalized.accumulatedPausedSeconds.isFinite
+                        ? max(0, normalized.accumulatedPausedSeconds)
+                        : 0
                     normalized.plannedDurationMinutes = min(
                         1440,
                         max(1, normalized.plannedDurationMinutes)
@@ -280,8 +322,9 @@ public final class WeeklyPlanStore {
                     }
                     if normalized.state == .running || normalized.segmentStartedAt != nil && normalized.state == .paused {
                         // A persisted running timer means the previous process
-                        // did not pause cleanly. Freeze only confirmed progress;
-                        // the offline segment is unconfirmed and discarded.
+                        // did not pause cleanly. Freeze only confirmed progress
+                        // (including the last low-frequency checkpoint); the
+                        // offline segment after it is unconfirmed and dropped.
                         normalized.state = .paused
                         normalized.segmentStartedAt = nil
                         normalized.pausedAt = normalized.pausedAt ?? now()
@@ -292,8 +335,8 @@ public final class WeeklyPlanStore {
                     }
                     occurrence.timer = normalized
                 }
-                if let execution = occurrence.execution {
-                    var normalized = execution
+                var normalizedExecutions: [WeeklyTaskExecution] = []
+                for var normalized in occurrence.executions {
                     normalized.plannedDurationMinutes = min(
                         1440,
                         max(1, normalized.plannedDurationMinutes)
@@ -304,8 +347,13 @@ public final class WeeklyPlanStore {
                     normalized.effectiveSeconds = normalized.effectiveSeconds.isFinite
                         ? max(0, normalized.effectiveSeconds)
                         : 0
-                    occurrence.execution = normalized
+                    normalizedExecutions.append(normalized)
                 }
+                occurrence.executions = normalizedExecutions
+                occurrence.actualMinutes = combinedActualMinutes(
+                    manual: occurrence.manualActualMinutes,
+                    executions: normalizedExecutions
+                )
                 cleanedOccurrences.append(occurrence)
             }
             var cleanedExceptions: [WeeklyTaskException] = []
@@ -825,7 +873,7 @@ public final class WeeklyPlanStore {
                     let keep = occurrence.isDone
                         || occurrence.actualMinutes != nil
                         || occurrence.timer != nil
-                        || occurrence.execution != nil
+                        || !occurrence.executions.isEmpty
                         || modifiedDates.contains(occurrence.date)
                     guard keep else { return nil }
                     var copy = occurrence
@@ -866,7 +914,7 @@ public final class WeeklyPlanStore {
                 kept.append(occurrence)
                 continue
             }
-            if occurrence.timer != nil || occurrence.execution != nil {
+            if occurrence.timer != nil || !occurrence.executions.isEmpty {
                 // Timing data is bound to the occurrence; template changes
                 // never alter or remove an active or recorded execution.
                 kept.append(occurrence)
@@ -964,6 +1012,7 @@ public final class WeeklyPlanStore {
             durationMinutes: fields.durationMinutes,
             templateId: nil,
             actualMinutes: actualMinutes,
+            manualActualMinutes: actualMinutes,
             createdAt: now()
         )
         weeks[weekIndex].occurrences.append(occurrence)
@@ -1004,11 +1053,12 @@ public final class WeeklyPlanStore {
               let occurrenceIndex = weeks[weekIndex].occurrences.firstIndex(where: { $0.id == id }) else {
             return false
         }
-        guard weeks[weekIndex].occurrences[occurrenceIndex].actualMinutes != minutes else {
+        guard weeks[weekIndex].occurrences[occurrenceIndex].manualActualMinutes != minutes else {
             return false
         }
         let snapshot = takeSnapshot()
-        weeks[weekIndex].occurrences[occurrenceIndex].actualMinutes = minutes
+        weeks[weekIndex].occurrences[occurrenceIndex].manualActualMinutes = minutes
+        recomputeActualMinutes(&weeks[weekIndex].occurrences[occurrenceIndex])
         return commitOrRollback(snapshot)
     }
 
@@ -1057,7 +1107,8 @@ public final class WeeklyPlanStore {
         updated.startMinute = fields.startMinute
         updated.timeLabel = fields.timeLabel
         updated.durationMinutes = fields.durationMinutes
-        updated.actualMinutes = actualMinutes
+        updated.manualActualMinutes = actualMinutes
+        recomputeActualMinutes(&updated)
         if effectiveScope == .occurrenceOnly {
             // Keep the original template id and date association; the
             // exception record tells template reconciliation to leave it alone.
@@ -1100,7 +1151,7 @@ public final class WeeklyPlanStore {
                     guard other.templateId == templateId,
                           !other.isDone,
                           other.timer == nil,
-                          other.execution == nil,
+                          other.executions.isEmpty,
                           other.date > originalDate,
                           !hasException(templateId: templateId, date: other.date, inWeek: index) else {
                         continue
@@ -1168,29 +1219,78 @@ public final class WeeklyPlanStore {
         return weeks[location.weekIndex].occurrences[location.occurrenceIndex]
     }
 
+    /// Resolves wall-clock and monotonic timestamps for a timer operation.
+    ///
+    /// Production callers omit both values so wall timestamps come from `now`
+    /// and elapsed time comes from the monotonic clock. Deterministic callers
+    /// (tests and legacy debug paths) may pass an explicit wall `date`; unless
+    /// they also pass `monotonicNow`, the wall date itself is used as the
+    /// monotonic coordinate so existing explicit-timestamp tests stay stable.
+    private func resolveTiming(
+        at date: Date?,
+        monotonicNow explicitMonotonic: TimeInterval?
+    ) -> (wall: Date, monotonic: TimeInterval) {
+        let wall = date ?? now()
+        let monotonic: TimeInterval
+        if let explicitMonotonic {
+            monotonic = explicitMonotonic
+        } else if date != nil {
+            monotonic = wall.timeIntervalSinceReferenceDate
+        } else {
+            monotonic = monotonicNow()
+        }
+        return (wall, monotonic)
+    }
+
+    private func runningSegmentSeconds(until monotonic: TimeInterval) -> TimeInterval {
+        guard let start = activeSegmentMonotonicStart else { return 0 }
+        return max(0, monotonic - start)
+    }
+
+    private func effectiveSeconds(
+        for timer: WeeklyTaskTimer,
+        at monotonic: TimeInterval
+    ) -> TimeInterval {
+        let base = max(0, timer.accumulatedSeconds)
+        guard timer.state == .running else { return base }
+        return base + runningSegmentSeconds(until: monotonic)
+    }
+
     public func activeTimerStatus(
-        at date: Date = Date()
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
     ) -> (occurrence: WeeklyTaskOccurrence, status: WeeklyTaskTimerStatus)? {
         guard let occurrence = activeTimerOccurrence(), let timer = occurrence.timer else { return nil }
-        return (occurrence, timer.status(at: date))
+        let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
+        let active = effectiveSeconds(for: timer, at: timing.monotonic)
+        return (occurrence, timer.status(activeSeconds: active, at: timing.wall))
     }
 
     public func timerStatus(
         for occurrence: WeeklyTaskOccurrence,
-        at date: Date = Date()
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
     ) -> WeeklyTaskTimerStatus? {
-        occurrence.timer?.status(at: date)
+        let current = self.occurrence(id: occurrence.id) ?? occurrence
+        guard let timer = current.timer else { return nil }
+        let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
+        let active = effectiveSeconds(for: timer, at: timing.monotonic)
+        return timer.status(activeSeconds: active, at: timing.wall)
     }
 
     public func timerStatus(
         forOccurrenceId id: UUID,
-        at date: Date = Date()
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
     ) -> WeeklyTaskTimerStatus? {
-        occurrence(id: id)?.timer?.status(at: date)
+        guard let occurrence = occurrence(id: id) else { return nil }
+        return timerStatus(for: occurrence, at: date, monotonicNow: monotonicNow)
     }
 
     /// Keeps the in-memory timer mutation alive even when the disk write fails
     /// and marks `hasPendingTimerSave` so the UI can expose a retry action.
+    /// The return value means "mutation applied in memory", not "saved";
+    /// callers that need disk confirmation must check `hasPendingTimerSave`.
     @discardableResult
     private func persistTimerMutation() -> Bool {
         do {
@@ -1213,10 +1313,28 @@ public final class WeeklyPlanStore {
     }
 
     @discardableResult
-    public func retryPendingSave() -> Bool {
+    public func retryPendingSave(
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
+    ) -> Bool {
         guard hasPendingTimerSave else {
             lastSaveError = nil
             return true
+        }
+        if let location = activeTimerLocation(),
+           let timer = weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer,
+           timer.state == .running,
+           !timer.needsRecoveryConfirmation {
+            // Absorb elapsed monotonic time before writing so a successful
+            // retry also acts as a confirmed checkpoint.
+            let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
+            var updated = timer
+            updated.accumulatedSeconds = max(0, timer.accumulatedSeconds)
+                + runningSegmentSeconds(until: timing.monotonic)
+            updated.checkpointedAt = timing.wall
+            weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = updated
+            activeSegmentMonotonicStart = timing.monotonic
+            lastCheckpointMonotonic = timing.monotonic
         }
         do {
             try persist()
@@ -1232,8 +1350,59 @@ public final class WeeklyPlanStore {
         }
     }
 
+    /// Persists confirmed effective seconds while the timer keeps running.
+    /// Called at low frequency (every 30–60 seconds), never on ticker frames.
     @discardableResult
-    public func startTimer(id: UUID, at date: Date? = nil) -> Bool {
+    public func checkpointActiveTimer(
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
+    ) -> Bool {
+        guard let location = activeTimerLocation(),
+              let timer = weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer,
+              timer.state == .running,
+              !timer.needsRecoveryConfirmation,
+              timerRecoveryNotice == nil else {
+            return false
+        }
+        let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
+        var updated = timer
+        updated.accumulatedSeconds = max(0, timer.accumulatedSeconds)
+            + runningSegmentSeconds(until: timing.monotonic)
+        updated.checkpointedAt = timing.wall
+        weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = updated
+        activeSegmentMonotonicStart = timing.monotonic
+        lastCheckpointMonotonic = timing.monotonic
+        return persistTimerMutation()
+    }
+
+    /// Checkpoints only once `interval` monotonic seconds have elapsed since
+    /// the last confirmed checkpoint. Repeated ticker calls therefore do no
+    /// disk I/O until a checkpoint is actually due.
+    @discardableResult
+    public func checkpointActiveTimerIfNeeded(
+        interval: TimeInterval = 30,
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
+    ) -> Bool {
+        guard let location = activeTimerLocation(),
+              let timer = weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer,
+              timer.state == .running,
+              !timer.needsRecoveryConfirmation,
+              timerRecoveryNotice == nil else {
+            return false
+        }
+        let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
+        let reference = lastCheckpointMonotonic ?? activeSegmentMonotonicStart ?? timing.monotonic
+        guard timing.monotonic - reference >= max(1, interval) else { return false }
+        return checkpointActiveTimer(at: timing.wall, monotonicNow: timing.monotonic)
+    }
+
+    @discardableResult
+    public func startTimer(
+        id: UUID,
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
+    ) -> Bool {
         lastSaveError = nil
         lastTimerError = nil
         guard let location = occurrenceLocation(id: id) else {
@@ -1260,22 +1429,31 @@ public final class WeeklyPlanStore {
             lastTimerError = "已有任务「\(active.title)」正在计时，请先完成或取消当前计时"
             return false
         }
-        let timestamp = date ?? now()
+        let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
         let timer = WeeklyTaskTimer(
             state: .running,
-            startedAt: timestamp,
-            segmentStartedAt: timestamp,
+            startedAt: timing.wall,
+            segmentStartedAt: timing.wall,
             accumulatedSeconds: 0,
+            accumulatedPausedSeconds: 0,
+            checkpointedAt: nil,
             pausedAt: nil,
             plannedStartMinute: occurrence.startMinute,
             plannedDurationMinutes: occurrence.durationMinutes
         )
         weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = timer
+        activeSegmentMonotonicStart = timing.monotonic
+        activePauseMonotonicStart = nil
+        lastCheckpointMonotonic = timing.monotonic
         return persistTimerMutation()
     }
 
     @discardableResult
-    public func pauseTimer(id: UUID, at date: Date? = nil) -> Bool {
+    public func pauseTimer(
+        id: UUID,
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
+    ) -> Bool {
         lastSaveError = nil
         lastTimerError = nil
         guard let location = occurrenceLocation(id: id) else {
@@ -1292,20 +1470,27 @@ public final class WeeklyPlanStore {
             // Duplicate pause click: already paused, no extra save.
             return false
         }
-        let timestamp = date ?? now()
+        let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
         var updated = timer
-        let segmentStart = timer.segmentStartedAt ?? timer.startedAt
         updated.accumulatedSeconds = max(0, timer.accumulatedSeconds)
-            + max(0, timestamp.timeIntervalSince(segmentStart))
+            + runningSegmentSeconds(until: timing.monotonic)
         updated.state = .paused
         updated.segmentStartedAt = nil
-        updated.pausedAt = timestamp
+        updated.pausedAt = timing.wall
+        updated.checkpointedAt = timing.wall
         weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = updated
+        activeSegmentMonotonicStart = nil
+        activePauseMonotonicStart = timing.monotonic
+        lastCheckpointMonotonic = nil
         return persistTimerMutation()
     }
 
     @discardableResult
-    public func resumeTimer(id: UUID, at date: Date? = nil) -> Bool {
+    public func resumeTimer(
+        id: UUID,
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
+    ) -> Bool {
         lastSaveError = nil
         lastTimerError = nil
         guard let location = occurrenceLocation(id: id) else {
@@ -1330,17 +1515,34 @@ public final class WeeklyPlanStore {
             lastTimerError = "已有任务「\(active.title)」正在计时，请先完成或取消"
             return false
         }
-        let timestamp = date ?? now()
+        let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
         var updated = timer
+        if let pauseStart = activePauseMonotonicStart {
+            updated.accumulatedPausedSeconds = max(0, timer.accumulatedPausedSeconds)
+                + max(0, timing.monotonic - pauseStart)
+        } else if let pausedAt = timer.pausedAt {
+            // Paused across an app restart: no runtime monotonic anchor exists,
+            // so fall back to the persisted wall timestamps.
+            updated.accumulatedPausedSeconds = max(0, timer.accumulatedPausedSeconds)
+                + max(0, timing.wall.timeIntervalSince(pausedAt))
+        }
         updated.state = .running
-        updated.segmentStartedAt = timestamp
+        updated.segmentStartedAt = timing.wall
         updated.pausedAt = nil
+        updated.checkpointedAt = nil
         weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = updated
+        activeSegmentMonotonicStart = timing.monotonic
+        activePauseMonotonicStart = nil
+        lastCheckpointMonotonic = timing.monotonic
         return persistTimerMutation()
     }
 
     @discardableResult
-    public func completeTimedTask(id: UUID, at date: Date? = nil) -> Bool {
+    public func completeTimedTask(
+        id: UUID,
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
+    ) -> Bool {
         lastSaveError = nil
         lastTimerError = nil
         guard let location = occurrenceLocation(id: id) else {
@@ -1356,30 +1558,34 @@ public final class WeeklyPlanStore {
             lastTimerError = "请先确认异常退出恢复提示，再完成或继续计时"
             return false
         }
-        let timestamp = date ?? now()
-        let effective = max(0, timer.activeSeconds(at: timestamp))
-        let paused = max(0, timestamp.timeIntervalSince(timer.startedAt) - effective)
-        let plannedStart = timer.plannedStartMinute
-        let plannedDuration = timer.plannedDurationMinutes
+        let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
+        var effective = max(0, timer.accumulatedSeconds)
+        var paused = max(0, timer.accumulatedPausedSeconds)
+        if timer.state == .running {
+            effective += runningSegmentSeconds(until: timing.monotonic)
+        } else if let pauseStart = activePauseMonotonicStart {
+            paused += max(0, timing.monotonic - pauseStart)
+        } else if let pausedAt = timer.pausedAt {
+            paused += max(0, timing.wall.timeIntervalSince(pausedAt))
+        }
+        effective = max(0, effective)
+        paused = max(0, paused)
         let execution = WeeklyTaskExecution(
-            plannedStartMinute: plannedStart,
-            plannedDurationMinutes: plannedDuration,
+            plannedStartMinute: timer.plannedStartMinute,
+            plannedDurationMinutes: timer.plannedDurationMinutes,
             actualStartedAt: timer.startedAt,
-            actualCompletedAt: timestamp,
+            actualCompletedAt: timing.wall,
             pausedSeconds: paused,
             effectiveSeconds: effective
         )
         var occurrence = weeks[location.weekIndex].occurrences[location.occurrenceIndex]
-        let baseMinutes = occurrence.actualMinutes ?? 0
-        occurrence.actualMinutes = min(
-            1440,
-            baseMinutes + WeeklyTimerFormat.roundedMinutes(effective)
-        )
-        occurrence.execution = execution
+        occurrence.executions.append(execution)
+        recomputeActualMinutes(&occurrence)
         occurrence.timer = nil
         occurrence.isDone = true
-        occurrence.completedAt = timestamp
+        occurrence.completedAt = timing.wall
         weeks[location.weekIndex].occurrences[location.occurrenceIndex] = occurrence
+        resetRuntimeClocks()
         return persistTimerMutation()
     }
 
@@ -1394,6 +1600,7 @@ public final class WeeklyPlanStore {
             return false
         }
         weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = nil
+        resetRuntimeClocks()
         if timerRecoveryNotice?.occurrenceId == id {
             timerRecoveryNotice = nil
         }
@@ -1419,24 +1626,31 @@ public final class WeeklyPlanStore {
     /// and persists all confirmed progress. After wake the user must
     /// explicitly press 「继续」; no automatic resume happens.
     @discardableResult
-    public func pauseActiveTimerForLifecycle(at date: Date = Date()) -> Bool {
+    public func pauseActiveTimerForLifecycle(
+        at date: Date? = nil,
+        monotonicNow: TimeInterval? = nil
+    ) -> Bool {
         lastSaveError = nil
         if let location = activeTimerLocation() {
             let occurrence = weeks[location.weekIndex].occurrences[location.occurrenceIndex]
             if var timer = occurrence.timer, timer.state == .running, !timer.needsRecoveryConfirmation {
                 lastTimerError = nil
-                let segmentStart = timer.segmentStartedAt ?? timer.startedAt
+                let timing = resolveTiming(at: date, monotonicNow: monotonicNow)
                 timer.accumulatedSeconds = max(0, timer.accumulatedSeconds)
-                    + max(0, date.timeIntervalSince(segmentStart))
+                    + runningSegmentSeconds(until: timing.monotonic)
                 timer.state = .paused
                 timer.segmentStartedAt = nil
-                timer.pausedAt = date
+                timer.pausedAt = timing.wall
+                timer.checkpointedAt = timing.wall
                 weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = timer
+                activeSegmentMonotonicStart = nil
+                activePauseMonotonicStart = timing.monotonic
+                lastCheckpointMonotonic = nil
                 return persistTimerMutation()
             }
         }
         if hasPendingTimerSave {
-            return retryPendingSave()
+            return retryPendingSave(at: date, monotonicNow: monotonicNow)
         }
         return true
     }

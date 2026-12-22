@@ -256,7 +256,7 @@ final class TaskEditorSheet: NSObject {
     private let actualRowLabel = SheetStyle.label("实际时长")
     private let actualField = SheetStyle.textField(placeholder: "留空")
     private let actualSuffix = SheetStyle.label("分钟（可选）", font: Typography.sheetHint, color: Palette.inkTertiary)
-    private let actualNote = SheetStyle.wrappingLabel("计划时长与实际学习时长分开记录；勾选完成不会自动填入实际时长。")
+    private let actualNote = SheetStyle.wrappingLabel("计划时长与实际学习时长分开记录；此处为手动记录，计时完成的有效时长会另行累计，互不覆盖。")
     private let errorLabel = SheetStyle.label("", font: Typography.sheetHint, color: Palette.danger)
     private let cancelButton = PillButton(title: "取消")
     private let saveButton = PillButton(title: "保存", prominent: true)
@@ -394,7 +394,7 @@ final class TaskEditorSheet: NSObject {
         timeLabelField.toolTip = "不固定开始时间时可写 睡前、上午等；留空显示「随时」"
         timeLabelField.placeholderString = "如 睡前（留空=随时）"
         durationField.toolTip = "预计花费的分钟数，1–1440"
-        actualField.toolTip = "实际完成的分钟数，可留空；与计划时长分开统计"
+        actualField.toolTip = "手动记录的实际分钟数，可留空；计时记录会额外累计，不会覆盖此处"
 
         errorLabel.isHidden = true
         actualNote.maximumNumberOfLines = 0
@@ -441,7 +441,7 @@ final class TaskEditorSheet: NSObject {
                 timeLabelField.stringValue = occurrence.timeLabel ?? ""
             }
             durationField.stringValue = "\(occurrence.durationMinutes)"
-            actualField.stringValue = occurrence.actualMinutes.map(String.init) ?? ""
+            actualField.stringValue = occurrence.manualActualMinutes.map(String.init) ?? ""
             if occurrenceTemplateExists {
                 scopeControl.selectedSegment = 0
                 scopeControl.isHidden = false
@@ -758,7 +758,7 @@ final class TaskEditorSheet: NSObject {
             if planUnchanged {
                 // Recording/clearing actual time alone must go through the
                 // dedicated path: no modified exception, no template change.
-                guard actual == occurrence.actualMinutes
+                guard actual == occurrence.manualActualMinutes
                     || store.setActualMinutes(id: occurrence.id, minutes: actual) else {
                     showError(store.lastSaveError ?? "无法保存实际时长，请检查输入")
                     return

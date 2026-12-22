@@ -705,6 +705,18 @@ final class SelfTestRunner {
         expect(rootView.weeklyView?.isHidden == true, "待办标签下隐藏周计划视图")
     }
 
+    private func allLabelTexts(in view: NSView?) -> [String] {
+        guard let view else { return [] }
+        var result: [String] = []
+        if let field = view as? NSTextField {
+            result.append(field.stringValue)
+        }
+        for subview in view.subviews {
+            result.append(contentsOf: allLabelTexts(in: subview))
+        }
+        return result
+    }
+
     private func expectSubviewsInside(_ panel: NSPanel, _ name: String) {
         guard let content = panel.contentView else {
             expect(false, "\(name) 缺少内容视图")
@@ -1390,6 +1402,58 @@ final class SelfTestRunner {
         bar.debugCancelButton.performClick(nil)
         WeeklyTimerDialogs.cancelConfirmationOverride = nil
         expect(weeklyStore.occurrence(id: taskB.id)?.timer == nil && bar.isHidden, "保存重试自检后清理计时状态")
+
+        // Multiple timing sessions on the same task keep independent history
+        // records and never overwrite manual or earlier timed actual minutes.
+        let historyBase = Date()
+        expect(weeklyStore.startTimer(
+            id: taskB.id,
+            at: historyBase,
+            monotonicNow: 2000
+        ), "可为历史记录自检开始第一次计时")
+        expect(weeklyStore.completeTimedTask(
+            id: taskB.id,
+            at: historyBase.addingTimeInterval(600),
+            monotonicNow: 2600
+        ), "第一次计时可手动完成")
+        expect(weeklyStore.toggleOccurrence(id: taskB.id), "完成任务可重新标记为未完成")
+        expect(
+            weeklyStore.occurrence(id: taskB.id)?.executions.count == 1
+                && weeklyStore.occurrence(id: taskB.id)?.actualMinutes == 10,
+            "重新标记未完成保留已有执行记录与实际时长"
+        )
+        expect(weeklyStore.startTimer(
+            id: taskB.id,
+            at: historyBase.addingTimeInterval(900),
+            monotonicNow: 3000
+        ), "可对同一任务开始第二次计时")
+        expect(weeklyStore.completeTimedTask(
+            id: taskB.id,
+            at: historyBase.addingTimeInterval(1200),
+            monotonicNow: 3300
+        ), "第二次计时可手动完成")
+        let historyOccurrence = weeklyStore.occurrence(id: taskB.id)
+        expect(historyOccurrence?.executions.count == 2, "同一任务保留两条独立执行记录")
+        expect(historyOccurrence?.executions.first?.effectiveSeconds == 600, "第一次执行记录未被覆盖")
+        expect(historyOccurrence?.executions.last?.effectiveSeconds == 300, "第二次执行记录独立保存")
+        expect(historyOccurrence?.actualMinutes == 15, "多次计时实际时长累加且不重复")
+        expect(weeklyJSONContains("\"executions\""), "多条执行记录写入周计划文件")
+        if let historyOccurrence,
+           let detailPanel = TaskExecutionDetailSheet.debugMakePanel(
+               occurrence: historyOccurrence,
+               calendar: weeklyStore.calendar
+           ) {
+            expectSubviewsInside(detailPanel, "历史执行记录面板")
+            let texts = allLabelTexts(in: detailPanel.contentView)
+            expect(texts.contains(where: { $0.contains("共 2 条计时记录") }), "执行记录面板显示历史记录汇总")
+            expect(
+                texts.contains(where: { $0.contains("第 2 次计时") })
+                    && texts.contains(where: { $0.contains("第 1 次计时") }),
+                "执行记录面板可查看全部历史计时"
+            )
+        } else {
+            expect(false, "无法生成历史执行记录面板")
+        }
     }
 
     private func checkEditorSheetsLayout() {

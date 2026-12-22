@@ -1899,6 +1899,405 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertFalse(finalLoad.occurrence(id: occurrence.id)?.isDone == false)
     }
 
+    func testTaskTimerMultipleExecutionsKeepHistoryAndManualActualTime() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "多次计时",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60,
+            durationMinutes: 30
+        ))
+        XCTAssertTrue(store.setActualMinutes(id: occurrence.id, minutes: 15))
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.actualMinutes, 15)
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.manualActualMinutes, 15)
+
+        // First timing session: 30 minutes.
+        XCTAssertTrue(store.startTimer(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 9, 0),
+            monotonicNow: 1000
+        ))
+        XCTAssertTrue(store.completeTimedTask(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 9, 30),
+            monotonicNow: 2800
+        ))
+        let firstRecords = try XCTUnwrap(store.occurrence(id: occurrence.id)?.executions)
+        XCTAssertEqual(firstRecords.count, 1)
+        XCTAssertEqual(firstRecords[0].effectiveSeconds, 1800, accuracy: 0.001)
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.actualMinutes, 45)
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.manualActualMinutes, 15)
+
+        // Marking it incomplete keeps the historical record and manual time.
+        XCTAssertTrue(store.toggleOccurrence(id: occurrence.id))
+        let reopened = try XCTUnwrap(store.occurrence(id: occurrence.id))
+        XCTAssertFalse(reopened.isDone)
+        XCTAssertEqual(reopened.executions, firstRecords)
+        XCTAssertEqual(reopened.actualMinutes, 45)
+        XCTAssertEqual(reopened.manualActualMinutes, 15)
+
+        // Second timing session appends instead of replacing the first.
+        XCTAssertTrue(store.startTimer(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 10, 0),
+            monotonicNow: 3000
+        ))
+        XCTAssertTrue(store.completeTimedTask(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 10, 20),
+            monotonicNow: 4200
+        ))
+        let twice = try XCTUnwrap(store.occurrence(id: occurrence.id))
+        XCTAssertEqual(twice.executions.count, 2)
+        XCTAssertEqual(twice.executions[0], firstRecords[0])
+        XCTAssertEqual(twice.executions[1].effectiveSeconds, 1200, accuracy: 0.001)
+        XCTAssertEqual(twice.execution, twice.executions[1])
+        XCTAssertEqual(twice.manualActualMinutes, 15)
+        XCTAssertEqual(twice.actualMinutes, 65)
+
+        // Editing manual time only changes the manual baseline.
+        XCTAssertTrue(store.setActualMinutes(id: occurrence.id, minutes: 25))
+        let edited = try XCTUnwrap(store.occurrence(id: occurrence.id))
+        XCTAssertEqual(edited.executions, twice.executions)
+        XCTAssertEqual(edited.manualActualMinutes, 25)
+        XCTAssertEqual(edited.actualMinutes, 75)
+
+        tick = date(2026, 1, 7, hour: 12)
+        let reloaded = makeStore { tick }
+        let saved = try XCTUnwrap(reloaded.occurrence(id: occurrence.id))
+        XCTAssertEqual(saved.executions.count, 2)
+        XCTAssertEqual(saved.executions[0], firstRecords[0])
+        XCTAssertEqual(saved.executions[1].effectiveSeconds, 1200, accuracy: 0.001)
+        XCTAssertEqual(saved.manualActualMinutes, 25)
+        XCTAssertEqual(saved.actualMinutes, 75)
+        let stats = reloaded.dayStats(on: today)
+        XCTAssertEqual(stats.actualMinutes, 75)
+        XCTAssertEqual(stats.actualRecordedCount, 1)
+    }
+
+    func testTaskTimerLegacySingleExecutionMigratesWithoutDoubleCount() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let writer = makeStore { tick }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+        let occurrence = try XCTUnwrap(writer.addOneOff(
+            date: today,
+            title: "旧版记录迁移",
+            categoryId: TaskCategory.readingID,
+            startMinute: 9 * 60,
+            durationMinutes: 60
+        ))
+        XCTAssertTrue(writer.setActualMinutes(id: occurrence.id, minutes: 20))
+        XCTAssertTrue(writer.startTimer(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 9, 0),
+            monotonicNow: 0
+        ))
+        XCTAssertTrue(writer.completeTimedTask(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 9, 30),
+            monotonicNow: 1800
+        ))
+
+        // Rewrite the file into the previous format: one `execution` field,
+        // no `executions` array and no `manualActualMinutes` split.
+        let original = try Data(contentsOf: storeURL)
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        var weeks = try XCTUnwrap(root["weeks"] as? [[String: Any]])
+        var occurrences = try XCTUnwrap(weeks[0]["occurrences"] as? [[String: Any]])
+        var legacy = try XCTUnwrap(occurrences.first)
+        legacy.removeValue(forKey: "executions")
+        legacy.removeValue(forKey: "manualActualMinutes")
+        legacy["actualMinutes"] = 50
+        occurrences[0] = legacy
+        weeks[0]["occurrences"] = occurrences
+        root["weeks"] = weeks
+        let legacyData = try JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys]
+        )
+        try legacyData.write(to: storeURL)
+
+        let migrated = makeStore { self.date(2026, 1, 7, hour: 12) }
+        XCTAssertNil(migrated.lastLoadIssue)
+        let loaded = try XCTUnwrap(migrated.occurrence(id: occurrence.id))
+        XCTAssertEqual(loaded.executions.count, 1)
+        XCTAssertEqual(loaded.executions[0].effectiveSeconds, 1800, accuracy: 0.001)
+        XCTAssertEqual(loaded.manualActualMinutes, 20)
+        XCTAssertEqual(loaded.actualMinutes, 50)
+        XCTAssertEqual(migrated.dayStats(on: today).actualMinutes, 50)
+
+        // A new timing session appends to the migrated history; stats count
+        // manual 20 + old 30 + new 10 = 60, never the legacy mirror twice.
+        XCTAssertTrue(migrated.toggleOccurrence(id: occurrence.id))
+        XCTAssertTrue(migrated.startTimer(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 11, 0),
+            monotonicNow: 100
+        ))
+        XCTAssertTrue(migrated.completeTimedTask(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 11, 10),
+            monotonicNow: 700
+        ))
+        let afterSecond = try XCTUnwrap(migrated.occurrence(id: occurrence.id))
+        XCTAssertEqual(afterSecond.executions.count, 2)
+        XCTAssertEqual(afterSecond.executions[0], loaded.executions[0])
+        XCTAssertEqual(afterSecond.executions[1].effectiveSeconds, 600, accuracy: 0.001)
+        XCTAssertEqual(afterSecond.manualActualMinutes, 20)
+        XCTAssertEqual(afterSecond.actualMinutes, 60)
+
+        let reloaded = makeStore { self.date(2026, 1, 7, hour: 13) }
+        let final = try XCTUnwrap(reloaded.occurrence(id: occurrence.id))
+        XCTAssertEqual(final.executions.count, 2)
+        XCTAssertEqual(final.actualMinutes, 60)
+        XCTAssertEqual(reloaded.dayStats(on: today).actualMinutes, 60)
+        let savedData = try Data(contentsOf: storeURL)
+        let savedJSON = String(decoding: savedData, as: UTF8.self)
+        XCTAssertTrue(savedJSON.contains("\"executions\""))
+        XCTAssertTrue(savedJSON.contains("\"execution\""))
+        XCTAssertTrue(savedJSON.contains("\"manualActualMinutes\""))
+    }
+
+    func testTaskTimerTerminationSaveGuardHandlesFailureCancelRetryAndDiscard() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: LocalDate(year: 2026, month: 1, day: 7),
+            title: "退出保护",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60,
+            durationMinutes: 30
+        ))
+        XCTAssertTrue(store.startTimer(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 9, 0),
+            monotonicNow: 0
+        ))
+        let beforeLock = try Data(contentsOf: storeURL)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o500],
+            ofItemAtPath: tempDirectory.path
+        )
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: tempDirectory.path
+            )
+        }
+
+        var prompts: [String?] = []
+        let cancelled = WeeklyTerminationGuard.prepareForTermination(
+            store: store,
+            at: dateTime(2026, 1, 7, 9, 10),
+            monotonicNow: 600
+        ) { error in
+            prompts.append(error)
+            // First attempt: retry (still fails). Second prompt: cancel quit.
+            return prompts.count == 1 ? .retry : .cancel
+        }
+        XCTAssertEqual(cancelled, .cancelled)
+        XCTAssertEqual(prompts.count, 2)
+        XCTAssertTrue(prompts.allSatisfy { $0 != nil })
+        // The mutation return value is true even on write failure, so the
+        // guard must inspect hasPendingTimerSave (which triggered the prompt).
+        XCTAssertTrue(store.hasPendingTimerSave)
+        let pendingTimer = try XCTUnwrap(store.occurrence(id: occurrence.id)?.timer)
+        XCTAssertEqual(pendingTimer.state, .paused)
+        XCTAssertEqual(pendingTimer.accumulatedSeconds, 600, accuracy: 0.001)
+        XCTAssertEqual(try Data(contentsOf: storeURL), beforeLock)
+
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: tempDirectory.path
+        )
+        var unexpectedPrompt = false
+        let retried = WeeklyTerminationGuard.prepareForTermination(
+            store: store,
+            at: dateTime(2026, 1, 7, 9, 15),
+            monotonicNow: 900
+        ) { _ in
+            unexpectedPrompt = true
+            return .cancel
+        }
+        XCTAssertEqual(retried, .readyToTerminate)
+        XCTAssertFalse(unexpectedPrompt)
+        XCTAssertFalse(store.hasPendingTimerSave)
+        let reloaded = makeStore { self.date(2026, 1, 7, hour: 10) }
+        let savedTimer = try XCTUnwrap(reloaded.occurrence(id: occurrence.id)?.timer)
+        XCTAssertEqual(savedTimer.state, .paused)
+        XCTAssertEqual(savedTimer.accumulatedSeconds, 600, accuracy: 0.001)
+
+        // Explicit discard is the only path that leaves pending data unsaved.
+        XCTAssertTrue(store.cancelTimer(id: occurrence.id))
+        XCTAssertTrue(store.startTimer(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 10, 0),
+            monotonicNow: 1000
+        ))
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o500],
+            ofItemAtPath: tempDirectory.path
+        )
+        var discardPrompts = 0
+        let discarded = WeeklyTerminationGuard.prepareForTermination(
+            store: store,
+            at: dateTime(2026, 1, 7, 10, 5),
+            monotonicNow: 1300
+        ) { _ in
+            discardPrompts += 1
+            return .discard
+        }
+        XCTAssertEqual(discarded, .readyToTerminate)
+        XCTAssertEqual(discardPrompts, 1)
+        XCTAssertTrue(store.hasPendingTimerSave)
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.timer?.state, .paused)
+        XCTAssertEqual(
+            store.occurrence(id: occurrence.id)?.timer?.accumulatedSeconds ?? -1,
+            300,
+            accuracy: 0.001
+        )
+    }
+
+    func testTaskTimerCheckpointRecoversConfirmedProgressAfterCrash() throws {
+        var wall = dateTime(2026, 1, 7, 9, 0)
+        var monotonic: TimeInterval = 1000
+        let store = makeStore { wall }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "检查点恢复",
+            categoryId: TaskCategory.researchID,
+            startMinute: 9 * 60,
+            durationMinutes: 60
+        ))
+        XCTAssertTrue(store.startTimer(id: occurrence.id, at: wall, monotonicNow: monotonic))
+        let afterStart = try Data(contentsOf: storeURL)
+
+        // Ticker-frequency calls before 30s do not write to disk.
+        monotonic += 29
+        wall = dateTime(2026, 1, 7, 9, 0, 29)
+        XCTAssertFalse(store.checkpointActiveTimerIfNeeded(
+            interval: 30,
+            at: wall,
+            monotonicNow: monotonic
+        ))
+        XCTAssertEqual(try Data(contentsOf: storeURL), afterStart)
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.timer?.accumulatedSeconds ?? -1, 0, accuracy: 0.001)
+
+        // First checkpoint confirms 30 seconds while remaining running.
+        monotonic += 1
+        wall = dateTime(2026, 1, 7, 9, 0, 30)
+        XCTAssertTrue(store.checkpointActiveTimerIfNeeded(
+            interval: 30,
+            at: wall,
+            monotonicNow: monotonic
+        ))
+        let firstCheckpoint = try XCTUnwrap(store.occurrence(id: occurrence.id)?.timer)
+        XCTAssertEqual(firstCheckpoint.state, .running)
+        XCTAssertEqual(firstCheckpoint.accumulatedSeconds, 30, accuracy: 0.001)
+        XCTAssertNotNil(firstCheckpoint.checkpointedAt)
+
+        // Later checkpoint adds only the new segment, never the old one again.
+        monotonic += 300
+        wall = dateTime(2026, 1, 7, 9, 5, 30)
+        XCTAssertTrue(store.checkpointActiveTimerIfNeeded(
+            interval: 30,
+            at: wall,
+            monotonicNow: monotonic
+        ))
+        let secondCheckpoint = try XCTUnwrap(store.occurrence(id: occurrence.id)?.timer)
+        XCTAssertEqual(secondCheckpoint.accumulatedSeconds, 330, accuracy: 0.001)
+
+        // Simulate an abnormal exit: the file still says running. Recovery
+        // keeps the last checkpoint (5m30s), drops the unconfirmed offline
+        // segment, and stays paused until the user explicitly resumes.
+        let recovered = makeStore { self.dateTime(2026, 1, 7, 11, 0) }
+        let notice = try XCTUnwrap(recovered.timerRecoveryNotice)
+        XCTAssertEqual(notice.confirmedSeconds, 330, accuracy: 0.001)
+        let recoveredTimer = try XCTUnwrap(recovered.occurrence(id: occurrence.id)?.timer)
+        XCTAssertEqual(recoveredTimer.state, .paused)
+        XCTAssertNil(recoveredTimer.segmentStartedAt)
+        XCTAssertTrue(recoveredTimer.needsRecoveryConfirmation)
+        XCTAssertEqual(recoveredTimer.accumulatedSeconds, 330, accuracy: 0.001)
+        XCTAssertFalse(recovered.resumeTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 11, 1)))
+        XCTAssertTrue(recovered.lastTimerError?.contains("恢复") == true)
+
+        XCTAssertTrue(recovered.confirmTimerRecovery())
+        XCTAssertTrue(recovered.resumeTimer(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 11, 5),
+            monotonicNow: 5000
+        ))
+        XCTAssertTrue(recovered.completeTimedTask(
+            id: occurrence.id,
+            at: dateTime(2026, 1, 7, 11, 10),
+            monotonicNow: 5270
+        ))
+        let record = try XCTUnwrap(recovered.occurrence(id: occurrence.id)?.execution)
+        // 330s checkpoint + 270s manual resume = 600s; offline 09:05:30–11:05 excluded.
+        XCTAssertEqual(record.effectiveSeconds, 600, accuracy: 0.001)
+        XCTAssertEqual(record.effectiveMinutes, 10)
+        XCTAssertEqual(record.actualStartedAt, dateTime(2026, 1, 7, 9, 0))
+        XCTAssertEqual(record.actualCompletedAt, dateTime(2026, 1, 7, 11, 10))
+        XCTAssertEqual(recovered.occurrence(id: occurrence.id)?.actualMinutes, 10)
+    }
+
+    func testTaskTimerMonotonicClockIgnoresSystemClockAdjustments() throws {
+        var wall = dateTime(2026, 1, 7, 9, 0)
+        let store = makeStore { wall }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "时钟调整",
+            categoryId: TaskCategory.readingID,
+            startMinute: 9 * 60,
+            durationMinutes: 60
+        ))
+        XCTAssertTrue(store.startTimer(id: occurrence.id, at: wall, monotonicNow: 100))
+
+        // Wall clock jumps forward one hour; only 60 monotonic seconds elapsed.
+        wall = dateTime(2026, 1, 7, 10, 0)
+        let afterForwardJump = try XCTUnwrap(store.timerStatus(
+            forOccurrenceId: occurrence.id,
+            at: wall,
+            monotonicNow: 160
+        ))
+        XCTAssertEqual(afterForwardJump.activeSeconds, 60, accuracy: 0.001)
+        XCTAssertEqual(afterForwardJump.remainingSeconds, 60 * 60 - 60, accuracy: 0.001)
+        XCTAssertFalse(afterForwardJump.isOvertime)
+
+        // Pause, jump the wall clock backwards, then resume. Effective and
+        // paused durations both follow the monotonic clock.
+        XCTAssertTrue(store.pauseTimer(id: occurrence.id, at: wall, monotonicNow: 160))
+        wall = dateTime(2026, 1, 7, 8, 0)
+        let pausedStatus = try XCTUnwrap(store.timerStatus(
+            forOccurrenceId: occurrence.id,
+            at: wall,
+            monotonicNow: 200
+        ))
+        XCTAssertEqual(pausedStatus.activeSeconds, 60, accuracy: 0.001)
+        XCTAssertTrue(store.resumeTimer(id: occurrence.id, at: wall, monotonicNow: 200))
+
+        // Wall clock jumps forward again; 50 more monotonic seconds count.
+        wall = dateTime(2026, 1, 7, 11, 0)
+        let beforeComplete = try XCTUnwrap(store.timerStatus(
+            forOccurrenceId: occurrence.id,
+            at: wall,
+            monotonicNow: 250
+        ))
+        XCTAssertEqual(beforeComplete.activeSeconds, 110, accuracy: 0.001)
+        XCTAssertTrue(store.completeTimedTask(id: occurrence.id, at: wall, monotonicNow: 250))
+        let record = try XCTUnwrap(store.occurrence(id: occurrence.id)?.execution)
+        XCTAssertEqual(record.effectiveSeconds, 110, accuracy: 0.001)
+        XCTAssertEqual(record.pausedSeconds, 40, accuracy: 0.001)
+        XCTAssertEqual(record.actualStartedAt, dateTime(2026, 1, 7, 9, 0))
+        XCTAssertEqual(record.actualCompletedAt, dateTime(2026, 1, 7, 11, 0))
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.actualMinutes, 2)
+    }
+
     func testLegacyOccurrenceWithoutTimerFieldsStillLoads() throws {
         let json = """
         {

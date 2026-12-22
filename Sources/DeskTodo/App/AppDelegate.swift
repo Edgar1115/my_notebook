@@ -188,10 +188,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let weeklyStore else { return .terminateNow }
+        let outcome = WeeklyTerminationGuard.prepareForTermination(store: weeklyStore) { [weak self] error in
+            self?.promptTerminationSaveFailure(error) ?? .cancel
+        }
+        return outcome == .cancelled ? .terminateCancel : .terminateNow
+    }
+
+    private func promptTerminationSaveFailure(_ error: String?) -> WeeklyTerminationSaveChoice {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "计时记录尚未保存"
+        var detail = "退出前暂停了正在运行的计时，但写入计时数据失败。请选择重试保存，或取消退出后处理。只有明确确认放弃，才会丢失本次未保存的计时进度。"
+        if let error, !error.isEmpty {
+            detail += "\n\n\(error)"
+        }
+        alert.informativeText = detail
+        alert.addButton(withTitle: "重试保存")
+        alert.addButton(withTitle: "取消退出")
+        alert.addButton(withTitle: "放弃未保存数据并退出")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .retry
+        case .alertSecondButtonReturn:
+            return .cancel
+        default:
+            return .discard
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        // Saving the timer as paused before a normal quit means the next
-        // launch restores it paused and waits for an explicit user resume.
-        _ = weeklyStore?.pauseActiveTimerForLifecycle(at: Date())
+        // Timer persistence, pause and the retry/cancel/discard decision are
+        // handled earlier in applicationShouldTerminate. Only window state and
+        // observers remain here.
         if !options.snapshotOnly {
             saveWindowState()
         }

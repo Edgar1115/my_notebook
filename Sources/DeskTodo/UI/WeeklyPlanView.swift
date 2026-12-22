@@ -270,6 +270,7 @@ final class WeeklyTaskRowView: NSView {
     let category: TaskCategory
     let calendar: Calendar
     private var now: Date
+    private var timerStatus: WeeklyTaskTimerStatus?
 
     var onToggle: ((UUID) -> Void)?
     var onEdit: ((UUID) -> Void)?
@@ -302,12 +303,14 @@ final class WeeklyTaskRowView: NSView {
         occurrence: WeeklyTaskOccurrence,
         category: TaskCategory,
         calendar: Calendar = .weeklyPlan(),
-        now: Date = Date()
+        now: Date = Date(),
+        timerStatus: WeeklyTaskTimerStatus? = nil
     ) {
         self.occurrence = occurrence
         self.category = category
         self.calendar = calendar
         self.now = now
+        self.timerStatus = timerStatus
         self.editButton = IconButton(
             symbol: "pencil",
             symbolSize: 10.5,
@@ -399,9 +402,10 @@ final class WeeklyTaskRowView: NSView {
         }
     }
 
-    func updateTimerDisplay(now: Date) {
-        guard self.now != now else { return }
+    func updateTimerDisplay(now: Date, timerStatus: WeeklyTaskTimerStatus? = nil) {
+        guard self.now != now || self.timerStatus != timerStatus else { return }
         self.now = now
+        self.timerStatus = timerStatus
         needsDisplay = true
     }
 
@@ -438,13 +442,15 @@ final class WeeklyTaskRowView: NSView {
         for occurrence: WeeklyTaskOccurrence,
         categoryName: String,
         now: Date = Date(),
-        calendar: Calendar = .weeklyPlan()
+        calendar: Calendar = .weeklyPlan(),
+        timerStatus: WeeklyTaskTimerStatus? = nil
     ) -> String {
         WeeklyTimerPresentation.metaText(
             for: occurrence,
             categoryName: categoryName,
             now: now,
-            calendar: calendar
+            calendar: calendar,
+            timerStatus: timerStatus
         )
     }
 
@@ -481,11 +487,18 @@ final class WeeklyTaskRowView: NSView {
         categoryName: String,
         rowWidth: CGFloat,
         now: Date = Date(),
-        calendar: Calendar = .weeklyPlan()
+        calendar: Calendar = .weeklyPlan(),
+        timerStatus: WeeklyTaskTimerStatus? = nil
     ) -> CGFloat {
         let width = metaWidth(forRowWidth: rowWidth)
         let current = wrappedTextHeight(
-            metaText(for: occurrence, categoryName: categoryName, now: now, calendar: calendar),
+            metaText(
+                for: occurrence,
+                categoryName: categoryName,
+                now: now,
+                calendar: calendar,
+                timerStatus: timerStatus
+            ),
             font: Typography.rowMeta,
             width: width,
             lineSpacing: 1.5
@@ -557,7 +570,8 @@ final class WeeklyTaskRowView: NSView {
             categoryName: category.name,
             rowWidth: rowWidth,
             now: now,
-            calendar: calendar
+            calendar: calendar,
+            timerStatus: timerStatus
         )
         metaRect = NSRect(
             x: Self.textLeading,
@@ -638,7 +652,7 @@ final class WeeklyTaskRowView: NSView {
         style.lineSpacing = 1.5
         style.lineBreakMode = .byWordWrapping
         let metaColor: NSColor
-        if let timer = occurrence.timer, timer.status(at: now).isOvertime {
+        if timerStatus?.isOvertime == true {
             metaColor = Palette.danger
         } else {
             metaColor = occurrence.isDone ? Palette.inkTertiary : Palette.inkSecondary
@@ -658,7 +672,8 @@ final class WeeklyTaskRowView: NSView {
             for: occurrence,
             categoryName: category.name,
             now: now,
-            calendar: calendar
+            calendar: calendar,
+            timerStatus: timerStatus
         ) as NSString).draw(
             with: textRect,
             options: [.usesLineFragmentOrigin, .usesFontLeading],
@@ -948,10 +963,11 @@ final class WeeklyPlanDocumentView: NSView {
         return max(y, viewportHeight)
     }
 
-    func updateTimerDisplay(at date: Date) {
-        now = date
+    func updateTimerDisplay(at date: Date? = nil) {
+        if let date { now = date } else { now = Date() }
         for row in rowViews {
-            row.updateTimerDisplay(now: date)
+            let status = store.timerStatus(for: row.occurrence, at: date)
+            row.updateTimerDisplay(now: now, timerStatus: status)
         }
     }
 
@@ -969,7 +985,8 @@ final class WeeklyPlanDocumentView: NSView {
             occurrence: occurrence,
             category: category,
             calendar: calendar,
-            now: now
+            now: now,
+            timerStatus: store.timerStatus(for: occurrence)
         )
         row.frame = NSRect(x: x, y: y, width: rowWidth, height: height)
         row.onToggle = { [weak self] id in self?.onToggleOccurrence?(id) }
@@ -1487,19 +1504,19 @@ final class WeeklyPlanView: NSView {
     }
 
     private func startTimer(id: UUID) {
-        finishTimerAction(store.startTimer(id: id, at: Date()))
+        finishTimerAction(store.startTimer(id: id))
     }
 
     private func pauseTimer(id: UUID) {
-        finishTimerAction(store.pauseTimer(id: id, at: Date()))
+        finishTimerAction(store.pauseTimer(id: id))
     }
 
     private func resumeTimer(id: UUID) {
-        finishTimerAction(store.resumeTimer(id: id, at: Date()))
+        finishTimerAction(store.resumeTimer(id: id))
     }
 
     private func completeTimer(id: UUID) {
-        finishTimerAction(store.completeTimedTask(id: id, at: Date()))
+        finishTimerAction(store.completeTimedTask(id: id))
     }
 
     private func finishTimerAction(_ succeeded: Bool) {
@@ -1671,7 +1688,7 @@ final class WeeklyPlanView: NSView {
         documentView.frame = NSRect(x: 0, y: 0, width: width, height: height)
     }
 
-    func refreshTimerDisplay(at date: Date) {
+    func refreshTimerDisplay(at date: Date? = nil) {
         documentView.updateTimerDisplay(at: date)
     }
 
