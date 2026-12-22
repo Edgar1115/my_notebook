@@ -25,11 +25,20 @@ final class SectionHeaderView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    static var preferredHeight: CGFloat {
+        let textHeight = max(
+            Typography.lineHeight(Typography.section),
+            Typography.lineHeight(Typography.meta)
+        )
+        let clearHeight = PillButton.height(for: "清除已完成")
+        return max(Typography.spacing(36), textHeight + Typography.spacing(16), clearHeight + Typography.spacing(8))
+    }
+
     override func layout() {
         super.layout()
         let size = clearButton.intrinsicContentSize
         clearButton.frame = NSRect(
-            x: bounds.width - 6 - size.width,
+            x: bounds.width - Typography.spacing(6) - size.width,
             y: ((bounds.height - size.height) / 2).rounded(),
             width: size.width,
             height: size.height
@@ -44,14 +53,15 @@ final class SectionHeaderView: NSView {
         let label = "已完成"
         let labelSize = Draw.textSize(label, font: Typography.section)
         let labelY = ((bounds.height - labelSize.height) / 2).rounded()
-        Draw.text(label, at: NSPoint(x: 12, y: labelY), font: Typography.section, color: Palette.inkSecondary)
+        let left = Typography.spacing(12)
+        Draw.text(label, at: NSPoint(x: left, y: labelY), font: Typography.section, color: Palette.inkSecondary)
 
         let countString = "\(count)"
         let countSize = Draw.textSize(countString, font: Typography.meta)
         Draw.text(
             countString,
             at: NSPoint(
-                x: 12 + labelSize.width + 7,
+                x: left + labelSize.width + Typography.spacing(7),
                 y: ((bounds.height - countSize.height) / 2).rounded()
             ),
             font: Typography.meta,
@@ -74,7 +84,10 @@ final class ListView: NSView {
     private var showsAllDoneBanner = false
     private var allDoneBannerFrame: NSRect = .zero
 
-    private let sideInset: CGFloat = 10
+    private var sideInset: CGFloat { Typography.spacing(10) }
+    private var bannerHeight: CGFloat {
+        max(Typography.spacing(50), Typography.lineHeight(Typography.banner) + Typography.spacing(20))
+    }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -107,16 +120,20 @@ final class ListView: NSView {
         }
 
         let rowWidth = max(80, width - sideInset * 2)
-        var y: CGFloat = 10
+        let inset = sideInset
+        let gap = Typography.spacing(2)
+        let sectionGap = Typography.spacing(10)
+        let headerHeight = SectionHeaderView.preferredHeight
+        var y: CGFloat = Typography.spacing(10)
 
         if pending.isEmpty {
             showsAllDoneBanner = true
-            allDoneBannerFrame = NSRect(x: sideInset, y: y, width: rowWidth, height: 50)
-            y += 50 + 6
+            allDoneBannerFrame = NSRect(x: inset, y: y, width: rowWidth, height: bannerHeight)
+            y += bannerHeight + Typography.spacing(6)
         } else {
             for item in pending {
                 let rowHeight = TodoRowView.height(for: item, rowWidth: rowWidth)
-                let row = makeRow(item: item, frame: NSRect(x: sideInset, y: y, width: rowWidth, height: rowHeight))
+                let row = makeRow(item: item, frame: NSRect(x: inset, y: y, width: rowWidth, height: rowHeight))
                 addSubview(row)
                 rowViews.append(row)
                 y += rowHeight
@@ -124,26 +141,26 @@ final class ListView: NSView {
         }
 
         if !completed.isEmpty {
-            if !pending.isEmpty { y += 10 }
+            if !pending.isEmpty { y += sectionGap }
             let header = SectionHeaderView(count: completed.count)
-            header.frame = NSRect(x: sideInset, y: y, width: rowWidth, height: 36)
+            header.frame = NSRect(x: inset, y: y, width: rowWidth, height: headerHeight)
             header.onClear = { [weak self] in self?.onClearCompleted?() }
             addSubview(header)
             headerViews.append(header)
             header.needsLayout = true
             header.layoutSubtreeIfNeeded()
-            y += 36
+            y += headerHeight + gap
 
             for item in completed {
                 let rowHeight = TodoRowView.height(for: item, rowWidth: rowWidth)
-                let row = makeRow(item: item, frame: NSRect(x: sideInset, y: y, width: rowWidth, height: rowHeight))
+                let row = makeRow(item: item, frame: NSRect(x: inset, y: y, width: rowWidth, height: rowHeight))
                 addSubview(row)
                 rowViews.append(row)
                 y += rowHeight
             }
         }
 
-        y += 10
+        y += Typography.spacing(10)
         needsDisplay = true
         return max(y, viewportHeight)
     }
@@ -185,17 +202,24 @@ final class ListView: NSView {
 
     private func drawAllDoneBanner() {
         let rect = allDoneBannerFrame
-        Draw.fillRoundedRect(rect, radius: 12, color: Palette.accentSoft)
+        Draw.fillRoundedRect(rect, radius: Typography.spacing(12), color: Palette.accentSoft)
 
-        let circle = NSRect(x: rect.minX + 16, y: (rect.midY - 11).rounded(), width: 22, height: 22)
+        let circleSide = min(rect.height - Typography.spacing(14), Typography.spacing(22))
+        let circle = NSRect(
+            x: rect.minX + Typography.spacing(16),
+            y: (rect.midY - circleSide / 2).rounded(),
+            width: circleSide,
+            height: circleSide
+        )
+        let k = circleSide / 22
         Palette.accent.setFill()
         NSBezierPath(ovalIn: circle).fill()
 
         let check = NSBezierPath()
-        check.move(to: NSPoint(x: circle.minX + 6, y: circle.midY + 0.5))
-        check.line(to: NSPoint(x: circle.minX + 9.5, y: circle.midY + 4))
-        check.line(to: NSPoint(x: circle.minX + 16, y: circle.midY - 3.5))
-        check.lineWidth = 1.8
+        check.move(to: NSPoint(x: circle.minX + 6 * k, y: circle.midY + 0.5 * k))
+        check.line(to: NSPoint(x: circle.minX + 9.5 * k, y: circle.midY + 4 * k))
+        check.line(to: NSPoint(x: circle.minX + 16 * k, y: circle.midY - 3.5 * k))
+        check.lineWidth = 1.8 * k
         check.lineCapStyle = .round
         check.lineJoinStyle = .round
         NSColor.white.setStroke()
@@ -203,12 +227,29 @@ final class ListView: NSView {
 
         let text = "都完成了，今天辛苦了。"
         let size = Draw.textSize(text, font: Typography.banner)
-        Draw.text(
-            text,
-            at: NSPoint(x: circle.maxX + 12, y: (rect.midY - size.height / 2).rounded()),
-            font: Typography.banner,
-            color: Palette.ink
-        )
+        let textX = circle.maxX + Typography.spacing(12)
+        let available = max(20, rect.maxX - Typography.spacing(10) - textX)
+        if size.width <= available {
+            Draw.text(
+                text,
+                at: NSPoint(x: textX, y: (rect.midY - size.height / 2).rounded()),
+                font: Typography.banner,
+                color: Palette.ink
+            )
+        } else {
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byWordWrapping
+            let wrapRect = NSRect(
+                x: textX,
+                y: (rect.midY - size.height / 2).rounded(),
+                width: available,
+                height: size.height + 2
+            )
+            (text as NSString).draw(
+                in: wrapRect,
+                withAttributes: [.font: Typography.banner, .foregroundColor: Palette.ink, .paragraphStyle: style]
+            )
+        }
     }
 
     private func drawEmptyState() {
@@ -217,11 +258,11 @@ final class ListView: NSView {
         let body = "写下今天第一件想完成的小事。"
         let titleSize = Draw.textSize(title, font: Typography.emptyTitle)
         let bodySize = Draw.textSize(body, font: Typography.emptyBody)
-        let circleSide: CGFloat = 64
-        let gapAfterCircle: CGFloat = 18
-        let gapAfterTitle: CGFloat = 7
+        let circleSide: CGFloat = Typography.spacing(64)
+        let gapAfterCircle: CGFloat = Typography.spacing(18)
+        let gapAfterTitle: CGFloat = Typography.spacing(7)
         let blockHeight = circleSide + gapAfterCircle + titleSize.height + gapAfterTitle + bodySize.height
-        let top = ((bounds.height - blockHeight) / 2 - 4).rounded()
+        let top = max(0, ((bounds.height - blockHeight) / 2 - Typography.spacing(4)).rounded())
 
         let circle = NSRect(x: (centerX - circleSide / 2).rounded(), y: top, width: circleSide, height: circleSide)
         let ring = NSBezierPath(ovalIn: circle.insetBy(dx: 1, dy: 1))
@@ -229,11 +270,12 @@ final class ListView: NSView {
         ring.lineWidth = 1.5
         ring.stroke()
 
+        let k = circleSide / 64
         let check = NSBezierPath()
-        check.move(to: NSPoint(x: centerX - 13.5, y: circle.midY + 1))
-        check.line(to: NSPoint(x: centerX - 4, y: circle.midY + 10.5))
-        check.line(to: NSPoint(x: centerX + 14.5, y: circle.midY - 10))
-        check.lineWidth = 2.6
+        check.move(to: NSPoint(x: centerX - 13.5 * k, y: circle.midY + 1 * k))
+        check.line(to: NSPoint(x: centerX - 4 * k, y: circle.midY + 10.5 * k))
+        check.line(to: NSPoint(x: centerX + 14.5 * k, y: circle.midY - 10 * k))
+        check.lineWidth = 2.6 * k
         check.lineCapStyle = .round
         check.lineJoinStyle = .round
         Palette.accent.setStroke()

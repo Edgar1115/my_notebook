@@ -59,6 +59,16 @@ final class WeekNavBarView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    static var preferredHeight: CGFloat {
+        let rangeHeight = ceil(Typography.lineHeight(Typography.weekRange)) + 2
+        return max(
+            Typography.spacing(30),
+            rangeHeight + Typography.spacing(4),
+            IconButton.defaultSide + Typography.spacing(4),
+            max(PillButton.height(for: "本周"), PillButton.height(for: "回本周")) + Typography.spacing(4)
+        )
+    }
+
     func update(weekStart: LocalDate, currentWeekStart: LocalDate) {
         self.weekStart = weekStart
         self.isCurrentWeek = weekStart == currentWeekStart
@@ -70,14 +80,28 @@ final class WeekNavBarView: NSView {
     override func layout() {
         super.layout()
         let height = bounds.height
-        prevButton.frame = NSRect(x: 6, y: ((height - 26) / 2).rounded(), width: 26, height: 26)
-        nextButton.frame = NSRect(x: 32, y: ((height - 26) / 2).rounded(), width: 26, height: 26)
+        let prevSize = prevButton.intrinsicContentSize
+        let nextSize = nextButton.intrinsicContentSize
         let todaySize = todayButton.intrinsicContentSize
+        let iconHeight = max(prevSize.height, nextSize.height)
+        let prevFrame = NSRect(
+            x: Typography.spacing(6),
+            y: ((height - iconHeight) / 2).rounded(),
+            width: prevSize.width,
+            height: iconHeight
+        )
+        prevButton.frame = prevFrame
+        nextButton.frame = NSRect(
+            x: prevFrame.maxX + Typography.spacing(0),
+            y: ((height - nextSize.height) / 2).rounded(),
+            width: nextSize.width,
+            height: nextSize.height
+        )
         todayButton.frame = NSRect(
-            x: bounds.width - 8 - todaySize.width,
-            y: ((height - 26) / 2).rounded(),
+            x: bounds.width - Typography.spacing(8) - todaySize.width,
+            y: ((height - todaySize.height) / 2).rounded(),
             width: todaySize.width,
-            height: 26
+            height: todaySize.height
         )
     }
 
@@ -86,32 +110,37 @@ final class WeekNavBarView: NSView {
     @objc private func todayPressed() { onToday?() }
 
     override func draw(_ dirtyRect: NSRect) {
-        let todaySize = todayButton.intrinsicContentSize
-        let rangeX: CGFloat = 64
-        let rangeRight = bounds.width - 8 - todaySize.width - 6
+        let rangeX = nextButton.frame.maxX + Typography.spacing(6)
+        let rangeRight = todayButton.frame.minX - Typography.spacing(6)
         let available = max(20, rangeRight - rangeX)
         let text = WeekFormat.compactRange(weekStart: weekStart)
         var font = Typography.weekRange
         var size = Draw.textSize(text, font: font)
         if size.width > available {
-            font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            font = Typography.weekRangeCompact
             size = Draw.textSize(text, font: font)
         }
-        let y = ((bounds.height - size.height) / 2).rounded()
-        if size.width <= available {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byWordWrapping
+        let wrappedHeight = max(
+            size.height,
+            SheetStyle.wrappedHeight(text, font: font, width: available)
+        )
+        let height = min(bounds.height - Typography.spacing(2), wrappedHeight + 2)
+        let y = max(Typography.spacing(1), ((bounds.height - height) / 2).rounded())
+        if size.width <= available, wrappedHeight <= bounds.height - Typography.spacing(2) {
             Draw.text(
                 text,
-                at: NSPoint(x: (rangeX + (available - size.width) / 2).rounded(), y: y),
+                at: NSPoint(x: (rangeX + (available - size.width) / 2).rounded(), y: (bounds.height - size.height) / 2),
                 font: font,
                 color: Palette.ink
             )
         } else {
-            let style = NSMutableParagraphStyle()
-            style.alignment = .center
-            style.lineBreakMode = .byTruncatingTail
             (text as NSString).draw(
-                in: NSRect(x: rangeX, y: y, width: available, height: size.height + 2),
-                withAttributes: [
+                with: NSRect(x: rangeX, y: y, width: available, height: height),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [
                     .font: font,
                     .foregroundColor: Palette.ink,
                     .paragraphStyle: style
@@ -119,7 +148,13 @@ final class WeekNavBarView: NSView {
             )
         }
         if !isCurrentWeek {
-            let dot = NSRect(x: rangeX - 4, y: bounds.midY - 2.5, width: 5, height: 5)
+            let dotSide = max(4, Typography.spacing(5))
+            let dot = NSRect(
+                x: rangeX - Typography.spacing(4) - dotSide / 2,
+                y: bounds.midY - dotSide / 2,
+                width: dotSide,
+                height: dotSide
+            )
             Palette.accent.setFill()
             NSBezierPath(ovalIn: dot).fill()
         }
@@ -142,6 +177,12 @@ final class WeekDayStripView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    static var preferredHeight: CGFloat {
+        let weekdayH = ceil(Typography.lineHeight(Typography.dayStripWeekday))
+        let numberH = ceil(Typography.lineHeight(Typography.dayStripNumber))
+        return max(Typography.spacing(42), weekdayH + Typography.spacing(2) + numberH + Typography.spacing(10))
+    }
+
     func update(weekStart: LocalDate, selectedDate: LocalDate, today: LocalDate, calendar: Calendar) {
         self.calendar = calendar
         self.dates = (0..<7).map { weekStart.adding(days: $0, calendar: calendar) }
@@ -160,16 +201,17 @@ final class WeekDayStripView: NSView {
             cellRects = []
             return
         }
-        let inset: CGFloat = 8
-        let gap: CGFloat = 2
+        let inset: CGFloat = Typography.spacing(8)
+        let gap: CGFloat = Typography.spacing(2)
         let available = max(0, bounds.width - inset * 2 - gap * 6)
         let cellWidth = available / 7
+        let verticalInset: CGFloat = Typography.spacing(2)
         cellRects = (0..<7).map { index in
             NSRect(
                 x: inset + CGFloat(index) * (cellWidth + gap),
-                y: 2,
+                y: verticalInset,
                 width: cellWidth,
-                height: max(0, bounds.height - 4)
+                height: max(0, bounds.height - verticalInset * 2)
             )
         }
     }
@@ -180,13 +222,14 @@ final class WeekDayStripView: NSView {
             let rect = cellRects[index]
             let isSelected = date == selectedDate
             let isToday = date == today
+            let radius = min(Typography.spacing(10), rect.height / 2)
             if isSelected {
-                Draw.fillRoundedRect(rect, radius: 10, color: Palette.accent)
+                Draw.fillRoundedRect(rect, radius: radius, color: Palette.accent)
             } else if isToday {
-                Draw.fillRoundedRect(rect, radius: 10, color: Palette.accentSoft)
+                Draw.fillRoundedRect(rect, radius: radius, color: Palette.accentSoft)
                 Draw.strokeRoundedRect(
                     rect.insetBy(dx: 0.5, dy: 0.5),
-                    radius: 9.5,
+                    radius: max(2, radius - 0.5),
                     color: Palette.accent.withAlphaComponent(0.45),
                     lineWidth: 1
                 )
@@ -196,8 +239,9 @@ final class WeekDayStripView: NSView {
             let numberText = "\(date.day)"
             let weekdaySize = Draw.textSize(weekdayText, font: Typography.dayStripWeekday)
             let numberSize = Draw.textSize(numberText, font: Typography.dayStripNumber)
-            let total = weekdaySize.height + 1 + numberSize.height
-            let top = (rect.minY + max(3, ((rect.height - total) / 2).rounded()))
+            let lineGap = Typography.spacing(1)
+            let total = weekdaySize.height + lineGap + numberSize.height
+            let top = (rect.minY + max(Typography.spacing(1), ((rect.height - total) / 2).rounded()))
 
             let weekdayColor: NSColor
             if isSelected {
@@ -226,7 +270,7 @@ final class WeekDayStripView: NSView {
             Draw.centeredText(
                 numberText,
                 centerX: rect.midX,
-                top: top + weekdaySize.height + 1,
+                top: top + weekdaySize.height + lineGap,
                 font: Typography.dayStripNumber,
                 color: numberColor
             )
@@ -258,13 +302,24 @@ final class WeekDayStripView: NSView {
 /// One weekly-plan occurrence: checkbox, wrapping title, category/time/duration
 /// meta line and always-available edit/delete buttons.
 final class WeeklyTaskRowView: NSView {
-    static let textLeading: CGFloat = 44
-    private static let contentInset: CGFloat = 8
-    private static let iconSide: CGFloat = 24
-    private static let actionGap: CGFloat = 4
-    private static let actionHeight: CGFloat = 24
-    private static let topPadding: CGFloat = 8
-    private static let bottomPadding: CGFloat = 8
+    static var textLeading: CGFloat { Typography.spacing(44) }
+    private static var contentInset: CGFloat { Typography.spacing(8) }
+    private static var iconSide: CGFloat { max(24, IconButton.defaultSide) }
+    private static var actionGap: CGFloat { Typography.spacing(4) }
+    private static var actionHeight: CGFloat {
+        max(
+            Typography.spacing(24),
+            IconButton.defaultSide,
+            PillButton.height(for: "暂停"),
+            PillButton.height(for: "完成"),
+            PillButton.height(for: "开始")
+        )
+    }
+    private static var topPadding: CGFloat { Typography.spacing(8) }
+    private static var bottomPadding: CGFloat { Typography.spacing(8) }
+    private static var minHeight: CGFloat {
+        max(Typography.spacing(50), actionHeight + Typography.spacing(14))
+    }
 
     let occurrence: WeeklyTaskOccurrence
     let category: TaskCategory
@@ -412,7 +467,10 @@ final class WeeklyTaskRowView: NSView {
     // MARK: Metrics
 
     private static func pillWidth(_ title: String, prominent: Bool = false) -> CGFloat {
-        ceil(Draw.textSize(title, font: Typography.pill).width + (prominent ? 24 : 20))
+        ceil(
+            Draw.textSize(title, font: Typography.pill).width
+                + Typography.spacing(prominent ? 24 : 20)
+        )
     }
 
     static func actionArea(for occurrence: WeeklyTaskOccurrence) -> CGFloat {
@@ -435,7 +493,7 @@ final class WeeklyTaskRowView: NSView {
     }
 
     static func metaWidth(forRowWidth width: CGFloat) -> CGFloat {
-        max(50, width - textLeading - 10)
+        max(50, width - textLeading - Typography.spacing(10))
     }
 
     static func metaText(
@@ -501,14 +559,14 @@ final class WeeklyTaskRowView: NSView {
             ),
             font: Typography.rowMeta,
             width: width,
-            lineSpacing: 1.5
+            lineSpacing: Typography.spacing(1.5)
         )
         guard occurrence.timer != nil else { return current }
         let worst = wrappedTextHeight(
             worstCaseMetaText(for: occurrence, categoryName: categoryName, now: now, calendar: calendar),
             font: Typography.rowMeta,
             width: width,
-            lineSpacing: 1.5
+            lineSpacing: Typography.spacing(1.5)
         )
         return max(current, worst)
     }
@@ -532,7 +590,10 @@ final class WeeklyTaskRowView: NSView {
             now: now,
             calendar: calendar
         )
-        return max(50, topPadding + ceil(textHeight) + 2 + ceil(metaHeight) + bottomPadding)
+        return max(
+            minHeight,
+            topPadding + ceil(textHeight) + Typography.spacing(2) + ceil(metaHeight) + bottomPadding
+        )
     }
 
     private static func wrappedTextHeight(
@@ -563,7 +624,7 @@ final class WeeklyTaskRowView: NSView {
             x: Self.textLeading,
             y: Self.topPadding,
             width: textWidth,
-            height: textHeight + 1
+            height: textHeight + 2
         )
         let metaH = Self.metaHeight(
             for: occurrence,
@@ -575,30 +636,45 @@ final class WeeklyTaskRowView: NSView {
         )
         metaRect = NSRect(
             x: Self.textLeading,
-            y: Self.topPadding + ceil(textHeight) + 2,
+            y: Self.topPadding + ceil(textHeight) + Typography.spacing(2),
             width: Self.metaWidth(forRowWidth: rowWidth),
             height: metaH + 1
         )
 
-        let firstLineHeight = ceil(max(Typography.row.ascender - Typography.row.descender + Typography.row.leading, 0))
+        let firstLineHeight = ceil(
+            max(Typography.lineHeight(Typography.row), Typography.lineHeight(Typography.rowDone))
+        )
         let centerY = Self.topPadding + min(ceil(textHeight), firstLineHeight) / 2
-        checkButton.frame = NSRect(x: 7, y: (centerY - 14).rounded(), width: 28, height: 28)
+        let checkSide = checkButton.intrinsicContentSize
+        checkButton.frame = NSRect(
+            x: max(0, Self.contentInset - (checkSide.width - 28) / 2),
+            y: (centerY - checkSide.height / 2).rounded(),
+            width: checkSide.width,
+            height: checkSide.height
+        )
 
-        let actionY = (Self.topPadding - 2).rounded()
+        let actionY = max(0, (Self.topPadding - Typography.spacing(2)).rounded())
         var right = rowWidth - Self.contentInset
-        func place(_ view: NSView, width: CGFloat) {
-            view.frame = NSRect(x: right - width, y: actionY, width: width, height: Self.actionHeight)
+        let pillH = max(Self.actionHeight, PillButton.height(for: "暂停"))
+        let iconSide = Self.iconSide
+        func place(_ view: NSView, width: CGFloat, height: CGFloat) {
+            let x = max(Self.contentInset, right - width)
+            view.frame = NSRect(x: x, y: actionY, width: width, height: height)
             right = view.frame.minX - Self.actionGap
         }
         if let timer = occurrence.timer {
-            place(completeButton, width: Self.pillWidth("完成", prominent: true))
+            place(completeButton, width: Self.pillWidth("完成", prominent: true), height: max(pillH, PillButton.height(for: "完成")))
             let toggleTitle = timer.state == .paused ? "继续" : "暂停"
-            place(timerToggleButton, width: Self.pillWidth(toggleTitle))
+            place(timerToggleButton, width: Self.pillWidth(toggleTitle), height: max(pillH, PillButton.height(for: toggleTitle)))
         } else {
-            place(deleteButton, width: Self.iconSide)
-            place(editButton, width: Self.iconSide)
-            if !recordButton.isHidden { place(recordButton, width: Self.iconSide) }
-            if !startButton.isHidden { place(startButton, width: Self.pillWidth("开始")) }
+            place(deleteButton, width: iconSide, height: iconSide)
+            place(editButton, width: iconSide, height: iconSide)
+            if !recordButton.isHidden {
+                place(recordButton, width: iconSide, height: iconSide)
+            }
+            if !startButton.isHidden {
+                place(startButton, width: Self.pillWidth("开始"), height: max(pillH, PillButton.height(for: "开始")))
+            }
         }
     }
 
@@ -639,8 +715,10 @@ final class WeeklyTaskRowView: NSView {
             attributes: Draw.titleAttributes(isDone: occurrence.isDone)
         )
 
-        let dotSide: CGFloat = 6
-        let dotCenterY = metaRect.minY + 8
+        let dotSide = max(5, Typography.spacing(6))
+        let metaFont = Typography.rowMeta
+        let firstMetaLine = ceil(Typography.lineHeight(metaFont))
+        let dotCenterY = metaRect.minY + firstMetaLine / 2
         let dotColor = (NSColor(hex: category.colorHex) ?? Palette.inkSecondary)
             .withAlphaComponent(occurrence.isDone ? 0.45 : 0.95)
         dotColor.setFill()
@@ -649,7 +727,7 @@ final class WeeklyTaskRowView: NSView {
         ).fill()
 
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = 1.5
+        style.lineSpacing = Typography.spacing(1.5)
         style.lineBreakMode = .byWordWrapping
         let metaColor: NSColor
         if timerStatus?.isOvertime == true {
@@ -662,11 +740,12 @@ final class WeeklyTaskRowView: NSView {
             .foregroundColor: metaColor,
             .paragraphStyle: style
         ]
+        let metaInset = Typography.spacing(10)
         let textRect = NSRect(
-            x: metaRect.minX + 10,
+            x: metaRect.minX + metaInset,
             y: metaRect.minY - 1,
-            width: metaRect.width - 10,
-            height: metaRect.height + 1
+            width: max(20, metaRect.width - metaInset),
+            height: metaRect.height + 2
         )
         (Self.metaText(
             for: occurrence,
@@ -778,21 +857,28 @@ final class WeeklyTaskRowView: NSView {
 /// either the selected day or the expanded Monday–Sunday agenda.
 final class WeeklyPlanDocumentView: NSView {
     private struct StatRowLayout {
-        let y: CGFloat
         let title: String
         let countText: String
         let meta: String
-        let metaHeight: CGFloat
         let rate: Double
+        let titleRect: NSRect
+        let countRect: NSRect
+        let trackRect: NSRect
+        let metaRect: NSRect
     }
 
     private struct CategoryStatRow {
         let name: String
         let colorHex: String
+        let meta: String
         let plannedMinutes: Int
         let completedPlannedMinutes: Int
         let actualMinutes: Int
         let actualRecordedCount: Int
+        let nameRect: NSRect
+        let metaRect: NSRect
+        let dotRect: NSRect
+        let stacked: Bool
     }
 
     private let store: WeeklyPlanStore
@@ -821,10 +907,13 @@ final class WeeklyPlanDocumentView: NSView {
     private var categoryStatRows: [CategoryStatRow] = []
     private var categorySectionTop: CGFloat = 0
     private var categoryCardRect: NSRect = .zero
+    private var categoryEmptyTextRect: NSRect = .zero
     private var weekHeaderRects: [(date: LocalDate, rect: NSRect)] = []
     private var emptyStateRect: NSRect = .zero
+    private var emptyTitleRect: NSRect = .zero
+    private var emptyHintRect: NSRect = .zero
     private var showsDayEmptyState = false
-    private let sideInset: CGFloat = 10
+    private var sideInset: CGFloat { Typography.spacing(10) }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -852,26 +941,94 @@ final class WeeklyPlanDocumentView: NSView {
         statRows.removeAll()
         categoryStatRows.removeAll()
         showsDayEmptyState = false
+        categorySectionTop = 0
+        categoryCardRect = .zero
+        categoryEmptyTextRect = .zero
+        emptyStateRect = .zero
+        emptyTitleRect = .zero
+        emptyHintRect = .zero
 
         let contentWidth = max(1, width)
-        let usableWidth = max(80, contentWidth - sideInset * 2)
+        let side = sideInset
+        let usableWidth = max(80, contentWidth - side * 2)
 
         // Statistics card
         let dayStats = store.dayStats(on: selectedDate)
         let weekStats = store.weekStats(weekStarting: weekStart)
-        categoryStatRows = weekStats.categoryDurations.compactMap { entry in
-            guard entry.hasAnyValue else { return nil }
-            let category = store.category(id: entry.categoryId)
-            return CategoryStatRow(
-                name: category?.name ?? "未分类",
-                colorHex: category?.colorHex ?? "#6B7280",
-                plannedMinutes: entry.plannedMinutes,
-                completedPlannedMinutes: entry.completedPlannedMinutes,
-                actualMinutes: entry.actualMinutes,
-                actualRecordedCount: entry.actualRecordedCount
+        let cardPadding = Typography.spacing(12)
+        let innerWidth = max(60, usableWidth - cardPadding * 2)
+
+        func makeStatRow(
+            title: String,
+            countText: String,
+            meta: String,
+            rate: Double,
+            rowY: CGFloat
+        ) -> (layout: StatRowLayout, bottom: CGFloat) {
+            let titleSize = Draw.textSize(title, font: Typography.statistic)
+            let countSize = Draw.textSize(countText, font: Typography.statisticSmall)
+            let titleLineH = ceil(Typography.lineHeight(Typography.statistic))
+            let countLineH = ceil(Typography.lineHeight(Typography.statisticSmall))
+            let innerX = statCardRect.minX + cardPadding
+            let sameLine = titleSize.width + Typography.spacing(8) + countSize.width <= innerWidth
+            let titleRect: NSRect
+            let countRect: NSRect
+            let headerHeight: CGFloat
+            if sameLine {
+                titleRect = NSRect(x: innerX, y: rowY, width: innerWidth - countSize.width - Typography.spacing(8), height: titleLineH + 1)
+                countRect = NSRect(
+                    x: innerX + innerWidth - countSize.width,
+                    y: rowY + max(0, (titleLineH - countSize.height) / 2),
+                    width: countSize.width,
+                    height: countSize.height + 1
+                )
+                headerHeight = max(titleLineH, countSize.height) + 1
+            } else {
+                titleRect = NSRect(x: innerX, y: rowY, width: innerWidth, height: titleLineH + 1)
+                countRect = NSRect(
+                    x: innerX,
+                    y: rowY + titleLineH + Typography.spacing(2),
+                    width: innerWidth,
+                    height: countSize.height + 1
+                )
+                headerHeight = titleLineH + Typography.spacing(2) + countLineH + 1
+            }
+            let trackHeight = max(3, Typography.spacing(4))
+            let trackRect = NSRect(
+                x: innerX,
+                y: rowY + headerHeight + Typography.spacing(6),
+                width: innerWidth,
+                height: trackHeight
             )
+            let metaStyle = NSMutableParagraphStyle()
+            metaStyle.lineSpacing = Typography.spacing(2)
+            metaStyle.lineBreakMode = .byWordWrapping
+            let metaH = ceil(
+                (meta as NSString).boundingRect(
+                    with: NSSize(width: innerWidth, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [.font: Typography.statisticSmall, .paragraphStyle: metaStyle]
+                ).height
+            )
+            let metaRect = NSRect(
+                x: innerX,
+                y: trackRect.maxY + Typography.spacing(6),
+                width: innerWidth,
+                height: metaH + 2
+            )
+            let layout = StatRowLayout(
+                title: title,
+                countText: countText,
+                meta: meta,
+                rate: rate,
+                titleRect: titleRect,
+                countRect: countRect,
+                trackRect: trackRect,
+                metaRect: metaRect
+            )
+            return (layout, metaRect.maxY)
         }
-        let innerWidth = max(60, usableWidth - 24)
+
         let dayMeta = Self.statMeta(
             planned: dayStats.plannedMinutes,
             completedPlanned: dayStats.completedPlannedMinutes,
@@ -884,80 +1041,212 @@ final class WeeklyPlanDocumentView: NSView {
             actual: weekStats.actualMinutes,
             actualRecordedCount: weekStats.actualRecordedCount
         )
-        let dayMetaHeight = Self.metaHeight(dayMeta, width: innerWidth)
-        let weekMetaHeight = Self.metaHeight(weekMeta, width: innerWidth)
-        let dayBlockHeight = 28 + dayMetaHeight
-        let weekBlockHeight = 28 + weekMetaHeight
-        let cardHeight = 8 + dayBlockHeight + 6 + weekBlockHeight + 8
-        statCardRect = NSRect(x: sideInset, y: 8, width: usableWidth, height: cardHeight)
-        statRows = [
-            StatRowLayout(
-                y: 8 + 8,
-                title: "当日完成率 \(Self.percent(dayStats.completionRate))",
-                countText: "\(dayStats.completedCount) / \(dayStats.totalCount) 项",
-                meta: dayMeta,
-                metaHeight: dayMetaHeight,
-                rate: dayStats.completionRate
-            ),
-            StatRowLayout(
-                y: 8 + 8 + dayBlockHeight + 6,
-                title: "本周完成率 \(Self.percent(weekStats.completionRate))",
-                countText: "\(weekStats.completedCount) / \(weekStats.totalCount) 项",
-                meta: weekMeta,
-                metaHeight: weekMetaHeight,
-                rate: weekStats.completionRate
-            )
-        ]
+        let cardTop = Typography.spacing(8)
+        // Measure both blocks first with a provisional rect width.
+        statCardRect = NSRect(x: side, y: cardTop, width: usableWidth, height: 1)
+        let firstTop = cardTop + Typography.spacing(8)
+        let first = makeStatRow(
+            title: "当日完成率 \(Self.percent(dayStats.completionRate))",
+            countText: "\(dayStats.completedCount) / \(dayStats.totalCount) 项",
+            meta: dayMeta,
+            rate: dayStats.completionRate,
+            rowY: firstTop
+        )
+        let secondTop = first.bottom + Typography.spacing(6)
+        let second = makeStatRow(
+            title: "本周完成率 \(Self.percent(weekStats.completionRate))",
+            countText: "\(weekStats.completedCount) / \(weekStats.totalCount) 项",
+            meta: weekMeta,
+            rate: weekStats.completionRate,
+            rowY: secondTop
+        )
+        statRows = [first.layout, second.layout]
+        let cardBottom = second.bottom + Typography.spacing(8)
+        statCardRect = NSRect(x: side, y: cardTop, width: usableWidth, height: max(1, cardBottom - cardTop))
 
-        var y = statCardRect.maxY + 8
+        // The stat rows were measured against the final innerWidth already.
+        var y = statCardRect.maxY + Typography.spacing(8)
 
         // Content: single selected day, or the full vertical week agenda
         if isWeekExpanded {
+            let headerHeight = max(
+                Typography.spacing(32),
+                ceil(Typography.lineHeight(Typography.dayHeader)) + Typography.spacing(12)
+            )
+            let emptyHeight = max(
+                Typography.spacing(22),
+                ceil(Typography.lineHeight(Typography.sheetHint)) + Typography.spacing(6)
+            )
             for offset in 0..<7 {
                 let date = weekStart.adding(days: offset, calendar: calendar)
                 let occurrences = store.occurrences(on: date)
-                let headerHeight: CGFloat = 32
-                let headerRect = NSRect(x: sideInset, y: y, width: usableWidth, height: headerHeight)
+                let headerRect = NSRect(x: side, y: y, width: usableWidth, height: headerHeight)
                 weekHeaderRects.append((date, headerRect))
                 y += headerHeight
                 if occurrences.isEmpty {
-                    y += 22
+                    y += emptyHeight
                 } else {
                     for occurrence in occurrences {
-                        y = appendRow(for: occurrence, x: sideInset, y: y, rowWidth: usableWidth)
+                        y = appendRow(for: occurrence, x: side, y: y, rowWidth: usableWidth)
                     }
                 }
-                y += 6
+                y += Typography.spacing(6)
             }
         } else {
             let occurrences = store.occurrences(on: selectedDate)
-            let headerHeight: CGFloat = 34
-            let headerRect = NSRect(x: sideInset, y: y, width: usableWidth, height: headerHeight)
+            let headerHeight = max(
+                Typography.spacing(34),
+                ceil(Typography.lineHeight(Typography.dayHeader)) + Typography.spacing(14)
+            )
+            let headerRect = NSRect(x: side, y: y, width: usableWidth, height: headerHeight)
             weekHeaderRects.append((selectedDate, headerRect))
             y += headerHeight
             if occurrences.isEmpty {
                 showsDayEmptyState = true
-                emptyStateRect = NSRect(x: sideInset, y: y, width: usableWidth, height: 78)
-                y += 78 + 8
+                let emptyWidth = max(80, usableWidth)
+                let titleText = "这一天还没有计划"
+                let hintText = "点「添加」安排一项，或让周期任务自动排入。"
+                let titleH = ceil(Typography.lineHeight(Typography.emptySmall))
+                let hintW = max(40, emptyWidth - Typography.spacing(24))
+                let hintH = Draw.wrappedTextSize(hintText, font: Typography.sheetHint, width: hintW).height
+                let blockHeight = Typography.spacing(16) + titleH + Typography.spacing(6) + hintH + Typography.spacing(16)
+                let height = max(Typography.spacing(78), blockHeight)
+                emptyStateRect = NSRect(x: side, y: y, width: usableWidth, height: height)
+                let contentTop = y + (height - (titleH + Typography.spacing(6) + hintH)) / 2
+                let titleW = ceil(Draw.textSize(titleText, font: Typography.emptySmall).width)
+                emptyTitleRect = NSRect(
+                    x: emptyStateRect.midX - titleW / 2,
+                    y: contentTop,
+                    width: titleW,
+                    height: titleH + 1
+                )
+                emptyHintRect = NSRect(
+                    x: emptyStateRect.midX - hintW / 2,
+                    y: emptyTitleRect.maxY + Typography.spacing(6),
+                    width: hintW,
+                    height: hintH + 1
+                )
+                y += height + Typography.spacing(8)
             } else {
                 for occurrence in occurrences {
-                    y = appendRow(for: occurrence, x: sideInset, y: y, rowWidth: usableWidth)
+                    y = appendRow(for: occurrence, x: side, y: y, rowWidth: usableWidth)
                 }
-                y += 6
+                y += Typography.spacing(6)
             }
         }
 
         // Weekly duration breakdown by category.
-        y += 8
+        y += Typography.spacing(8)
         categorySectionTop = y
-        let categoryCardHeight = CGFloat(max(1, categoryStatRows.count)) * 22 + 8
-        categoryCardRect = NSRect(
-            x: sideInset,
-            y: y + 20,
-            width: usableWidth,
-            height: categoryCardHeight
-        )
-        y += 20 + categoryCardHeight + 8
+        let headerLineH = max(
+            ceil(Typography.lineHeight(Typography.sectionLabel)),
+            ceil(Typography.lineHeight(Typography.sheetHint))
+        ) + 1
+        let cardTopY = y + headerLineH + Typography.spacing(4)
+        let cardPaddingH = Typography.spacing(10)
+        let verticalPadding = Typography.spacing(6)
+
+        let categoryEntries = weekStats.categoryDurations.compactMap { entry -> (
+            name: String, colorHex: String, planned: Int, completed: Int, actual: Int, count: Int
+        )? in
+            guard entry.hasAnyValue else { return nil }
+            let category = store.category(id: entry.categoryId)
+            return (
+                category?.name ?? "未分类",
+                category?.colorHex ?? "#6B7280",
+                entry.plannedMinutes,
+                entry.completedPlannedMinutes,
+                entry.actualMinutes,
+                entry.actualRecordedCount
+            )
+        }
+
+        let dotSide = max(5, Typography.spacing(6))
+        let nameLineH = ceil(Typography.lineHeight(Typography.rowMeta)) + 1
+        let metaLineH = ceil(Typography.lineHeight(Typography.statisticSmall)) + 1
+        var categoryLayouts: [CategoryStatRow] = []
+        var cursorY = cardTopY + verticalPadding
+        for entry in categoryEntries {
+            let actualText = entry.count == 0 ? "—" : "\(entry.actual)"
+            let meta = "计划 \(entry.planned) · 已勾选 \(entry.completed) · 实际 \(actualText)"
+            let nameX = side + cardPaddingH + dotSide + Typography.spacing(6)
+            let available = max(40, side + usableWidth - cardPaddingH - nameX)
+            let nameSize = Draw.textSize(entry.name, font: Typography.rowMeta)
+            let metaSize = Draw.textSize(meta, font: Typography.statisticSmall)
+            let sameLine = nameSize.width + Typography.spacing(8) + metaSize.width <= available
+            let nameRect: NSRect
+            let metaRect: NSRect
+            let rowHeight: CGFloat
+            if sameLine {
+                let rowLineH = max(nameLineH, metaLineH)
+                nameRect = NSRect(x: nameX, y: cursorY + (rowLineH - nameLineH) / 2, width: max(20, available - metaSize.width - Typography.spacing(8)), height: nameLineH + 1)
+                metaRect = NSRect(
+                    x: side + usableWidth - cardPaddingH - metaSize.width,
+                    y: cursorY + (rowLineH - metaLineH) / 2,
+                    width: metaSize.width + 1,
+                    height: metaLineH + 1
+                )
+                rowHeight = rowLineH + verticalPadding
+            } else {
+                let nameH = Draw.wrappedTextSize(entry.name, font: Typography.rowMeta, width: available).height
+                let metaH = Draw.wrappedTextSize(meta, font: Typography.statisticSmall, width: available).height
+                nameRect = NSRect(x: nameX, y: cursorY, width: available, height: nameH + 1)
+                metaRect = NSRect(
+                    x: nameX,
+                    y: nameRect.maxY + Typography.spacing(2),
+                    width: available,
+                    height: metaH + 1
+                )
+                rowHeight = nameH + Typography.spacing(2) + metaH + verticalPadding
+            }
+            let rowMidY = cursorY + (rowHeight - verticalPadding) / 2
+            let dotRect = NSRect(
+                x: side + cardPaddingH,
+                y: rowMidY - dotSide / 2,
+                width: dotSide,
+                height: dotSide
+            )
+            categoryLayouts.append(CategoryStatRow(
+                name: entry.name,
+                colorHex: entry.colorHex,
+                meta: meta,
+                plannedMinutes: entry.planned,
+                completedPlannedMinutes: entry.completed,
+                actualMinutes: entry.actual,
+                actualRecordedCount: entry.count,
+                nameRect: nameRect,
+                metaRect: metaRect,
+                dotRect: dotRect,
+                stacked: !sameLine
+            ))
+            cursorY += rowHeight
+        }
+        categoryStatRows = categoryLayouts
+        if categoryLayouts.isEmpty {
+            let emptyHeight = max(Typography.spacing(22), metaLineH + Typography.spacing(8))
+            categoryCardRect = NSRect(
+                x: side,
+                y: cardTopY,
+                width: usableWidth,
+                height: verticalPadding * 2 + emptyHeight - verticalPadding
+            )
+            let text = "本周还没有分类时长"
+            let size = Draw.textSize(text, font: Typography.sheetHint)
+            categoryEmptyTextRect = NSRect(
+                x: categoryCardRect.midX - size.width / 2,
+                y: categoryCardRect.midY - size.height / 2,
+                width: size.width + 1,
+                height: size.height + 1
+            )
+        } else {
+            categoryCardRect = NSRect(
+                x: side,
+                y: cardTopY,
+                width: usableWidth,
+                height: max(1, cursorY - cardTopY + verticalPadding)
+            )
+        }
+        y = categoryCardRect.maxY + Typography.spacing(8)
 
         needsDisplay = true
         return max(y, viewportHeight)
@@ -1002,7 +1291,7 @@ final class WeeklyPlanDocumentView: NSView {
         row.needsLayout = true
         row.layoutSubtreeIfNeeded()
         rowViews.append(row)
-        return y + height + 2
+        return y + height + Typography.spacing(2)
     }
 
     private static func percent(_ rate: Double) -> String {
@@ -1017,18 +1306,6 @@ final class WeeklyPlanDocumentView: NSView {
     ) -> String {
         let actualText = actualRecordedCount == 0 ? "实际未记录" : "实际 \(actual) 分钟"
         return "计划 \(planned) 分钟 · 已勾选计划 \(completedPlanned) 分钟 · \(actualText)"
-    }
-
-    private static func metaHeight(_ text: String, width: CGFloat) -> CGFloat {
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = 2
-        style.lineBreakMode = .byWordWrapping
-        let rect = (text as NSString).boundingRect(
-            with: NSSize(width: max(20, width), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: Typography.statisticSmall, .paragraphStyle: style]
-        )
-        return ceil(rect.height)
     }
 
     // MARK: Mouse
@@ -1059,9 +1336,15 @@ final class WeeklyPlanDocumentView: NSView {
     private func drawCategoryStats() {
         guard categorySectionTop > 0 else { return }
         let header = "本周分类时长"
+        let headerSize = Draw.textSize(header, font: Typography.sectionLabel)
+        let headerLineH = max(
+            ceil(Typography.lineHeight(Typography.sectionLabel)),
+            ceil(Typography.lineHeight(Typography.sheetHint))
+        ) + 1
+        let headerY = categorySectionTop + (headerLineH - headerSize.height) / 2
         Draw.text(
             header,
-            at: NSPoint(x: sideInset + 8, y: categorySectionTop + 2),
+            at: NSPoint(x: sideInset + Typography.spacing(8), y: headerY),
             font: Typography.sectionLabel,
             color: Palette.inkSecondary
         )
@@ -1070,129 +1353,124 @@ final class WeeklyPlanDocumentView: NSView {
         Draw.text(
             hint,
             at: NSPoint(
-                x: bounds.width - sideInset - 8 - hintSize.width,
-                y: categorySectionTop + 3
+                x: bounds.width - sideInset - Typography.spacing(8) - hintSize.width,
+                y: categorySectionTop + (headerLineH - hintSize.height) / 2
             ),
             font: Typography.sheetHint,
             color: Palette.inkTertiary
         )
 
-        Draw.fillRoundedRect(categoryCardRect, radius: 10, color: Palette.surface)
+        guard !categoryCardRect.isEmpty else { return }
+        Draw.fillRoundedRect(categoryCardRect, radius: Typography.spacing(10), color: Palette.surface)
         Draw.strokeRoundedRect(
             categoryCardRect.insetBy(dx: 0.5, dy: 0.5),
-            radius: 9.5,
+            radius: max(2, Typography.spacing(10) - 0.5),
             color: Palette.hairline,
             lineWidth: 1
         )
 
         if categoryStatRows.isEmpty {
-            let text = "本周还没有分类时长"
-            let size = Draw.textSize(text, font: Typography.sheetHint)
             Draw.text(
-                text,
-                at: NSPoint(
-                    x: (categoryCardRect.midX - size.width / 2).rounded(),
-                    y: (categoryCardRect.midY - size.height / 2).rounded()
-                ),
+                "本周还没有分类时长",
+                at: NSPoint(x: categoryEmptyTextRect.minX, y: categoryEmptyTextRect.minY),
                 font: Typography.sheetHint,
                 color: Palette.inkTertiary
             )
             return
         }
 
-        for (index, row) in categoryStatRows.enumerated() {
-            let rowY = categoryCardRect.minY + 4 + CGFloat(index) * 22
+        let nameStyle = NSMutableParagraphStyle()
+        nameStyle.lineBreakMode = .byWordWrapping
+        let metaStyle = NSMutableParagraphStyle()
+        metaStyle.lineBreakMode = .byWordWrapping
+        for row in categoryStatRows {
             let dotColor = NSColor(hex: row.colorHex) ?? Palette.inkSecondary
             dotColor.setFill()
-            NSBezierPath(
-                ovalIn: NSRect(x: categoryCardRect.minX + 11, y: rowY + 8, width: 6, height: 6)
-            ).fill()
+            NSBezierPath(ovalIn: row.dotRect).fill()
 
-            let nameSize = Draw.textSize(row.name, font: Typography.rowMeta)
-            let nameRect = NSRect(
-                x: categoryCardRect.minX + 22,
-                y: rowY + (22 - nameSize.height) / 2,
-                width: max(40, categoryCardRect.width - 34 - 160),
-                height: nameSize.height + 1
-            )
-            let nameStyle = NSMutableParagraphStyle()
-            nameStyle.lineBreakMode = .byTruncatingTail
             (row.name as NSString).draw(
-                in: nameRect,
-                withAttributes: [
+                with: row.nameRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [
                     .font: Typography.rowMeta,
                     .foregroundColor: Palette.ink,
                     .paragraphStyle: nameStyle
                 ]
             )
-
-            let actualText = row.actualRecordedCount == 0 ? "—" : "\(row.actualMinutes)"
-            let meta = "计划 \(row.plannedMinutes) · 已勾选 \(row.completedPlannedMinutes) · 实际 \(actualText)"
-            let metaSize = Draw.textSize(meta, font: Typography.statisticSmall)
-            Draw.text(
-                meta,
-                at: NSPoint(
-                    x: categoryCardRect.maxX - 10 - metaSize.width,
-                    y: rowY + (22 - metaSize.height) / 2
-                ),
-                font: Typography.statisticSmall,
-                color: Palette.inkSecondary
-            )
+            if row.stacked {
+                (row.meta as NSString).draw(
+                    with: row.metaRect,
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [
+                        .font: Typography.statisticSmall,
+                        .foregroundColor: Palette.inkSecondary,
+                        .paragraphStyle: metaStyle
+                    ]
+                )
+            } else {
+                let style = NSMutableParagraphStyle()
+                style.alignment = .right
+                style.lineBreakMode = .byWordWrapping
+                (row.meta as NSString).draw(
+                    with: row.metaRect,
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [
+                        .font: Typography.statisticSmall,
+                        .foregroundColor: Palette.inkSecondary,
+                        .paragraphStyle: style
+                    ]
+                )
+            }
         }
     }
 
     private func drawStatsCard() {
         guard !statCardRect.isEmpty else { return }
-        Draw.fillRoundedRect(statCardRect, radius: 12, color: Palette.surface)
+        Draw.fillRoundedRect(statCardRect, radius: Typography.spacing(12), color: Palette.surface)
         Draw.strokeRoundedRect(
             statCardRect.insetBy(dx: 0.5, dy: 0.5),
-            radius: 11.5,
+            radius: max(2, Typography.spacing(12) - 0.5),
             color: Palette.hairline,
             lineWidth: 1
         )
-        let innerX = statCardRect.minX + 12
-        let innerWidth = statCardRect.width - 24
+        let metaStyle = NSMutableParagraphStyle()
+        metaStyle.lineSpacing = Typography.spacing(2)
+        metaStyle.lineBreakMode = .byWordWrapping
         for row in statRows {
-            let titleSize = Draw.textSize(row.title, font: Typography.statistic)
             Draw.text(
                 row.title,
-                at: NSPoint(x: innerX, y: row.y),
+                at: NSPoint(x: row.titleRect.minX, y: row.titleRect.minY),
                 font: Typography.statistic,
                 color: Palette.ink
             )
-            let countSize = Draw.textSize(row.countText, font: Typography.statisticSmall)
-            Draw.text(
-                row.countText,
-                at: NSPoint(
-                    x: innerX + innerWidth - countSize.width,
-                    y: row.y + (titleSize.height - countSize.height) / 2 + 1
-                ),
-                font: Typography.statisticSmall,
-                color: Palette.inkSecondary
-            )
-
-            let trackRect = NSRect(x: innerX, y: row.y + 20, width: innerWidth, height: 4)
-            Draw.fillRoundedRect(trackRect, radius: 2, color: Palette.track)
-            if row.rate > 0 {
-                let fillWidth = max(4, innerWidth * CGFloat(min(1, max(0, row.rate))))
-                Draw.fillRoundedRect(
-                    NSRect(x: innerX, y: trackRect.minY, width: fillWidth, height: 4),
-                    radius: 2,
-                    color: Palette.accent
-                )
-            }
-
-            let style = NSMutableParagraphStyle()
-            style.lineSpacing = 2
-            style.lineBreakMode = .byWordWrapping
-            let metaRect = NSRect(x: innerX, y: row.y + 27, width: innerWidth, height: row.metaHeight + 2)
-            (row.meta as NSString).draw(
-                with: metaRect,
+            let countStyle = NSMutableParagraphStyle()
+            countStyle.alignment = .right
+            countStyle.lineBreakMode = .byWordWrapping
+            (row.countText as NSString).draw(
+                with: row.countRect,
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: [
                     .font: Typography.statisticSmall,
                     .foregroundColor: Palette.inkSecondary,
-                    .paragraphStyle: style
+                    .paragraphStyle: countStyle
+                ]
+            )
+            Draw.fillRoundedRect(row.trackRect, radius: row.trackRect.height / 2, color: Palette.track)
+            if row.rate > 0 {
+                let fillWidth = max(row.trackRect.height, row.trackRect.width * CGFloat(min(1, max(0, row.rate))))
+                Draw.fillRoundedRect(
+                    NSRect(x: row.trackRect.minX, y: row.trackRect.minY, width: fillWidth, height: row.trackRect.height),
+                    radius: row.trackRect.height / 2,
+                    color: Palette.accent
+                )
+            }
+            (row.meta as NSString).draw(
+                with: row.metaRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [
+                    .font: Typography.statisticSmall,
+                    .foregroundColor: Palette.inkSecondary,
+                    .paragraphStyle: metaStyle
                 ]
             )
         }
@@ -1203,26 +1481,30 @@ final class WeeklyPlanDocumentView: NSView {
         let occurrences = store.occurrences(on: selectedDate)
         drawDayHeader(date: selectedDate, occurrences: occurrences, rect: header.rect, highlight: false, compact: false)
         if showsDayEmptyState {
-            Draw.fillRoundedRect(emptyStateRect, radius: 12, color: Palette.surface)
+            Draw.fillRoundedRect(emptyStateRect, radius: Typography.spacing(12), color: Palette.surface)
             Draw.strokeRoundedRect(
                 emptyStateRect.insetBy(dx: 0.5, dy: 0.5),
-                radius: 11.5,
+                radius: max(2, Typography.spacing(12) - 0.5),
                 color: Palette.hairline,
                 lineWidth: 1
             )
-            Draw.centeredText(
+            Draw.text(
                 "这一天还没有计划",
-                centerX: emptyStateRect.midX,
-                top: emptyStateRect.minY + 17,
+                at: NSPoint(x: emptyTitleRect.minX, y: emptyTitleRect.minY),
                 font: Typography.emptySmall,
                 color: Palette.inkSecondary
             )
-            Draw.centeredText(
-                "点「添加」安排一项，或让周期任务自动排入。",
-                centerX: emptyStateRect.midX,
-                top: emptyStateRect.minY + 38,
-                font: Typography.sheetHint,
-                color: Palette.inkTertiary
+            let hintStyle = NSMutableParagraphStyle()
+            hintStyle.alignment = .center
+            hintStyle.lineBreakMode = .byWordWrapping
+            ("点「添加」安排一项，或让周期任务自动排入。" as NSString).draw(
+                with: emptyHintRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [
+                    .font: Typography.sheetHint,
+                    .foregroundColor: Palette.inkTertiary,
+                    .paragraphStyle: hintStyle
+                ]
             )
         }
     }
@@ -1233,10 +1515,15 @@ final class WeeklyPlanDocumentView: NSView {
             let highlight = entry.date == selectedDate
             drawDayHeader(date: entry.date, occurrences: occurrences, rect: entry.rect, highlight: highlight, compact: true)
             if occurrences.isEmpty {
+                let hintFont = Typography.sheetHint
+                let hintSize = Draw.textSize("没有安排", font: hintFont)
                 Draw.text(
                     "没有安排",
-                    at: NSPoint(x: entry.rect.minX + 12, y: entry.rect.maxY + 3),
-                    font: Typography.sheetHint,
+                    at: NSPoint(
+                        x: entry.rect.minX + Typography.spacing(12),
+                        y: entry.rect.maxY + (entry.rect.height - hintSize.height) / 2 - Typography.spacing(2)
+                    ),
+                    font: hintFont,
                     color: Palette.inkTertiary
                 )
             }
@@ -1251,41 +1538,21 @@ final class WeeklyPlanDocumentView: NSView {
         compact: Bool
     ) {
         if highlight {
-            Draw.fillRoundedRect(rect, radius: 9, color: Palette.selectedDay)
+            Draw.fillRoundedRect(rect, radius: Typography.spacing(9), color: Palette.selectedDay)
         }
         let weekday = date.weekday(calendar: calendar).chineseName
         let title = compact
             ? "\(weekday) \(date.month)/\(date.day)"
             : "\(weekday) · \(date.monthDayText)"
         let titleSize = Draw.textSize(title, font: Typography.dayHeader)
+        let titleX = rect.minX + Typography.spacing(8)
         let titleY = (rect.midY - titleSize.height / 2).rounded()
         Draw.text(
             title,
-            at: NSPoint(x: rect.minX + 8, y: titleY),
+            at: NSPoint(x: titleX, y: titleY),
             font: Typography.dayHeader,
             color: Palette.ink
         )
-
-        let rightLimit = rect.maxX - 8
-        if date == today {
-            let badge = "今天"
-            let badgeSize = Draw.textSize(badge, font: Typography.statisticSmall)
-            let badgeRect = NSRect(
-                x: rect.minX + 8 + titleSize.width + 6,
-                y: (rect.midY - 8).rounded(),
-                width: badgeSize.width + 10,
-                height: 16
-            )
-            if badgeRect.maxX < rect.maxX - 90 {
-                Draw.fillRoundedRect(badgeRect, radius: 8, color: Palette.accentSoft)
-                Draw.text(
-                    badge,
-                    at: NSPoint(x: badgeRect.minX + 5, y: badgeRect.minY + 1),
-                    font: Typography.statisticSmall,
-                    color: Palette.accent
-                )
-            }
-        }
 
         let planned = occurrences.reduce(0) { $0 + $1.durationMinutes }
         let done = occurrences.filter(\.isDone).count
@@ -1298,7 +1565,49 @@ final class WeeklyPlanDocumentView: NSView {
             meta = "\(occurrences.count) 项 · 计划 \(planned) 分钟"
         }
         let metaSize = Draw.textSize(meta, font: Typography.rowMeta)
-        let available = rightLimit - (rect.minX + 8)
+        let short = occurrences.isEmpty ? "休息日" : "\(planned) 分"
+        let shortSize = Draw.textSize(short, font: Typography.statisticSmall)
+        let rightLimit = rect.maxX - Typography.spacing(8)
+
+        let badgeText = "今天"
+        let badgeFont = Typography.statisticSmall
+        let badgeTextSize = Draw.textSize(badgeText, font: badgeFont)
+        let badgeWidth = badgeTextSize.width + Typography.spacing(10)
+        let badgeHeight = max(Typography.spacing(16), badgeTextSize.height + Typography.spacing(2))
+        let badgeX = titleX + titleSize.width + Typography.spacing(6)
+
+        var showBadge = date == today && badgeX + badgeWidth + Typography.spacing(8) <= rightLimit
+        if showBadge {
+            // Make sure the metadata still fits on the same line.
+            let metaCandidate = metaSize.width <= rightLimit - (badgeX + badgeWidth + Typography.spacing(8))
+                ? metaSize.width
+                : (shortSize.width <= rightLimit - (badgeX + badgeWidth + Typography.spacing(8)) ? shortSize.width : nil)
+            if metaCandidate == nil, metaSize.width > rightLimit - (titleX + titleSize.width + Typography.spacing(8)),
+               shortSize.width > rightLimit - (titleX + titleSize.width + Typography.spacing(8)) {
+                showBadge = false
+            }
+        }
+        if date == today && showBadge {
+            let badgeRect = NSRect(
+                x: badgeX,
+                y: (rect.midY - badgeHeight / 2).rounded(),
+                width: badgeWidth,
+                height: badgeHeight
+            )
+            Draw.fillRoundedRect(badgeRect, radius: badgeHeight / 2, color: Palette.accentSoft)
+            Draw.text(
+                badgeText,
+                at: NSPoint(
+                    x: badgeRect.minX + (badgeRect.width - badgeTextSize.width) / 2,
+                    y: badgeRect.minY + (badgeRect.height - badgeTextSize.height) / 2
+                ),
+                font: badgeFont,
+                color: Palette.accent
+            )
+        }
+
+        let leftLimit = (date == today && showBadge) ? badgeX + badgeWidth + Typography.spacing(6) : titleX + titleSize.width + Typography.spacing(8)
+        let available = rightLimit - leftLimit
         if metaSize.width <= available {
             Draw.text(
                 meta,
@@ -1306,10 +1615,7 @@ final class WeeklyPlanDocumentView: NSView {
                 font: Typography.rowMeta,
                 color: Palette.inkSecondary
             )
-        } else {
-            // Very narrow card: keep the planned-minutes summary on the right.
-            let short = occurrences.isEmpty ? "休息日" : "\(planned) 分"
-            let shortSize = Draw.textSize(short, font: Typography.statisticSmall)
+        } else if shortSize.width <= rightLimit - (titleX + titleSize.width + Typography.spacing(8)) {
             Draw.text(
                 short,
                 at: NSPoint(x: rightLimit - shortSize.width, y: (rect.midY - shortSize.height / 2).rounded()),
@@ -1326,9 +1632,14 @@ final class WeeklyPlanDocumentView: NSView {
     var debugHeaderRects: [NSRect] { weekHeaderRects.map(\.rect) }
     var debugStatRows: [(title: String, meta: String)] { statRows.map { ($0.title, $0.meta) } }
     var debugCategoryStats: [(name: String, planned: Int, completedPlanned: Int, actual: Int, actualRecorded: Bool)] {
-        categoryStatRows.map { ($0.name, $0.plannedMinutes, $0.completedPlannedMinutes, $0.actualMinutes, $0.actualRecordedCount > 0) }
+        categoryStatRows.map {
+            ($0.name, $0.plannedMinutes, $0.completedPlannedMinutes, $0.actualMinutes, $0.actualRecordedCount > 0)
+        }
     }
     var debugCategoryCardRect: NSRect { categoryCardRect }
+    var debugCategoryRowRects: [NSRect] {
+        categoryStatRows.flatMap { [$0.dotRect, $0.nameRect, $0.metaRect] }
+    }
     var debugEmptyStateRect: NSRect { emptyStateRect }
     var debugShowsDayEmptyState: Bool { showsDayEmptyState }
 }
@@ -1347,22 +1658,34 @@ final class WeeklyErrorBannerView: NSView {
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 
+    static func preferredHeight(for message: String, width: CGFloat) -> CGFloat {
+        let font = Typography.errorBanner
+        let lineH = ceil(Typography.lineHeight(font))
+        guard !message.isEmpty else { return max(Typography.spacing(20), lineH + Typography.spacing(8)) }
+        let textWidth = max(40, width - Typography.spacing(16))
+        let wrapped = Draw.wrappedTextSize(message, font: font, width: textWidth).height
+        return max(Typography.spacing(20), wrapped + Typography.spacing(8))
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard !message.isEmpty else { return }
+        let radius = min(Typography.spacing(6), bounds.height / 2)
         Palette.danger.withAlphaComponent(0.09).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
         let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingTail
+        style.lineBreakMode = .byWordWrapping
+        style.lineSpacing = Typography.spacing(1)
         let textRect = NSRect(
-            x: 8,
-            y: (bounds.height - 14) / 2,
-            width: max(0, bounds.width - 16),
-            height: 14
+            x: Typography.spacing(8),
+            y: (bounds.height - min(bounds.height, ceil(Typography.lineHeight(Typography.errorBanner)) + Typography.spacing(4))) / 2,
+            width: max(0, bounds.width - Typography.spacing(16)),
+            height: max(1, bounds.height - Typography.spacing(4))
         )
         (message as NSString).draw(
-            in: textRect,
-            withAttributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            with: textRect,
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [
+                .font: Typography.errorBanner,
                 .foregroundColor: Palette.danger,
                 .paragraphStyle: style
             ]
@@ -1404,10 +1727,9 @@ final class WeeklyPlanView: NSView {
     /// wake notification preserves the user's chosen day.
     private(set) var isFollowingToday = true
 
-    private let navHeight: CGFloat = 30
-    private let stripHeight: CGFloat = 42
-    private let actionRowHeight: CGFloat = 34
-    private let sideInset: CGFloat = 10
+    private var navHeight: CGFloat { WeekNavBarView.preferredHeight }
+    private var stripHeight: CGFloat { WeekDayStripView.preferredHeight }
+    private var sideInset: CGFloat { Typography.spacing(10) }
 
     override var isFlipped: Bool { true }
 
@@ -1599,43 +1921,72 @@ final class WeeklyPlanView: NSView {
         super.layout()
         let width = bounds.width
         let height = bounds.height
-        navBar.frame = NSRect(x: 0, y: 0, width: width, height: navHeight)
-        dayStrip.frame = NSRect(x: 0, y: navHeight, width: width, height: stripHeight)
+        let navH = self.navHeight
+        let stripH = self.stripHeight
+        let side = sideInset
+        navBar.frame = NSRect(x: 0, y: 0, width: width, height: navH)
+        dayStrip.frame = NSRect(x: 0, y: navH, width: width, height: stripH)
 
-        let actionTop = navHeight + stripHeight
+        let actionTop = navH + stripH
         weekViewButton.titleText = isWeekExpanded ? "日视图" : "周视图"
         weekViewButton.toolTip = isWeekExpanded
             ? "回到所选日期的单日视图"
             : "展开周一至周日的完整周计划"
-        var x = sideInset
-        let maxX = width - sideInset
-        let buttonY = actionTop + 4
-        for button in actionButtons {
-            let size = button.intrinsicContentSize
-            let buttonWidth = min(size.width, max(40, maxX - sideInset))
-            if x > sideInset && x + buttonWidth > maxX + 0.5 {
-                button.frame = NSRect(x: max(sideInset, maxX - buttonWidth), y: buttonY, width: buttonWidth, height: 26)
-                continue
-            }
-            button.frame = NSRect(x: x, y: buttonY, width: buttonWidth, height: 26)
-            x += buttonWidth + 6
-        }
 
-        let actionBottom = actionTop + actionRowHeight
+        // Flow action buttons into as many rows as needed so they never
+        // overlap or leave the card at large font scales.
+        let buttons = actionButtons
+        let buttonGap = Typography.spacing(6)
+        let rowGap = Typography.spacing(4)
+        let buttonHeight = max(
+            Typography.spacing(26),
+            buttons.map { $0.intrinsicContentSize.height }.max() ?? 0
+        )
+        let maxX = width - side
+        let buttonY = actionTop + Typography.spacing(4)
+        var x = side
+        var y = buttonY
+        var rowCount = 0
+        for button in buttons {
+            let size = button.intrinsicContentSize
+            let buttonWidth = min(max(40, size.width), max(40, maxX - side))
+            if x > side + 0.5 && x + buttonWidth > maxX + 0.5 {
+                x = side
+                y += buttonHeight + rowGap
+                rowCount += 1
+            } else if rowCount == 0 {
+                rowCount = 1
+            }
+            button.frame = NSRect(x: x, y: y, width: buttonWidth, height: buttonHeight)
+            x += buttonWidth + buttonGap
+        }
+        let rows = max(1, rowCount)
+        let actionBottom = buttonY + CGFloat(rows) * buttonHeight + CGFloat(rows - 1) * rowGap
+
         let hasError = !errorBanner.message.isEmpty
         if hasError {
             errorBanner.isHidden = false
+            let desiredErrorHeight = WeeklyErrorBannerView.preferredHeight(
+                for: errorBanner.message,
+                width: max(0, width - side * 2)
+            )
+            // Keep at least a minimal scrolling area even when the card is at
+            // its minimum height; long error text stays available via tooltip.
+            let minimumScrollHeight: CGFloat = 60
+            let singleLineHeight = WeeklyErrorBannerView.preferredHeight(for: "", width: width)
+            let availableBannerHeight = height - actionBottom - Typography.spacing(6) - minimumScrollHeight
+            let errorHeight = max(singleLineHeight, min(desiredErrorHeight, availableBannerHeight))
             errorBanner.frame = NSRect(
-                x: sideInset,
-                y: actionBottom + 2,
-                width: max(0, width - sideInset * 2),
-                height: 20
+                x: side,
+                y: actionBottom + Typography.spacing(2),
+                width: max(0, width - side * 2),
+                height: errorHeight
             )
         } else {
             errorBanner.isHidden = true
             errorBanner.frame = .zero
         }
-        let scrollTop = actionBottom + (hasError ? 24 : 0)
+        let scrollTop = actionBottom + (hasError ? errorBanner.frame.height + Typography.spacing(4) : 0)
         scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: max(0, height - scrollTop))
         refreshDocument()
     }

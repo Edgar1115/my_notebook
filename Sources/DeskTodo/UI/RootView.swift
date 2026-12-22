@@ -11,22 +11,37 @@ enum CardTab {
     case weekly
 }
 
+enum FontScaleCommand {
+    case increase
+    case decrease
+    case reset
+}
+
 /// The whole card: draws the paper background, masthead, tabs, footer and
 /// resize grip, and hosts the todo input/list or the weekly plan page.
 final class RootView: NSView, NSTextFieldDelegate {
     static let cornerRadius: CGFloat = 22
 
-    private enum Metrics {
-        static let mastheadHeight: CGFloat = 102
-        static let tabRowTop: CGFloat = 102
-        static let tabHeight: CGFloat = 34
-        /// Masthead plus the "待办 / 周计划" tab row.
-        static let headerHeight: CGFloat = 136
-        static let horizontalInset: CGFloat = 16
-        static let inputTop: CGFloat = 144
-        static let inputHeight: CGFloat = 44
-        static let inputToScroll: CGFloat = 8
-        static let footerHeight: CGFloat = 42
+    /// All card chrome dimensions are derived from the live font scale and
+    /// the measured text so resizing the window and changing font size are
+    /// independent operations.
+    struct ChromeMetrics {
+        let horizontalInset: CGFloat
+        let controlSide: CGFloat
+        let controlTop: CGFloat
+        let mastheadHeight: CGFloat
+        let tabRowTop: CGFloat
+        let tabHeight: CGFloat
+        let tabButtonHeight: CGFloat
+        let headerHeight: CGFloat
+        let inputTop: CGFloat
+        let inputHeight: CGFloat
+        let inputToScroll: CGFloat
+        let scrollTop: CGFloat
+        let footerHeight: CGFloat
+        let timerBarHeight: CGFloat
+        let weeklyTop: CGFloat
+        let gripSide: CGFloat
     }
 
     private let store: TodoStore
@@ -41,6 +56,8 @@ final class RootView: NSView, NSTextFieldDelegate {
     var onTogglePin: (() -> Void)?
     var onHide: (() -> Void)?
     var onFrameSettled: (() -> Void)?
+    var onFontScaleCommand: ((FontScaleCommand) -> Void)?
+    var onSetFontScale: ((Double) -> Void)?
 
     private let pinButton: IconButton
     private let closeButton: IconButton
@@ -55,6 +72,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     private var timerTicker: Timer?
     private var overtimeAlertKey: String?
     private var overtimeAlertCount = 0
+    private var lastKnownFooterHeight: CGFloat = 0
 
     private var lastListWidth: CGFloat = -1
     private var lastListViewportHeight: CGFloat = -1
@@ -218,44 +236,212 @@ final class RootView: NSView, NSTextFieldDelegate {
 
     // MARK: - Layout
 
+    /// Footer summary/hint used by both layout and drawing. Narrow cards drop
+    /// the shortcut hint and wrap the summary instead of truncating it.
+    private func footerContent(width: CGFloat) -> (summary: String, hint: String?, ratio: CGFloat?) {
+        let summary: String
+        let hint: String
+        let ratio: CGFloat?
+        if activeTab == .weekly {
+            let stats = weeklyStore.dayStats(on: weeklyStore.today)
+            let percent = Int((stats.completionRate * 100).rounded())
+            summary = stats.totalCount == 0
+                ? "今天还没有计划"
+                : "今日 \(stats.completedCount)/\(stats.totalCount) · \(percent)%"
+            hint = "⌘1 待办"
+            ratio = stats.totalCount == 0 ? nil : CGFloat(stats.completionRate)
+        } else {
+            let done = store.completedCount
+            let total = store.totalCount
+            summary = total == 0 ? "还没有待办" : "已完成 \(done) / \(total)"
+            hint = "⌘N 添加"
+            ratio = (total > 0 && done > 0) ? CGFloat(done) / CGFloat(total) : nil
+        }
+        let sideInset = Typography.spacing(22)
+        let summarySize = Draw.textSize(summary, font: Typography.meta)
+        let hintSize = Draw.textSize(hint, font: Typography.meta, kern: 0.1)
+        let fitsTogether = summarySize.width + Typography.spacing(16) + hintSize.width <= width - sideInset * 2
+        return (summary, fitsTogether ? hint : nil, ratio)
+    }
+
+    private func footerHeight(width: CGFloat) -> CGFloat {
+        let content = footerContent(width: width)
+        let sideInset = Typography.spacing(22)
+        let summaryHeight: CGFloat
+        if let hint = content.hint {
+            let hintSize = Draw.textSize(hint, font: Typography.meta, kern: 0.1)
+            let summarySize = Draw.textSize(content.summary, font: Typography.meta)
+            summaryHeight = max(hintSize.height, summarySize.height)
+            _ = hint
+        } else {
+            summaryHeight = Draw.wrappedTextSize(
+                content.summary,
+                font: Typography.meta,
+                width: max(40, width - sideInset * 2)
+            ).height
+        }
+        let timerBarWidth = max(1, width - Typography.spacing(24))
+        let timerHeight = timerBar.isHidden
+            ? GlobalTimerBarView.preferredHeight
+            : timerBar.requiredHeight(forWidth: timerBarWidth)
+        return max(
+            Typography.spacing(42),
+            timerHeight + Typography.spacing(8),
+            summaryHeight + Typography.spacing(14)
+        )
+    }
+
+    func chromeMetrics(forWidth width: CGFloat) -> ChromeMetrics {
+        let horizontalInset = Typography.spacing(16)
+        let controlSide = IconButton.defaultSide
+        let controlTop = Typography.spacing(12)
+
+        let daySize = Draw.textSize("22", font: Typography.dayNumber)
+        let weekdayHeight = Typography.lineHeight(Typography.weekday)
+        let monthHeight = Typography.lineHeight(Typography.month)
+        let statusTextHeight = Typography.lineHeight(Typography.status)
+        let dayWidth = daySize.width
+        let dateX = max(Typography.spacing(108), Typography.spacing(21) + dayWidth + Typography.spacing(14))
+        let statusWidth = max(60, width - dateX - Typography.spacing(18))
+        let statusHeight = max(
+            statusTextHeight,
+            Draw.wrappedTextSize(statusTextSample(forWidth: statusWidth), font: Typography.status, width: statusWidth).height
+        )
+        let mastheadTop = Typography.spacing(10)
+        let dateBlockHeight = weekdayHeight + Typography.spacing(4) + monthHeight
+            + Typography.spacing(6) + statusHeight
+        let mastheadHeight = max(
+            Typography.spacing(102),
+            mastheadTop + max(daySize.height, dateBlockHeight) + Typography.spacing(14)
+        )
+
+        let tabTextSize = Draw.textSize("周计划", font: Typography.tab)
+        let tabButtonHeight = max(Typography.spacing(26), tabTextSize.height + Typography.spacing(10))
+        let tabHeight = max(Typography.spacing(34), tabButtonHeight + Typography.spacing(8))
+        let tabRowTop = mastheadHeight
+        let headerHeight = tabRowTop + tabHeight
+        let inputTop = headerHeight + Typography.spacing(8)
+        let inputHeight = InputContainerView.preferredHeight
+        let inputToScroll = Typography.spacing(8)
+        let scrollTop = inputTop + inputHeight + inputToScroll
+        let footerHeight = footerHeight(width: width)
+        let timerBarHeight = max(GlobalTimerBarView.preferredHeight, footerHeight - Typography.spacing(8))
+        let weeklyTop = headerHeight + Typography.spacing(6)
+        let gripSide = max(24, Typography.spacing(28))
+        return ChromeMetrics(
+            horizontalInset: horizontalInset,
+            controlSide: controlSide,
+            controlTop: controlTop,
+            mastheadHeight: mastheadHeight,
+            tabRowTop: tabRowTop,
+            tabHeight: tabHeight,
+            tabButtonHeight: tabButtonHeight,
+            headerHeight: headerHeight,
+            inputTop: inputTop,
+            inputHeight: inputHeight,
+            inputToScroll: inputToScroll,
+            scrollTop: scrollTop,
+            footerHeight: footerHeight,
+            timerBarHeight: timerBarHeight,
+            weeklyTop: weeklyTop,
+            gripSide: gripSide
+        )
+    }
+
+    private func statusTextSample(forWidth width: CGFloat) -> String {
+        if activeTab == .todo {
+            return "还有 999 件事"
+        }
+        return "本周完成 999 / 999"
+    }
+
     override func layout() {
         super.layout()
         let width = bounds.width
         let height = bounds.height
         guard width > 0, height > 0 else { return }
+        let metrics = chromeMetrics(forWidth: width)
+        lastKnownFooterHeight = metrics.footerHeight
 
-        closeButton.frame = NSRect(x: width - 16 - 28, y: 12, width: 28, height: 28)
-        pinButton.frame = NSRect(x: width - 16 - 28 - 30, y: 12, width: 28, height: 28)
+        let controlSide = metrics.controlSide
+        closeButton.frame = NSRect(
+            x: width - metrics.horizontalInset - controlSide,
+            y: metrics.controlTop,
+            width: controlSide,
+            height: controlSide
+        )
+        pinButton.frame = NSRect(
+            x: closeButton.frame.minX - Typography.spacing(2) - controlSide,
+            y: metrics.controlTop,
+            width: controlSide,
+            height: controlSide
+        )
 
-        todoTabButton.frame = NSRect(x: 16, y: 105, width: 64, height: 26)
-        weeklyTabButton.frame = NSRect(x: 16 + 64 + 4, y: 105, width: 76, height: 26)
+        let tabFont = Typography.tab
+        let todoTabWidth = max(Typography.spacing(64), Draw.textSize("待办", font: tabFont).width + Typography.spacing(20))
+        let weeklyTabWidth = max(Typography.spacing(76), Draw.textSize("周计划", font: tabFont).width + Typography.spacing(20))
+        let tabY = metrics.tabRowTop + (metrics.tabHeight - metrics.tabButtonHeight) / 2
+        todoTabButton.frame = NSRect(
+            x: Typography.spacing(16),
+            y: tabY,
+            width: todoTabWidth,
+            height: metrics.tabButtonHeight
+        )
+        weeklyTabButton.frame = NSRect(
+            x: todoTabButton.frame.maxX + Typography.spacing(4),
+            y: tabY,
+            width: weeklyTabWidth,
+            height: metrics.tabButtonHeight
+        )
 
         inputContainer.frame = NSRect(
-            x: Metrics.horizontalInset,
-            y: Metrics.inputTop,
-            width: width - Metrics.horizontalInset * 2,
-            height: Metrics.inputHeight
+            x: metrics.horizontalInset,
+            y: metrics.inputTop,
+            width: max(0, width - metrics.horizontalInset * 2),
+            height: metrics.inputHeight
         )
 
-        let scrollTop = Metrics.inputTop + Metrics.inputHeight + Metrics.inputToScroll
-        let footerTop = height - Metrics.footerHeight
+        let scrollTop = metrics.scrollTop
+        let footerTop = height - metrics.footerHeight
         timerBar.frame = NSRect(
-            x: 12,
-            y: footerTop + 4,
-            width: max(0, width - 24),
-            height: 34
+            x: Typography.spacing(12),
+            y: footerTop + Typography.spacing(4),
+            width: max(0, width - Typography.spacing(24)),
+            height: max(1, metrics.timerBarHeight)
         )
         scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: max(0, footerTop - scrollTop))
-        let weeklyTop = Metrics.headerHeight + 6
         weeklyView?.frame = NSRect(
             x: 0,
-            y: weeklyTop,
+            y: metrics.weeklyTop,
             width: width,
-            height: max(0, footerTop - weeklyTop)
+            height: max(0, footerTop - metrics.weeklyTop)
         )
-        resizeGripRect = NSRect(x: width - 28, y: height - 28, width: 28, height: 28)
+        resizeGripRect = NSRect(
+            x: width - metrics.gripSide,
+            y: height - metrics.gripSide,
+            width: metrics.gripSide,
+            height: metrics.gripSide
+        )
 
         refreshListIfNeeded(force: false)
+    }
+
+    /// Reconfigures live fonts/metrics after the global font scale changes.
+    /// Store state, timers and execution records are untouched.
+    func applyTypographyChange() {
+        if let window,
+           let editor = window.firstResponder as? NSTextView,
+           inputContainer.textField.currentEditor() !== editor {
+            // Commit an inline row edit before rows are rebuilt at the new scale.
+            window.makeFirstResponder(nil)
+        }
+        inputContainer.applyTypographyChange()
+        updatePinButton()
+        for button in [pinButton, closeButton, todoTabButton, weeklyTabButton] as [NSButton] {
+            button.invalidateIntrinsicContentSize()
+        }
+        needsLayout = true
+        reloadAll()
     }
 
     /// Rebuilds the visible views for the current data. Called after every store
@@ -275,8 +461,9 @@ final class RootView: NSView, NSTextFieldDelegate {
         if let weeklyView {
             return weeklyView
         }
-        let footerTop = bounds.height - Metrics.footerHeight
-        let top = Metrics.headerHeight + 6
+        let metrics = chromeMetrics(forWidth: max(1, bounds.width))
+        let footerTop = bounds.height - metrics.footerHeight
+        let top = metrics.weeklyTop
         let view = WeeklyPlanView(
             frame: NSRect(x: 0, y: top, width: max(1, bounds.width), height: max(0, footerTop - top)),
             store: weeklyStore
@@ -391,6 +578,11 @@ final class RootView: NSView, NSTextFieldDelegate {
         }
         if wasHidden != timerBar.isHidden {
             needsDisplay = true
+        }
+        let expectedFooter = footerHeight(width: max(1, bounds.width))
+        if abs(expectedFooter - lastKnownFooterHeight) > 0.5 {
+            lastKnownFooterHeight = expectedFooter
+            needsLayout = true
         }
     }
 
@@ -561,25 +753,43 @@ final class RootView: NSView, NSTextFieldDelegate {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
+        if flags.contains(.command), !flags.contains(.option), !flags.contains(.control),
+           let key = event.charactersIgnoringModifiers?.lowercased() {
+            // ⌘+ / ⌘= zoom in, ⌘- zoom out, ⌘0 reset. The plus sign is
+            // usually typed as Shift+= so accept command+shift for it.
             switch key {
-            case "1":
-                selectTab(.todo)
+            case "+", "=":
+                onFontScaleCommand?(.increase)
                 return true
-            case "2":
-                selectTab(.weekly)
+            case "-", "_":
+                onFontScaleCommand?(.decrease)
                 return true
-            case "n":
-                focusInput()
-                return true
-            case "w":
-                onHide?()
-                return true
-            case "q":
-                NSApp.terminate(nil)
+            case "0":
+                onFontScaleCommand?(.reset)
                 return true
             default:
                 break
+            }
+            if flags == .command {
+                switch key {
+                case "1":
+                    selectTab(.todo)
+                    return true
+                case "2":
+                    selectTab(.weekly)
+                    return true
+                case "n":
+                    focusInput()
+                    return true
+                case "w":
+                    onHide?()
+                    return true
+                case "q":
+                    NSApp.terminate(nil)
+                    return true
+                default:
+                    break
+                }
             }
         }
         return super.performKeyEquivalent(with: event)
@@ -603,7 +813,8 @@ final class RootView: NSView, NSTextFieldDelegate {
             beginResize()
             return
         }
-        if point.y < Metrics.headerHeight {
+        let metrics = chromeMetrics(forWidth: bounds.width)
+        if point.y < metrics.headerHeight {
             window?.performDrag(with: event)
             onFrameSettled?()
             return
@@ -617,28 +828,17 @@ final class RootView: NSView, NSTextFieldDelegate {
         let startFrame = window.frame
         let startMouse = NSEvent.mouseLocation
         let screen = window.screen ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let maxWidth = min(
-            WindowGeometry.maxSize.width,
-            max(WindowGeometry.minSize.width, visible.maxX - startFrame.minX - 8)
-        )
-        let maxHeight = min(
-            WindowGeometry.maxSize.height,
-            max(WindowGeometry.minSize.height, startFrame.maxY - visible.minY - 8)
-        )
 
         while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
             if next.type == .leftMouseUp { break }
             let mouse = NSEvent.mouseLocation
-            let dx = mouse.x - startMouse.x
-            let dy = mouse.y - startMouse.y
-            let width = min(max(WindowGeometry.minSize.width, startFrame.width + dx), maxWidth)
-            let height = min(max(WindowGeometry.minSize.height, startFrame.height - dy), maxHeight)
-            let newFrame = NSRect(
-                x: startFrame.minX,
-                y: startFrame.maxY - height,
-                width: width,
-                height: height
+            // AppKit screen coordinates grow upward; the grip drag helper
+            // flips the vertical delta so dragging down makes the card taller.
+            let pointerDelta = CGSize(width: mouse.x - startMouse.x, height: mouse.y - startMouse.y)
+            let newFrame = WindowGeometry.resizedFrame(
+                from: startFrame,
+                pointerDelta: pointerDelta,
+                screen: screen
             )
             window.setFrame(newFrame, display: true)
             window.invalidateShadow()
@@ -652,20 +852,21 @@ final class RootView: NSView, NSTextFieldDelegate {
         Palette.paper.setFill()
         bounds.fill()
 
-        drawHeader()
-        drawFooter()
+        let metrics = chromeMetrics(forWidth: bounds.width)
+        drawHeader(metrics)
+        drawFooter(metrics)
 
         Palette.hairline.setFill()
-        let dividerWidth = max(0, bounds.width - Metrics.horizontalInset * 2)
-        NSRect(x: Metrics.horizontalInset, y: Metrics.headerHeight, width: dividerWidth, height: 1).fill()
+        let dividerWidth = max(0, bounds.width - metrics.horizontalInset * 2)
+        NSRect(x: metrics.horizontalInset, y: metrics.headerHeight, width: dividerWidth, height: 1).fill()
         NSRect(
-            x: Metrics.horizontalInset,
-            y: bounds.height - Metrics.footerHeight,
+            x: metrics.horizontalInset,
+            y: bounds.height - metrics.footerHeight,
             width: dividerWidth,
             height: 1
         ).fill()
 
-        drawResizeGrip()
+        drawResizeGrip(side: metrics.gripSide)
 
         let border = NSBezierPath(
             roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
@@ -677,7 +878,7 @@ final class RootView: NSView, NSTextFieldDelegate {
         border.stroke()
     }
 
-    private func drawHeader() {
+    private func drawHeader(_ metrics: ChromeMetrics) {
         let calendar = Calendar.current
         let now = Date()
         let day = calendar.component(.day, from: now)
@@ -687,22 +888,23 @@ final class RootView: NSView, NSTextFieldDelegate {
         let weekdayNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
         let weekday = weekdayNames[max(0, min(6, weekdayIndex))]
 
+        let dayOrigin = NSPoint(x: Typography.spacing(21), y: Typography.spacing(10))
+        let daySize = Draw.textSize("\(day)", font: Typography.dayNumber)
         Draw.text(
             "\(day)",
-            at: NSPoint(x: 21, y: 10),
+            at: dayOrigin,
             font: Typography.dayNumber,
             color: Palette.ink,
-            kern: -1.2
+            kern: -max(0.4, 1.2 * Typography.scale)
         )
 
-        let textX: CGFloat = 108
-        Draw.text(weekday, at: NSPoint(x: textX, y: 23), font: Typography.weekday, color: Palette.ink)
-        Draw.text(
-            "\(year)年\(month)月",
-            at: NSPoint(x: textX, y: 47),
-            font: Typography.month,
-            color: Palette.inkSecondary
+        let dateX = max(
+            Typography.spacing(108),
+            dayOrigin.x + daySize.width + Typography.spacing(14)
         )
+        let weekdaySize = Draw.textSize(weekday, font: Typography.weekday)
+        let monthText = "\(year)年\(month)月"
+        let monthSize = Draw.textSize(monthText, font: Typography.month)
 
         let statusText: String
         if activeTab == .todo {
@@ -725,89 +927,132 @@ final class RootView: NSView, NSTextFieldDelegate {
                 statusText = "本周完成 \(stats.completedCount) / \(stats.totalCount)"
             }
         }
-
-        let statusPoint = NSPoint(x: textX + 10, y: 65)
-        let statusSize = Draw.textSize(statusText, font: Typography.status)
-        let dotCenter = NSPoint(x: textX + 1.5, y: statusPoint.y + statusSize.height / 2)
-        Palette.accent.setFill()
-        NSBezierPath(
-            ovalIn: NSRect(x: dotCenter.x - 2.5, y: dotCenter.y - 2.5, width: 5, height: 5)
-        ).fill()
-        Draw.text(statusText, at: statusPoint, font: Typography.status, color: Palette.accent)
-    }
-
-    private func drawFooter() {
-        guard timerBar.isHidden else { return }
-        let footerTop = bounds.height - Metrics.footerHeight
-        let midY = footerTop + Metrics.footerHeight / 2
-        let summary: String
-        let hint: String
-        let ratio: CGFloat?
-
-        if activeTab == .weekly {
-            let stats = weeklyStore.dayStats(on: weeklyStore.today)
-            let percent = Int((stats.completionRate * 100).rounded())
-            summary = stats.totalCount == 0
-                ? "今天还没有计划"
-                : "今日 \(stats.completedCount)/\(stats.totalCount) · \(percent)%"
-            hint = "⌘1 待办"
-            ratio = stats.totalCount == 0 ? nil : CGFloat(stats.completionRate)
-        } else {
-            let done = store.completedCount
-            let total = store.totalCount
-            summary = total == 0 ? "还没有待办" : "已完成 \(done) / \(total)"
-            hint = "⌘N 添加"
-            ratio = (total > 0 && done > 0) ? CGFloat(done) / CGFloat(total) : nil
-        }
-
-        let summarySize = Draw.textSize(summary, font: Typography.meta)
+        let statusWidth = max(60, bounds.width - dateX - Typography.spacing(18))
+        let statusStyle = NSMutableParagraphStyle()
+        statusStyle.lineSpacing = Typography.spacing(2)
+        statusStyle.lineBreakMode = .byWordWrapping
+        let statusRectWidth = max(40, statusWidth - Typography.spacing(12))
+        let statusBounding = (statusText as NSString).boundingRect(
+            with: NSSize(width: statusRectWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: Typography.status, .paragraphStyle: statusStyle]
+        )
+        let statusHeight = ceil(statusBounding.height)
+        let dateBlockHeight = weekdaySize.height
+            + Typography.spacing(4) + monthSize.height
+            + Typography.spacing(6) + statusHeight
+        let dayTop = Typography.spacing(10)
+        let dateTop = dayTop + max(0, (daySize.height - dateBlockHeight) / 2)
+        Draw.text(weekday, at: NSPoint(x: dateX, y: dateTop), font: Typography.weekday, color: Palette.ink)
         Draw.text(
-            summary,
-            at: NSPoint(x: 22, y: (midY - summarySize.height / 2).rounded()),
-            font: Typography.meta,
+            monthText,
+            at: NSPoint(x: dateX, y: dateTop + weekdaySize.height + Typography.spacing(4)),
+            font: Typography.month,
             color: Palette.inkSecondary
         )
-
-        let hintSize = Draw.textSize(hint, font: Typography.meta, kern: 0.1)
-        let hintX = bounds.width - 28 - hintSize.width
-        Draw.text(
-            hint,
-            at: NSPoint(x: hintX, y: (midY - hintSize.height / 2).rounded()),
-            font: Typography.meta,
-            color: Palette.inkTertiary,
-            kern: 0.1
-        )
-
-        let trackX = 22 + summarySize.width + 12
-        let trackHeight: CGFloat = 4
-        let trackWidth = min(92, hintX - 16 - trackX)
-        guard trackWidth >= 24 else { return }
-        let trackRect = NSRect(
-            x: trackX,
-            y: (midY - trackHeight / 2).rounded(),
-            width: trackWidth,
-            height: trackHeight
-        )
-        Palette.track.setFill()
-        NSBezierPath(roundedRect: trackRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
-
-        guard let ratio else { return }
-        let clamped = min(1, max(0, ratio))
-        let fillWidth = max(trackHeight, trackWidth * clamped)
-        let fillRect = NSRect(x: trackX, y: trackRect.minY, width: fillWidth, height: trackHeight)
+        let statusTop = dateTop + weekdaySize.height + Typography.spacing(4)
+            + monthSize.height + Typography.spacing(6)
+        let statusPoint = NSPoint(x: dateX + Typography.spacing(12), y: statusTop)
+        let dotCenter = NSPoint(x: dateX + Typography.spacing(4), y: statusTop + statusHeight / 2)
+        let dotSide = max(4, Typography.spacing(5))
         Palette.accent.setFill()
-        NSBezierPath(roundedRect: fillRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
+        NSBezierPath(
+            ovalIn: NSRect(
+                x: dotCenter.x - dotSide / 2,
+                y: dotCenter.y - dotSide / 2,
+                width: dotSide,
+                height: dotSide
+            )
+        ).fill()
+        (statusText as NSString).draw(
+            with: NSRect(x: statusPoint.x, y: statusTop, width: statusRectWidth, height: statusHeight + 2),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [
+                .font: Typography.status,
+                .foregroundColor: Palette.accent,
+                .paragraphStyle: statusStyle
+            ]
+        )
     }
 
-    private func drawResizeGrip() {
+    private func drawFooter(_ metrics: ChromeMetrics) {
+        guard timerBar.isHidden else { return }
+        let footerTop = bounds.height - metrics.footerHeight
+        let content = footerContent(width: bounds.width)
+        let sideInset = Typography.spacing(22)
+        let summaryStyle = NSMutableParagraphStyle()
+        summaryStyle.lineSpacing = Typography.spacing(2)
+        summaryStyle.lineBreakMode = .byWordWrapping
+
+        if let hint = content.hint {
+            let midY = footerTop + metrics.footerHeight / 2
+            let summarySize = Draw.textSize(content.summary, font: Typography.meta)
+            Draw.text(
+                content.summary,
+                at: NSPoint(x: sideInset, y: (midY - summarySize.height / 2).rounded()),
+                font: Typography.meta,
+                color: Palette.inkSecondary
+            )
+
+            let hintSize = Draw.textSize(hint, font: Typography.meta, kern: 0.1)
+            let hintX = bounds.width - Typography.spacing(28) - hintSize.width
+            Draw.text(
+                hint,
+                at: NSPoint(x: hintX, y: (midY - hintSize.height / 2).rounded()),
+                font: Typography.meta,
+                color: Palette.inkTertiary,
+                kern: 0.1
+            )
+
+            let trackX = sideInset + summarySize.width + Typography.spacing(12)
+            let trackHeight = max(3, Typography.spacing(4))
+            let trackWidth = min(Typography.spacing(92), hintX - Typography.spacing(16) - trackX)
+            guard trackWidth >= Typography.spacing(24) else { return }
+            let trackRect = NSRect(
+                x: trackX,
+                y: (midY - trackHeight / 2).rounded(),
+                width: trackWidth,
+                height: trackHeight
+            )
+            Palette.track.setFill()
+            NSBezierPath(roundedRect: trackRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
+
+            guard let ratio = content.ratio else { return }
+            let clamped = min(1, max(0, ratio))
+            let fillWidth = max(trackHeight, trackWidth * clamped)
+            let fillRect = NSRect(x: trackX, y: trackRect.minY, width: fillWidth, height: trackHeight)
+            Palette.accent.setFill()
+            NSBezierPath(roundedRect: fillRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
+        } else {
+            let available = max(40, bounds.width - sideInset * 2)
+            let summaryHeight = Draw.wrappedTextSize(
+                content.summary,
+                font: Typography.meta,
+                width: available
+            ).height
+            let top = footerTop + max(Typography.spacing(4), (metrics.footerHeight - summaryHeight) / 2)
+            (content.summary as NSString).draw(
+                with: NSRect(x: sideInset, y: top, width: available, height: summaryHeight + 2),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [
+                    .font: Typography.meta,
+                    .foregroundColor: Palette.inkSecondary,
+                    .paragraphStyle: summaryStyle
+                ]
+            )
+        }
+    }
+
+    private func drawResizeGrip(side: CGFloat) {
         let width = bounds.width
         let height = bounds.height
+        let k = side / 28
         let grip = NSBezierPath()
         for offset in [CGFloat(10), 15, 20] {
-            grip.move(to: NSPoint(x: width - offset - 4.5, y: height - offset))
-            grip.line(to: NSPoint(x: width - offset, y: height - offset - 4.5))
+            grip.move(to: NSPoint(x: width - (offset + 4.5) * k, y: height - offset * k))
+            grip.line(to: NSPoint(x: width - offset * k, y: height - (offset + 4.5) * k))
         }
-        grip.lineWidth = 1.25
+        grip.lineWidth = max(1, 1.25 * k)
         grip.lineCapStyle = .round
         Palette.ink.withAlphaComponent(0.20).setStroke()
         grip.stroke()

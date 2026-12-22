@@ -29,20 +29,21 @@ final class ReviewTextView: NSView {
         scrollView.contentView.drawsBackground = false
 
         textView.isRichText = false
-        textView.font = NSFont.systemFont(ofSize: 13)
+        textView.font = Typography.reviewText
         textView.textColor = Palette.ink
         textView.drawsBackground = false
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
-        textView.textContainerInset = NSSize(width: 8, height: 8)
+        let inset = Typography.spacing(8)
+        textView.textContainerInset = NSSize(width: inset, height: inset)
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.lineFragmentPadding = 2
         textView.allowsUndo = true
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.typingAttributes = [
-            .font: NSFont.systemFont(ofSize: 13),
+            .font: Typography.reviewText,
             .foregroundColor: Palette.ink
         ]
 
@@ -77,20 +78,40 @@ final class ReviewTextView: NSView {
     var string: String {
         get { textView.string }
         set {
+            let font = Typography.reviewText
             let attributed = NSAttributedString(
                 string: newValue,
                 attributes: [
-                    .font: NSFont.systemFont(ofSize: 13),
+                    .font: font,
                     .foregroundColor: Palette.ink
                 ]
             )
+            textView.font = font
             textView.textStorage?.setAttributedString(attributed)
             textView.typingAttributes = [
-                .font: NSFont.systemFont(ofSize: 13),
+                .font: font,
                 .foregroundColor: Palette.ink
             ]
             textView.undoManager?.removeAllActions()
         }
+    }
+
+    func applyTypographyChange() {
+        let current = textView.string
+        let font = Typography.reviewText
+        textView.font = font
+        let range = NSRange(location: 0, length: (current as NSString).length)
+        if let storage = textView.textStorage {
+            storage.addAttribute(.font, value: font, range: range)
+        }
+        textView.textContainerInset = NSSize(
+            width: Typography.spacing(8),
+            height: Typography.spacing(8)
+        )
+        textView.typingAttributes = [
+            .font: font,
+            .foregroundColor: Palette.ink
+        ]
     }
 }
 
@@ -114,15 +135,17 @@ final class WeeklyReviewSheet: NSObject {
 
     private let store: WeeklyPlanStore
     private let calendar: Calendar
-    private let width: CGFloat = 440
+    private var width: CGFloat { PlanSheet.preferredWidth(440) }
     private let panel = PlanSheetWindow(contentSize: NSSize(width: 440, height: 510))
     private let form = SheetFormView()
+    private let scrollView = TodoScrollView()
+    private var isPrepared = false
 
     private let headingLabel = SheetStyle.heading("周复盘")
     private let prevButton = PillButton(title: "上一周")
     private let nextButton = PillButton(title: "下一周")
     private let todayButton = PillButton(title: "本周")
-    private let weekLabel = SheetStyle.label("", font: Typography.weekRange, color: Palette.ink)
+    private let weekLabel = SheetStyle.wrappingLabel("", font: Typography.weekRange, color: Palette.ink)
     private let historyLabel = SheetStyle.label("历史记录", font: Typography.sheetLabel, color: Palette.inkSecondary)
     private let historyPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let statsLabel = SheetStyle.wrappingLabel("", font: Typography.statisticSmall, color: Palette.inkSecondary)
@@ -132,11 +155,11 @@ final class WeeklyReviewSheet: NSObject {
     private let goalsLabel = SheetStyle.label("下周目标", font: Typography.sectionLabel, color: Palette.ink)
     private let goalsHint = SheetStyle.label("想调整或开始的事", font: Typography.sheetHint, color: Palette.inkTertiary)
     private let goalsTextView = ReviewTextView()
-    private let statusLabel = SheetStyle.label("", font: Typography.sheetHint, color: Palette.inkTertiary)
+    private let statusLabel = SheetStyle.wrappingLabel("", font: Typography.sheetHint, color: Palette.inkTertiary)
     private let openPlanButton = PillButton(title: "打开这周计划")
     private let closeButton = PillButton(title: "关闭")
     private let saveButton = PillButton(title: "保存", prominent: true)
-    private let padding = PlanSheet.horizontalPadding
+    private var padding: CGFloat { PlanSheet.horizontalPadding }
 
     private var currentWeekStart: LocalDate
     private var historyWeeks: [LocalDate] = []
@@ -193,7 +216,7 @@ final class WeeklyReviewSheet: NSObject {
         todayButton.action = #selector(todayPressed)
         todayButton.toolTip = "回到本周"
 
-        historyPopup.font = NSFont.systemFont(ofSize: 12.5)
+        historyPopup.font = Typography.editorPopup
         // The card keeps its light paper palette even in system dark mode, so
         // the native history popup must also render with dark readable text.
         historyPopup.appearance = NSAppearance(named: .aqua)
@@ -210,71 +233,207 @@ final class WeeklyReviewSheet: NSObject {
         saveButton.action = #selector(savePressed)
         saveButton.keyEquivalent = "\r"
 
-        panel.contentView = form
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.horizontalScrollElasticity = .none
+        scrollView.verticalScrollElasticity = .automatic
+        scrollView.documentView = form
+        panel.contentView = scrollView
         panel.onCancel = { [weak self] in self?.closePressed() }
 
-        let innerWidth = width - padding * 2
-        var y: CGFloat = 20
-        headingLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 22)
-        y += 28
+        loadWeekData(currentWeekStart)
+        layoutContent(keepTop: false)
+        isPrepared = true
+    }
 
-        // Week navigation row
-        let navHeight: CGFloat = 26
-        prevButton.frame = NSRect(x: padding, y: y, width: 54, height: navHeight)
-        nextButton.frame = NSRect(x: prevButton.frame.maxX + 4, y: y, width: 54, height: navHeight)
-        todayButton.frame = NSRect(x: nextButton.frame.maxX + 4, y: y, width: 50, height: navHeight)
-        let weekX = todayButton.frame.maxX + 8
+    private func layoutContent(keepTop: Bool) {
+        let sheetWidth = self.width
+        let sheetPadding = padding
+        let innerWidth = sheetWidth - sheetPadding * 2
+        let lineGap = Typography.spacing(4)
+
+        headingLabel.font = Typography.sheetTitle
+        let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(Typography.sheetTitle)) + 2)
+        var y = Typography.spacing(20)
+        headingLabel.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: headingHeight)
+        y += headingHeight + Typography.spacing(4)
+
+        // Week navigation row: buttons and range share a row; the range wraps
+        // below if the width is too tight.
+        let navFont = Typography.weekRange
+        weekLabel.font = navFont
+        let prevSize = prevButton.intrinsicContentSize
+        let nextSize = nextButton.intrinsicContentSize
+        let todaySize = todayButton.intrinsicContentSize
+        let prevW = max(Typography.spacing(54), prevSize.width)
+        let nextW = max(Typography.spacing(54), nextSize.width)
+        let todayW = max(Typography.spacing(50), todaySize.width)
+        let navHeight = max(prevSize.height, nextSize.height, todaySize.height, Typography.spacing(26))
+        let weekW = max(60, innerWidth - prevW - nextW - todayW - Typography.spacing(12))
+        let weekH = max(
+            ceil(Typography.lineHeight(navFont)) + 2,
+            SheetStyle.wrappedHeight(weekLabel.stringValue, font: navFont, width: weekW)
+        )
+        let navRowHeight = max(navHeight, weekH)
+        let buttonY = y + (navRowHeight - navHeight) / 2
+        prevButton.frame = NSRect(x: sheetPadding, y: buttonY, width: prevW, height: navHeight)
+        nextButton.frame = NSRect(x: prevButton.frame.maxX + Typography.spacing(4), y: buttonY, width: nextW, height: navHeight)
+        todayButton.frame = NSRect(x: nextButton.frame.maxX + Typography.spacing(4), y: buttonY, width: todayW, height: navHeight)
+        let weekX = todayButton.frame.maxX + Typography.spacing(8)
+        let weekAvailable = max(40, sheetPadding + innerWidth - weekX)
+        let weekHeight = max(
+            ceil(Typography.lineHeight(navFont)) + 2,
+            SheetStyle.wrappedHeight(weekLabel.stringValue, font: navFont, width: weekAvailable)
+        )
         weekLabel.frame = NSRect(
             x: weekX,
-            y: y + 6,
-            width: max(40, padding + innerWidth - weekX),
-            height: 16
+            y: y + (navRowHeight - weekHeight) / 2,
+            width: weekAvailable,
+            height: weekHeight + 1
         )
-        y += navHeight + 8
+        y += navRowHeight + Typography.spacing(8)
 
         // History picker
-        historyLabel.frame = NSRect(x: padding, y: y + 6, width: 52, height: 16)
-        historyPopup.frame = NSRect(x: padding + 58, y: y, width: innerWidth - 58, height: 26)
-        y += 26 + 10
+        historyLabel.font = Typography.sheetLabel
+        let historyLabelW = max(
+            Typography.spacing(52),
+            ceil(Draw.textSize("历史记录", font: Typography.sheetLabel).width) + Typography.spacing(6)
+        )
+        let popupHeight = SheetStyle.fieldHeight
+        historyLabel.frame = NSRect(
+            x: sheetPadding,
+            y: y + (popupHeight - SheetStyle.labelLineHeight) / 2,
+            width: historyLabelW,
+            height: SheetStyle.labelLineHeight
+        )
+        historyPopup.frame = NSRect(
+            x: sheetPadding + historyLabelW + Typography.spacing(6),
+            y: y,
+            width: max(80, innerWidth - historyLabelW - Typography.spacing(6)),
+            height: popupHeight
+        )
+        y += popupHeight + Typography.spacing(10)
 
         // Stats
-        statsLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 32)
-        y += 32 + 8
+        statsLabel.font = Typography.statisticSmall
+        let statsText = statsLabel.stringValue
+        let statsLineH = ceil(Typography.lineHeight(Typography.statisticSmall)) + 2
+        let statsH = statsText.isEmpty
+            ? statsLineH
+            : max(statsLineH, SheetStyle.wrappedHeight(statsText, font: Typography.statisticSmall, width: innerWidth))
+        statsLabel.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: statsH + 1)
+        y += statsH + 1 + Typography.spacing(8)
+
+        func placeSectionHeader(label: NSTextField, hint: NSTextField) -> CGFloat {
+            label.font = Typography.sectionLabel
+            hint.font = Typography.sheetHint
+            let labelW = ceil(Draw.textSize(label.stringValue, font: Typography.sectionLabel).width) + 2
+            let hintText = hint.stringValue
+            let hintLineH = ceil(Typography.lineHeight(Typography.sheetHint)) + 1
+            let labelLineH = max(hintLineH, ceil(Typography.lineHeight(Typography.sectionLabel)) + 1)
+            let hintSize = Draw.textSize(hintText, font: Typography.sheetHint)
+            if labelW + Typography.spacing(12) + hintSize.width <= innerWidth {
+                label.frame = NSRect(x: sheetPadding, y: y, width: min(innerWidth, labelW), height: labelLineH)
+                hint.frame = NSRect(
+                    x: sheetPadding + innerWidth - hintSize.width,
+                    y: y + max(0, (labelLineH - hintLineH) / 2),
+                    width: hintSize.width,
+                    height: hintLineH
+                )
+                return labelLineH
+            }
+            label.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: labelLineH)
+            let wrapped = SheetStyle.wrappedHeight(hintText, font: Typography.sheetHint, width: innerWidth)
+            hint.frame = NSRect(x: sheetPadding, y: y + labelLineH + lineGap, width: innerWidth, height: wrapped + 1)
+            return labelLineH + lineGap + wrapped + 1
+        }
 
         // Review
-        reviewLabel.frame = NSRect(x: padding, y: y, width: 120, height: 16)
-        let hintW = Draw.textSize(reviewHint.stringValue, font: Typography.sheetHint).width
-        reviewHint.frame = NSRect(x: padding + innerWidth - hintW, y: y + 1, width: hintW, height: 14)
-        y += 16 + 5
-        reviewTextView.frame = NSRect(x: padding, y: y, width: innerWidth, height: 130)
-        y += 130 + 10
+        let reviewHeaderH = placeSectionHeader(label: reviewLabel, hint: reviewHint)
+        y += reviewHeaderH + Typography.spacing(5)
+        let reviewHeight = max(Typography.spacing(130), ceil(Typography.lineHeight(Typography.reviewText)) * 6)
+        reviewTextView.applyTypographyChange()
+        reviewTextView.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: reviewHeight)
+        y += reviewHeight + Typography.spacing(10)
 
         // Next-week goals
-        goalsLabel.frame = NSRect(x: padding, y: y, width: 120, height: 16)
-        let goalsHintW = Draw.textSize(goalsHint.stringValue, font: Typography.sheetHint).width
-        goalsHint.frame = NSRect(x: padding + innerWidth - goalsHintW, y: y + 1, width: goalsHintW, height: 14)
-        y += 16 + 5
-        goalsTextView.frame = NSRect(x: padding, y: y, width: innerWidth, height: 90)
-        y += 90 + 8
+        let goalsHeaderH = placeSectionHeader(label: goalsLabel, hint: goalsHint)
+        y += goalsHeaderH + Typography.spacing(5)
+        let goalsHeight = max(Typography.spacing(90), ceil(Typography.lineHeight(Typography.reviewText)) * 4)
+        goalsTextView.applyTypographyChange()
+        goalsTextView.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: goalsHeight)
+        y += goalsHeight + Typography.spacing(8)
 
-        statusLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 15)
-        y += 15 + 7
+        // Status
+        statusLabel.font = Typography.sheetHint
+        let statusText = statusLabel.stringValue
+        let statusLineH = ceil(Typography.lineHeight(Typography.sheetHint)) + 2
+        let statusH = statusText.isEmpty
+            ? statusLineH
+            : max(statusLineH, SheetStyle.wrappedHeight(statusText, font: Typography.sheetHint, width: innerWidth))
+        statusLabel.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: statusH + 1)
+        y += statusH + 1 + Typography.spacing(7)
 
-        saveButton.frame = NSRect(x: padding + innerWidth - 84, y: y, width: 84, height: 30)
-        closeButton.frame = NSRect(x: saveButton.frame.minX - 8 - 68, y: y, width: 68, height: 30)
-        openPlanButton.frame = NSRect(x: padding, y: y, width: 104, height: 30)
-        y += 30 + 20
+        // Buttons: save/close anchored right, open-plan anchored left. If the
+        // row cannot fit, open-plan moves to its own line above.
+        let saveSize = saveButton.intrinsicContentSize
+        let closeSize = closeButton.intrinsicContentSize
+        let openSize = openPlanButton.intrinsicContentSize
+        let buttonHeight = max(
+            SheetStyle.buttonHeight,
+            saveSize.height,
+            closeSize.height,
+            openSize.height
+        )
+        let saveW = max(Typography.spacing(84), saveSize.width)
+        let closeW = max(Typography.spacing(68), closeSize.width)
+        let openW = max(Typography.spacing(104), openSize.width)
+        let rightButtonsWidth = saveW + Typography.spacing(8) + closeW
+        if openW + Typography.spacing(12) + rightButtonsWidth <= innerWidth {
+            openPlanButton.frame = NSRect(x: sheetPadding, y: y, width: openW, height: buttonHeight)
+            saveButton.frame = NSRect(x: sheetPadding + innerWidth - saveW, y: y, width: saveW, height: buttonHeight)
+            closeButton.frame = NSRect(
+                x: saveButton.frame.minX - Typography.spacing(8) - closeW,
+                y: y,
+                width: closeW,
+                height: buttonHeight
+            )
+            y += buttonHeight + Typography.spacing(20)
+        } else {
+            openPlanButton.frame = NSRect(x: sheetPadding, y: y, width: min(openW, innerWidth), height: buttonHeight)
+            y += buttonHeight + Typography.spacing(6)
+            saveButton.frame = NSRect(x: sheetPadding + innerWidth - saveW, y: y, width: saveW, height: buttonHeight)
+            closeButton.frame = NSRect(
+                x: saveButton.frame.minX - Typography.spacing(8) - closeW,
+                y: y,
+                width: closeW,
+                height: buttonHeight
+            )
+            y += buttonHeight + Typography.spacing(20)
+        }
 
-        let size = NSSize(width: width, height: y)
-        panel.setContentSize(size)
-        form.frame = NSRect(origin: .zero, size: size)
-
-        loadWeek(currentWeekStart)
+        let contentHeight = max(y, Typography.spacing(240))
+        let maxPanelHeight = max(Typography.spacing(240), (NSScreen.main?.visibleFrame.height ?? 900) - Typography.spacing(24))
+        let panelHeight = min(contentHeight, maxPanelHeight)
+        let size = NSSize(width: sheetWidth, height: panelHeight)
+        if keepTop {
+            PlanSheet.resizeKeepingTop(panel, contentSize: size)
+        } else {
+            panel.setContentSize(size)
+        }
+        scrollView.frame = NSRect(origin: .zero, size: size)
+        form.frame = NSRect(x: 0, y: 0, width: sheetWidth, height: contentHeight)
+        scrollView.hasVerticalScroller = contentHeight > panelHeight + 0.5
+        form.needsDisplay = true
     }
 
     // MARK: Data
 
-    private func loadWeek(_ rawStart: LocalDate) {
+    private func loadWeekData(_ rawStart: LocalDate) {
         let start = LocalDate.weekStart(for: rawStart, calendar: calendar)
         store.ensureWeek(startingAt: start)
         currentWeekStart = start
@@ -302,6 +461,9 @@ final class WeeklyReviewSheet: NSObject {
             statusLabel.toolTip = nil
         }
         rebuildHistory(selecting: start)
+        if isPrepared {
+            layoutContent(keepTop: panel.isVisible)
+        }
     }
 
     @discardableResult
@@ -321,8 +483,9 @@ final class WeeklyReviewSheet: NSObject {
         }
         historyWeeks = weeks
         historyPopup.removeAllItems()
+        historyPopup.font = Typography.editorPopup
         let titleAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12.5),
+            .font: Typography.editorPopup,
             .foregroundColor: Palette.ink
         ]
         for week in weeks {
@@ -371,6 +534,9 @@ final class WeeklyReviewSheet: NSObject {
             }
         }
         rebuildHistory(selecting: currentWeekStart)
+        if isPrepared {
+            layoutContent(keepTop: panel.isVisible)
+        }
         return outcome
     }
 
@@ -427,7 +593,7 @@ final class WeeklyReviewSheet: NSObject {
             rebuildHistory(selecting: currentWeekStart)
             return
         }
-        loadWeek(target)
+        loadWeekData(target)
     }
 
     // MARK: Actions

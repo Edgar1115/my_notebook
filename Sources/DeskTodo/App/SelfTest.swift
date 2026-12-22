@@ -12,6 +12,7 @@ final class SelfTestRunner {
     private let dataDirectory: URL
     private let todoFileURL: URL
     private let weeklyFileURL: URL
+    private let appDelegate: AppDelegate?
 
     private var passed = 0
     private var failures: [String] = []
@@ -21,7 +22,8 @@ final class SelfTestRunner {
         rootView: RootView,
         store: TodoStore,
         weeklyStore: WeeklyPlanStore,
-        dataDirectory: URL
+        dataDirectory: URL,
+        appDelegate: AppDelegate? = nil
     ) {
         self.panel = panel
         self.rootView = rootView
@@ -30,6 +32,7 @@ final class SelfTestRunner {
         self.dataDirectory = dataDirectory
         self.todoFileURL = dataDirectory.appendingPathComponent("todos.json")
         self.weeklyFileURL = dataDirectory.appendingPathComponent("weekly-plans.json")
+        self.appDelegate = appDelegate
     }
 
     func run() -> Int32 {
@@ -62,6 +65,10 @@ final class SelfTestRunner {
         checkWeeklyReviewFailureNavigation()
         checkWeeklyErrorFeedback()
         checkTaskTimerAndGlobalBar()
+        checkWindowResizeAndPersistence()
+        checkFontScaleAndAdaptiveLayouts()
+        checkAppearanceSettingsAndMenus()
+        checkTimerSurvivesWindowAndFontAdjustments()
 
         print("")
         if failures.isEmpty {
@@ -1604,6 +1611,955 @@ final class SelfTestRunner {
         expectSubviewsInside(category, "分类管理面板")
         let review = WeeklyReviewSheet.debugMakePanel(store: weeklyStore, weekStart: weeklyCurrentStart)
         expectSubviewsInside(review, "周复盘面板")
+    }
+
+    // MARK: - Window resize & font scaling
+
+    private func keyEvent(_ characters: String, flags: NSEvent.ModifierFlags) -> NSEvent? {
+        NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: characters,
+            charactersIgnoringModifiers: characters,
+            isARepeat: false,
+            keyCode: 0
+        )
+    }
+
+    private func rootTodoLayoutOK() -> Bool {
+        rootView.debugTodoTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        let bounds = rootView.bounds
+        guard bounds.width > 1, bounds.height > 1 else { return false }
+
+        let field = rootView.debugInputField
+        guard let container = field.superview else { return false }
+        let containerRect = container.convert(container.bounds, to: rootView)
+        if containerRect.minX < -0.5 || containerRect.maxX > bounds.width + 0.5
+            || containerRect.minY < -0.5 || containerRect.maxY > bounds.height + 0.5 {
+            return false
+        }
+        let fieldRect = field.convert(field.bounds, to: rootView)
+        if fieldRect.minX < containerRect.minX - 0.5 || fieldRect.maxX > containerRect.maxX + 0.5
+            || fieldRect.minY < containerRect.minY - 0.5 || fieldRect.maxY > containerRect.maxY + 0.5 {
+            return false
+        }
+        if containerRect.height + 0.5 < Typography.lineHeight(Typography.input) {
+            return false
+        }
+
+        let headerButtons = [
+            rootView.debugPinButton,
+            rootView.debugCloseButton,
+            rootView.debugTodoTabButton,
+            rootView.debugWeeklyTabButton
+        ]
+        for button in headerButtons {
+            let rect = button.convert(button.bounds, to: rootView)
+            if rect.minX < -0.5 || rect.maxX > bounds.width + 0.5
+                || rect.minY < -0.5 || rect.maxY > bounds.height + 0.5 {
+                return false
+            }
+        }
+        for i in headerButtons.indices {
+            for j in headerButtons.indices where j > i {
+                let a = headerButtons[i].convert(headerButtons[i].bounds, to: rootView)
+                let b = headerButtons[j].convert(headerButtons[j].bounds, to: rootView)
+                if a.intersects(b.insetBy(dx: 0.5, dy: 0.5)) { return false }
+            }
+        }
+
+        let list = rootView.debugList
+        var lastMaxY: CGFloat = -CGFloat.greatestFiniteMagnitude
+        for row in list.debugRows {
+            if row.frame.minX < -0.5 || row.frame.maxX > list.bounds.width + 0.5 { return false }
+            if row.frame.minY < lastMaxY - 0.5 { return false }
+            lastMaxY = row.frame.maxY
+            if row.frame.height + 0.5 < Typography.lineHeight(Typography.row) { return false }
+            let rowButtons = [row.debugCheckButton, row.debugDeleteButton].filter { !$0.isHidden }
+            for button in rowButtons {
+                let rect = button.frame
+                if rect.minX < -0.5 || rect.maxX > row.bounds.width + 0.5
+                    || rect.minY < -0.5 || rect.maxY > row.bounds.height + 0.5 {
+                    return false
+                }
+            }
+            for i in rowButtons.indices {
+                for j in rowButtons.indices where j > i {
+                    if rowButtons[i].frame.intersects(rowButtons[j].frame.insetBy(dx: 0.5, dy: 0.5)) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        let bar = rootView.debugTimerBar
+        if !bar.isHidden {
+            let barRect = bar.convert(bar.bounds, to: rootView)
+            if barRect.minX < -0.5 || barRect.maxX > bounds.width + 0.5
+                || barRect.maxY > bounds.height + 0.5 {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func weeklyLayoutOK() -> Bool {
+        rootView.debugWeeklyTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        guard let weekly = rootView.weeklyView else { return false }
+        weekly.layoutSubtreeIfNeeded()
+        let bounds = weekly.bounds
+        guard bounds.width > 50, bounds.height > 60 else { return false }
+
+        let nav = weekly.navBar.frame
+        let strip = weekly.dayStrip.frame
+        if nav.maxX > bounds.width + 0.5 || strip.maxX > bounds.width + 0.5
+            || strip.maxY > bounds.height + 0.5 {
+            return false
+        }
+
+        let actionButtons = weekly.debugActionButtons.filter { !$0.isHidden }
+        for button in actionButtons {
+            let rect = button.frame
+            if rect.minX < -0.5 || rect.maxX > bounds.width + 0.5
+                || rect.maxY > bounds.height + 0.5
+                || rect.height + 0.5 < button.intrinsicContentSize.height {
+                return false
+            }
+        }
+        for i in actionButtons.indices {
+            for j in actionButtons.indices where j > i {
+                if actionButtons[i].frame.intersects(actionButtons[j].frame.insetBy(dx: 0.5, dy: 0.5)) {
+                    return false
+                }
+            }
+        }
+
+        let scroll = weekly.debugScrollView.frame
+        if scroll.minY < 0 || scroll.maxY > bounds.height + 0.5 || scroll.height < 30 { return false }
+        if !actionButtons.allSatisfy({ $0.frame.maxY <= scroll.minY + 0.5 }) { return false }
+        let banner = weekly.debugErrorBanner
+        if !banner.isHidden {
+            if banner.frame.maxX > bounds.width + 0.5 || banner.frame.maxY > scroll.minY + 0.5 {
+                return false
+            }
+        }
+
+        let doc = weekly.documentView
+        if abs(doc.frame.width - weekly.debugScrollView.contentSize.width) > 1 { return false }
+        if doc.debugStatCardRect.maxX > doc.bounds.width + 0.5 { return false }
+        if doc.debugCategoryCardRect.maxX > doc.bounds.width + 0.5 { return false }
+        if !doc.debugHeaderRects.allSatisfy({ $0.maxX <= doc.bounds.width + 0.5 }) { return false }
+        for rect in doc.debugCategoryRowRects {
+            if rect.minX < doc.debugCategoryCardRect.minX - 0.5
+                || rect.maxX > doc.debugCategoryCardRect.maxX + 0.5
+                || rect.minY < doc.debugCategoryCardRect.minY - 0.5
+                || rect.maxY > doc.debugCategoryCardRect.maxY + 0.5 {
+                return false
+            }
+        }
+        for row in doc.debugRows {
+            if row.frame.minX < -0.5 || row.frame.maxX > doc.bounds.width + 0.5 { return false }
+            let title = row.debugTitleRect
+            let meta = row.debugMetaRect
+            if title.maxX > row.bounds.width + 0.5 || title.maxY > row.bounds.height + 0.5
+                || meta.maxX > row.bounds.width + 0.5 || meta.maxY > row.bounds.height + 0.5 {
+                return false
+            }
+            if meta.minY < title.minY { return false }
+            let rowButtons = [
+                row.debugCheckButton, row.debugEditButton, row.debugDeleteButton,
+                row.debugStartButton, row.debugTimerToggleButton,
+                row.debugCompleteButton, row.debugRecordButton
+            ].filter { !$0.isHidden }
+            for button in rowButtons {
+                let rect = button.frame
+                if rect.minX < -0.5 || rect.maxX > row.bounds.width + 0.5
+                    || rect.minY < -0.5 || rect.maxY > row.bounds.height + 0.5 {
+                    return false
+                }
+            }
+            for i in rowButtons.indices {
+                for j in rowButtons.indices where j > i {
+                    if rowButtons[i].frame.intersects(rowButtons[j].frame.insetBy(dx: 0.5, dy: 0.5)) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    private func sheetLayoutIssue(_ panel: NSPanel) -> String? {
+        guard let content = panel.contentView else { return "缺少内容视图" }
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        if panel.frame.width > screen.width + 1 || panel.frame.height > screen.height + 1 {
+            return "面板超出屏幕：\(panel.frame.size) 屏幕 \(screen.size)"
+        }
+        let container: NSView
+        if let scroll = content as? NSScrollView, let document = scroll.documentView {
+            container = document
+        } else {
+            container = content
+        }
+        container.layoutSubtreeIfNeeded()
+        let bounds = container.bounds
+        if bounds.width < 360 || bounds.height < 200 {
+            return "内容尺寸过小：\(bounds.size)"
+        }
+        if let issue = containerLayoutIssue(container, depth: 0) {
+            return issue
+        }
+        return nil
+    }
+
+    private func containerLayoutIssue(_ view: NSView, depth: Int) -> String? {
+        if depth > 8 { return "视图嵌套过深" }
+        if view is NSTextView { return nil }
+        let bounds = view.bounds
+        let visible = view.subviews.filter { !$0.isHidden }
+        for sub in visible {
+            if sub is NSClipView { continue }
+            let frame = sub.frame
+            if frame.minX < -0.5 || frame.minY < -0.5
+                || frame.maxX > bounds.width + 0.5 || frame.maxY > bounds.height + 0.5 {
+                return "\(type(of: sub)) \(frame) 超出 \(type(of: view)) \(bounds.size)"
+            }
+            if frame.width < 1 || frame.height < 1 {
+                return "\(type(of: sub)) 尺寸为空"
+            }
+        }
+        for i in visible.indices {
+            for j in visible.indices where j > i {
+                if visible[i] is NSClipView || visible[j] is NSClipView { continue }
+                if visible[i].frame.intersects(visible[j].frame.insetBy(dx: 0.5, dy: 0.5)) {
+                    return "\(type(of: visible[i])) 与 \(type(of: visible[j])) 重叠"
+                }
+            }
+        }
+        for sub in visible {
+            if sub is NSClipView { continue }
+            if let scroll = sub as? NSScrollView {
+                if let document = scroll.documentView, !(document is NSTextView) {
+                    if let issue = containerLayoutIssue(document, depth: depth + 1) { return issue }
+                }
+                continue
+            }
+            if sub is NSButton || sub is NSTextField || sub is NSTextView || sub is NSSlider
+                || sub is NSPopUpButton || sub is NSSegmentedControl || sub is NSDatePicker
+                || sub is NSColorWell {
+                continue
+            }
+            if let issue = containerLayoutIssue(sub, depth: depth + 1) { return issue }
+        }
+        return nil
+    }
+
+    private func checkWindowResizeAndPersistence() {
+        guard let main = NSScreen.main ?? NSScreen.screens.first else {
+            expect(false, "找不到主屏幕")
+            return
+        }
+        let visible = main.visibleFrame
+        let maximum = WindowGeometry.maximumSize(for: main)
+        expect(
+            abs(maximum.width - (visible.width - WindowGeometry.edgeMargin * 2)) < 0.5
+                && abs(maximum.height - (visible.height - WindowGeometry.edgeMargin * 2)) < 0.5,
+            "最大窗口尺寸跟随当前屏幕可用区域"
+        )
+        let cappedOld = maximum.width > 560 || maximum.height > 900
+        let oldCapApplied = maximum.width <= 560 + 0.5 && maximum.height <= 900 + 0.5
+        expect(!(oldCapApplied && cappedOld), "不再固定限制为 560×900")
+
+        let min100 = WindowGeometry.minimumSize(fontScale: 1.0)
+        let min200 = WindowGeometry.minimumSize(fontScale: 2.0)
+        expect(min100 == CGSize(width: 320, height: 380), "100% 字体时最小窗口尺寸保持 320×380")
+        expect(
+            min200.width > min100.width && min200.height > min100.height,
+            "最小窗口尺寸随字体缩放动态增大"
+        )
+
+        let largeFrame = NSRect(
+            x: visible.minX + WindowGeometry.edgeMargin,
+            y: visible.minY + WindowGeometry.edgeMargin,
+            width: min(visible.width - WindowGeometry.edgeMargin * 2, 1200),
+            height: min(visible.height - WindowGeometry.edgeMargin * 2, 950)
+        )
+        let restored = WindowGeometry.initialFrame(
+            saved: FrameState(largeFrame),
+            screens: NSScreen.screens,
+            mainScreen: main,
+            fontScale: 1.0
+        )
+        expect(
+            abs(restored.width - largeFrame.width) < 1 && abs(restored.height - largeFrame.height) < 1,
+            "超过旧版上限的窗口尺寸可在启动时恢复"
+        )
+        let offscreen = WindowGeometry.initialFrame(
+            saved: FrameState(CGRect(x: -40000, y: -40000, width: 800, height: 700)),
+            screens: NSScreen.screens,
+            mainScreen: main,
+            fontScale: 1.0
+        )
+        expect(
+            offscreen.size == WindowGeometry.defaultSize,
+            "离屏保存的窗口回退到默认尺寸与主屏位置"
+        )
+
+        // Portions of the interactive resize run during the scale/layout pass.
+        let originalFrame = panel.frame
+        let originalScale = Typography.scale
+        defer {
+            rootView.onSetFontScale?(Double(originalScale))
+            panel.setFrame(originalFrame, display: true)
+            rootView.onFrameSettled?()
+            rootView.layoutSubtreeIfNeeded()
+        }
+
+        rootView.onSetFontScale?(1.0)
+        let start = NSRect(x: visible.minX + 60, y: visible.maxY - 500, width: 400, height: 460)
+        let wider = WindowGeometry.resizedFrame(
+            from: start,
+            delta: CGSize(width: 260, height: 0),
+            screen: main,
+            fontScale: 1.0
+        )
+        expect(
+            abs(wider.width - 660) < 0.5 && abs(wider.height - 460) < 0.5
+                && abs(wider.minX - start.minX) < 0.5 && abs(wider.maxY - start.maxY) < 0.5,
+            "独立水平缩放只改变宽度，不锁定宽高比"
+        )
+        let taller = WindowGeometry.resizedFrame(
+            from: start,
+            delta: CGSize(width: 0, height: 180),
+            screen: main,
+            fontScale: 1.0
+        )
+        expect(
+            abs(taller.width - 400) < 0.5 && abs(taller.height - 640) < 0.5
+                && abs(taller.minX - start.minX) < 0.5 && abs(taller.maxY - start.maxY) < 0.5,
+            "独立垂直缩放只改变高度"
+        )
+        // Live grip drags feed raw pointer movement (AppKit y grows upward):
+        // dragging down must make the card taller, dragging up shorter.
+        let draggedDown = WindowGeometry.resizedFrame(
+            from: start,
+            pointerDelta: CGSize(width: 0, height: -140),
+            screen: main,
+            fontScale: 1.0
+        )
+        expect(
+            abs(draggedDown.width - 400) < 0.5 && abs(draggedDown.height - 600) < 0.5
+                && abs(draggedDown.minX - start.minX) < 0.5 && abs(draggedDown.maxY - start.maxY) < 0.5,
+            "向下拖动右下角可增大窗口高度"
+        )
+        let draggedUp = WindowGeometry.resizedFrame(
+            from: start,
+            pointerDelta: CGSize(width: 0, height: 60),
+            screen: main,
+            fontScale: 1.0
+        )
+        expect(
+            abs(draggedUp.width - 400) < 0.5 && abs(draggedUp.height - 400) < 0.5
+                && abs(draggedUp.maxY - start.maxY) < 0.5,
+            "向上拖动右下角可减小窗口高度"
+        )
+        let minAtTwoX = WindowGeometry.minimumSize(fontScale: 2.0)
+        let atMinLarge = NSRect(
+            x: visible.minX + 80,
+            y: visible.maxY - 40 - minAtTwoX.height,
+            width: minAtTwoX.width,
+            height: minAtTwoX.height
+        )
+        let grownFromMin = WindowGeometry.resizedFrame(
+            from: atMinLarge,
+            pointerDelta: CGSize(width: 0, height: -90),
+            screen: main,
+            fontScale: 2.0
+        )
+        expect(
+            grownFromMin.height > minAtTwoX.height + 80 && abs(grownFromMin.maxY - atMinLarge.maxY) < 0.5,
+            "大字体最小高度下向下拖动仍可继续增高"
+        )
+        let nearCorner = NSRect(
+            x: visible.minX + 12,
+            y: visible.minY + 12,
+            width: 420,
+            height: 420
+        )
+        let grown = WindowGeometry.resizedFrame(
+            from: nearCorner,
+            delta: CGSize(width: 5000, height: 5000),
+            screen: main,
+            fontScale: 1.0
+        )
+        expect(
+            grown.maxX <= visible.maxX - WindowGeometry.edgeMargin + 0.5
+                && grown.minY >= visible.minY + WindowGeometry.edgeMargin - 0.5,
+            "拖拽放大不会超出当前屏幕可用区域"
+        )
+        if visible.width - WindowGeometry.edgeMargin * 2 - 12 > 560.5 {
+            expect(grown.width > 560.5, "拖拽水平缩放可超过旧版 560 宽度上限")
+        }
+
+        // Auto-save frame + font scale, and simulate a restart from settings.
+        let savedFrame = NSRect(
+            x: visible.minX + 40,
+            y: visible.maxY - 700,
+            width: max(620, min(900, visible.width - 100)),
+            height: max(600, min(760, visible.height - 80))
+        ).integral
+        panel.setFrame(savedFrame, display: true)
+        rootView.onFrameSettled?()
+        rootView.onSetFontScale?(1.25)
+        rootView.onFrameSettled?()
+        let persistedFrame = panel.frame
+        let persisted = SettingsStore(directory: dataDirectory)
+        expect(abs(persisted.settings.fontScale - 1.25) < 0.001, "字体缩放写入 settings.json")
+        if let frame = persisted.settings.frame?.rect {
+            expect(
+                abs(frame.minX - persistedFrame.minX) < 1 && abs(frame.minY - persistedFrame.minY) < 1
+                    && abs(frame.width - persistedFrame.width) < 1 && abs(frame.height - persistedFrame.height) < 1,
+                "窗口位置和大小自动保存到 settings.json"
+            )
+        } else {
+            expect(false, "settings.json 应包含窗口位置和大小")
+        }
+        let restartFrame = WindowGeometry.initialFrame(
+            saved: persisted.settings.frame,
+            screens: NSScreen.screens,
+            mainScreen: main,
+            fontScale: CGFloat(persisted.settings.fontScale)
+        )
+        expect(
+            abs(restartFrame.width - persistedFrame.width) < 1
+                && abs(restartFrame.height - persistedFrame.height) < 1
+                && abs(restartFrame.minX - persistedFrame.minX) < 1
+                && abs(restartFrame.minY - persistedFrame.minY) < 1,
+            "重启后恢复保存的窗口大小和位置"
+        )
+
+        // Multi-display / resolution change: a huge saved frame is clamped to
+        // the display it overlaps, and a frame on a disconnected display is
+        // refitted onto the current main display.
+        let huge = NSRect(
+            x: visible.minX,
+            y: visible.minY,
+            width: visible.width + 800,
+            height: visible.height + 800
+        )
+        let refitted = WindowGeometry.refittedFrame(
+            huge,
+            screens: NSScreen.screens,
+            mainScreen: main,
+            fontScale: 1.5
+        )
+        expect(
+            refitted.maxX <= visible.maxX - WindowGeometry.edgeMargin + 0.5
+                && refitted.maxY <= visible.maxY - WindowGeometry.edgeMargin + 0.5
+                && refitted.width >= WindowGeometry.minimumSize(fontScale: 1.5).width - 0.5,
+            "显示器分辨率变化后窗口重新适配当前可用区域"
+        )
+        let disconnected = WindowGeometry.refittedFrame(
+            NSRect(x: -20000, y: -20000, width: 500, height: 480),
+            screens: NSScreen.screens,
+            mainScreen: main,
+            fontScale: 1.0
+        )
+        let mainVisible = main.visibleFrame
+        expect(
+            disconnected.minX >= mainVisible.minX + WindowGeometry.edgeMargin - 0.5
+                && disconnected.maxX <= mainVisible.maxX - WindowGeometry.edgeMargin + 0.5
+                && disconnected.minY >= mainVisible.minY + WindowGeometry.edgeMargin - 0.5
+                && disconnected.maxY <= mainVisible.maxY - WindowGeometry.edgeMargin + 0.5,
+            "显示器断开后离屏窗口回收到当前主屏幕"
+        )
+
+        // Legacy settings.json without fontScale remains readable.
+        let legacyDir = dataDirectory.appendingPathComponent("legacy-settings-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        try? Data("{\"pinned\":true}".utf8).write(to: legacyDir.appendingPathComponent("settings.json"))
+        let legacy = SettingsStore(directory: legacyDir)
+        expect(legacy.settings.pinned && legacy.settings.fontScale == 1.0, "兼容旧版 settings.json（缺省字体缩放 100%）")
+        let malformedScaleDir = dataDirectory.appendingPathComponent("scale-settings-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: malformedScaleDir, withIntermediateDirectories: true)
+        try? Data("{\"fontScale\":9.9,\"pinned\":false}".utf8)
+            .write(to: malformedScaleDir.appendingPathComponent("settings.json"))
+        let clampedSettings = SettingsStore(directory: malformedScaleDir)
+        expect(clampedSettings.settings.fontScale == FontScale.maximum, "越界字体缩放读取时限制在 200%")
+        try? FileManager.default.removeItem(at: legacyDir)
+        try? FileManager.default.removeItem(at: malformedScaleDir)
+    }
+
+    private func checkFontScaleAndAdaptiveLayouts() {
+        guard let main = NSScreen.main ?? NSScreen.screens.first else {
+            expect(false, "找不到主屏幕")
+            return
+        }
+        let originalFrame = panel.frame
+        let originalScale = Typography.scale
+        defer {
+            rootView.onSetFontScale?(Double(originalScale))
+            panel.setFrame(originalFrame, display: true)
+            rootView.onFrameSettled?()
+            rootView.layoutSubtreeIfNeeded()
+        }
+
+        // Font scaling is independent from window scaling: changing the
+        // window size keeps font point sizes, and changing font size keeps an
+        // already-large window size.
+        rootView.onSetFontScale?(1.0)
+        let wide = NSRect(x: originalFrame.minX, y: originalFrame.minY, width: 1000, height: 800)
+        panel.setFrame(wide, display: true)
+        rootView.layoutSubtreeIfNeeded()
+        let inputSizeBefore = Typography.input.pointSize
+        panel.setFrame(NSRect(x: wide.minX, y: wide.minY, width: 760, height: 700), display: true)
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            abs(Typography.input.pointSize - inputSizeBefore) < 0.01,
+            "窗口缩放不会改变字体大小"
+        )
+        panel.setFrame(wide, display: true)
+        rootView.onSetFontScale?(2.0)
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            abs(panel.frame.width - wide.width) < 1 && abs(panel.frame.height - wide.height) < 1,
+            "字体放大不会按比例缩放窗口尺寸"
+        )
+        expect(
+            abs(Typography.input.pointSize - inputSizeBefore * 2) < 0.05,
+            "200% 字体实际放大到两倍字号"
+        )
+        rootView.onSetFontScale?(1.0)
+
+        let scales: [CGFloat] = [0.75, 1.0, 1.25, 1.5, 2.0]
+        let execution = WeeklyTaskExecution(
+            plannedStartMinute: 9 * 60,
+            plannedDurationMinutes: 30,
+            actualStartedAt: Date(timeIntervalSince1970: 1_000),
+            actualCompletedAt: Date(timeIntervalSince1970: 1_600),
+            pausedSeconds: 60,
+            effectiveSeconds: 540
+        )
+        let detailOccurrence = WeeklyTaskOccurrence(
+            date: weeklyToday,
+            title: "缩放执行记录自检",
+            categoryId: TaskCategory.readingID,
+            startMinute: 9 * 60,
+            durationMinutes: 30,
+            isDone: true,
+            completedAt: Date(timeIntervalSince1970: 1_600),
+            actualMinutes: 9,
+            manualActualMinutes: nil,
+            actualMinutesMigration: nil,
+            executions: [execution],
+            createdAt: Date(timeIntervalSince1970: 900)
+        )
+        let templates = weeklyStore.templates
+        let occurrences = weeklyStore.occurrences(on: weeklyToday)
+        let recurringOccurrence = occurrences.first(where: { $0.isRecurring }) ?? occurrences.first
+        rootView.debugWeeklyTabButton.performClick(nil)
+
+        for scale in scales {
+            rootView.onSetFontScale?(Double(scale))
+            let pct = Int((scale * 100).rounded())
+            expect(abs(Typography.scale - scale) < 0.001, "可设置 \(pct)% 字体缩放")
+            expect(
+                abs(Typography.input.pointSize - 14.5 * scale) < 0.05
+                    && abs(Typography.row.pointSize - 14.5 * scale) < 0.05
+                    && abs(Typography.sheetTitle.pointSize - 16 * scale) < 0.05,
+                "\(pct)% 时界面字体按统一比例放大"
+            )
+            let minSize = WindowGeometry.minimumSize(fontScale: scale)
+            expect(
+                panel.frame.width >= minSize.width - 0.5 && panel.frame.height >= minSize.height - 0.5,
+                "\(pct)% 时窗口自动满足动态最小尺寸"
+            )
+
+            let maxSize = WindowGeometry.maximumSize(for: panel.screen ?? main)
+            let widthCandidates: [CGFloat] = [
+                minSize.width,
+                min(maxSize.width, max(minSize.width + 180, 720)),
+                min(maxSize.width, 1180)
+            ]
+            let heightCandidates: [CGFloat] = [
+                minSize.height,
+                min(maxSize.height, minSize.height + 200)
+            ]
+            var todoOK = true
+            var weeklyOK = true
+            for width in widthCandidates {
+                for height in heightCandidates {
+                    let clampedWidth = min(max(width, minSize.width), maxSize.width)
+                    let clampedHeight = min(max(height, minSize.height), maxSize.height)
+                    let frame = NSRect(
+                        x: main.visibleFrame.minX + WindowGeometry.edgeMargin,
+                        y: main.visibleFrame.maxY - WindowGeometry.edgeMargin - clampedHeight,
+                        width: clampedWidth,
+                        height: clampedHeight
+                    )
+                    panel.setFrame(frame, display: false)
+                    rootView.layoutSubtreeIfNeeded()
+                    if !rootTodoLayoutOK() { todoOK = false }
+                    if !weeklyLayoutOK() { weeklyOK = false }
+                }
+            }
+            expect(todoOK, "\(pct)% 字体下不同窗口宽高待办布局不重叠不溢出")
+            expect(weeklyOK, "\(pct)% 字体下不同窗口宽高周计划布局不重叠不溢出")
+            rootView.debugWeeklyTabButton.performClick(nil)
+            let weekly = rootView.weeklyView
+            let weekExpandedOK: Bool = {
+                weekly?.setWeekExpanded(true)
+                rootView.layoutSubtreeIfNeeded()
+                let ok = weeklyLayoutOK()
+                weekly?.setWeekExpanded(false)
+                rootView.layoutSubtreeIfNeeded()
+                return ok
+            }()
+            expect(weekExpandedOK, "\(pct)% 字体下周视图展开布局正常")
+
+            // Sheets and editors at this scale.
+            var panels: [(String, NSPanel)] = [
+                ("外观设置", AppearanceSettingsSheet.debugMakeSheet().debugPanel),
+                ("添加单次任务", TaskEditorSheet.debugMakeAdd(store: weeklyStore, date: weeklyToday, recurring: false)),
+                ("添加周期任务", TaskEditorSheet.debugMakeAdd(store: weeklyStore, date: weeklyToday, recurring: true)),
+                ("新建周期模板", TemplateEditorSheet.debugMakeNew(store: weeklyStore, selectedDate: weeklyToday)),
+                ("周期任务管理", TemplateManagerSheet.debugMakePanel(store: weeklyStore)),
+                ("分类管理", CategoryManagerSheet.debugMakePanel(store: weeklyStore)),
+                ("周复盘", WeeklyReviewSheet.debugMakePanel(store: weeklyStore, weekStart: weeklyCurrentStart)),
+                ("执行记录详情", TaskExecutionDetailSheet.debugMakePanel(
+                    occurrence: detailOccurrence,
+                    calendar: weeklyStore.calendar
+                ) ?? PlanSheetWindow(contentSize: .zero))
+            ]
+            if let occurrence = recurringOccurrence {
+                panels.append((
+                    "编辑任务",
+                    TaskEditorSheet.debugMakeEdit(store: weeklyStore, occurrence: occurrence)
+                ))
+            }
+            if let template = templates.first {
+                panels.append((
+                    "编辑周期模板",
+                    TemplateEditorSheet.debugMakeEdit(store: weeklyStore, template: template)
+                ))
+            }
+            var sheetIssues: [String] = []
+            for (name, sheetPanel) in panels {
+                if let issue = sheetLayoutIssue(sheetPanel) {
+                    sheetIssues.append("\(name): \(issue)")
+                }
+            }
+            expect(
+                sheetIssues.isEmpty,
+                "\(pct)% 字体下所有设置/编辑/复盘/执行记录面板控件不溢出"
+                    + (sheetIssues.isEmpty ? "" : "（\(sheetIssues.joined(separator: "; "))）")
+            )
+            if let editPanel = panels.first(where: { $0.0 == "编辑任务" })?.1 as? PlanSheetWindow,
+               let popup = editPanel.contentView?.subviews.compactMap({ $0 as? NSPopUpButton }).first {
+                expect(
+                    abs((popup.font?.pointSize ?? 0) - 13 * scale) < 0.05,
+                    "\(pct)% 字体下编辑弹窗控件字号同步"
+                )
+            }
+            if let reviewPanel = panels.first(where: { $0.0 == "周复盘" })?.1,
+               let scroll = reviewPanel.contentView as? NSScrollView,
+               let document = scroll.documentView {
+                expect(
+                    scroll.frame.height <= (NSScreen.main?.visibleFrame.height ?? 900) + 1
+                        && document.frame.height >= scroll.frame.height - 0.5
+                        && abs(document.frame.width - reviewPanel.frame.width) < 1,
+                    "\(pct)% 字体下周复盘内容可容纳并在需要时滚动"
+                )
+            }
+        }
+        // Restore default 100% before menu tests.
+        rootView.onSetFontScale?(FontScale.defaultValue)
+        rootView.layoutSubtreeIfNeeded()
+        panel.setFrame(originalFrame, display: true)
+        rootView.onFrameSettled?()
+    }
+
+    private func checkAppearanceSettingsAndMenus() {
+        let originalFrame = panel.frame
+        let originalScale = Typography.scale
+        defer {
+            rootView.onSetFontScale?(Double(originalScale))
+            panel.setFrame(originalFrame, display: true)
+            rootView.onFrameSettled?()
+            rootView.layoutSubtreeIfNeeded()
+        }
+        rootView.onSetFontScale?(1.0)
+
+        var applied: [Double] = []
+        var resetWindowCount = 0
+        let sheet = AppearanceSettingsSheet.debugMakeSheet(
+            currentScale: 1.0,
+            onApplyScale: { applied.append($0) },
+            onResetWindow: { resetWindowCount += 1 }
+        )
+        let slider = sheet.debugSlider
+        expect(
+            slider.minValue == 75 && slider.maxValue == 200 && slider.isContinuous,
+            "外观设置提供 75%–200% 连续字体滑块"
+        )
+        expect(
+            sheet.debugPercentLabel.stringValue.contains("100%"),
+            "外观设置显示当前字体缩放百分比"
+        )
+        slider.doubleValue = 125
+        _ = NSApp.sendAction(slider.action!, to: slider.target, from: slider)
+        expect(
+            applied.last == 1.25 && sheet.debugPercentLabel.stringValue.contains("125%"),
+            "拖动滑块实时更新 125% 字体缩放"
+        )
+        slider.doubleValue = 133
+        _ = NSApp.sendAction(slider.action!, to: slider.target, from: slider)
+        expect(
+            applied.last == 1.35 && abs(slider.doubleValue - 135) < 0.01
+                && sheet.debugPercentLabel.stringValue.contains("135%"),
+            "滑块数值按 5% 步进取整"
+        )
+        slider.doubleValue = 200
+        _ = NSApp.sendAction(slider.action!, to: slider.target, from: slider)
+        expect(applied.last == 2.0, "滑块可调到 200%")
+        slider.doubleValue = 75
+        _ = NSApp.sendAction(slider.action!, to: slider.target, from: slider)
+        expect(applied.last == 0.75, "滑块可调到 75%")
+        sheet.debugResetFontButton.performClick(nil)
+        expect(applied.last == 1.0, "恢复默认设置按钮把字体恢复为 100%")
+        sheet.debugResetWindowButton.performClick(nil)
+        expect(resetWindowCount == 1, "外观设置提供恢复默认窗口大小按钮")
+
+        // Appearance slider wired to the real app updates live and persists.
+        let wired = AppearanceSettingsSheet.debugMakeSheet(
+            currentScale: Typography.scale,
+            onApplyScale: { [weak self] value in self?.rootView.onSetFontScale?(value) },
+            onResetWindow: {}
+        )
+        wired.debugSlider.doubleValue = 150
+        _ = NSApp.sendAction(
+            wired.debugSlider.action!,
+            to: wired.debugSlider.target,
+            from: wired.debugSlider
+        )
+        expect(
+            abs(Typography.scale - 1.5) < 0.001
+                && SettingsStore(directory: dataDirectory).settings.fontScale == 1.5,
+            "通过外观设置调整字体即时生效并写入设置文件"
+        )
+        rootView.onSetFontScale?(1.0)
+
+        // Main menu entries and shortcuts.
+        let mainMenu = NSApp.mainMenu
+        let appMenu = mainMenu?.items.first?.submenu
+        let appearanceMenu = mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "外观" })
+        expect(
+            appMenu?.items.contains(where: { $0.title == "外观设置…" && $0.keyEquivalent == "," }) == true,
+            "应用主菜单包含「外观设置…」入口"
+        )
+        expect(appearanceMenu != nil, "主菜单包含「外观」菜单")
+        let zoomIn = appearanceMenu?.items.first(where: { $0.title == "放大字体" })
+        let zoomOut = appearanceMenu?.items.first(where: { $0.title == "缩小字体" })
+        let resetFont = appearanceMenu?.items.first(where: { $0.title == "恢复默认字体大小" })
+        let resetWindow = appearanceMenu?.items.first(where: { $0.title == "恢复默认窗口大小" })
+        expect(
+            zoomIn?.keyEquivalent == "+" && zoomOut?.keyEquivalent == "-"
+                && resetFont?.keyEquivalent == "0",
+            "主菜单提供 ⌘+ / ⌘- / ⌘0 字体快捷键"
+        )
+        expect(resetWindow != nil, "主菜单提供恢复默认窗口大小入口")
+        let statusMenu = appDelegate?.debugMakeStatusMenu()
+        expect(
+            statusMenu?.items.contains(where: { $0.title == "外观设置…" }) == true
+                && statusMenu?.items.contains(where: { $0.title == "恢复默认窗口大小" }) == true,
+            "菜单栏右键菜单包含外观设置与恢复默认窗口大小"
+        )
+
+        rootView.onSetFontScale?(1.0)
+        let plusEvent = keyEvent("=", flags: [.command])
+        let increaseHandled = plusEvent.map { rootView.performKeyEquivalent(with: $0) } ?? false
+        let afterPlus = Typography.scale
+        let minusEvent = keyEvent("-", flags: [.command])
+        let decreaseHandled = minusEvent.map { rootView.performKeyEquivalent(with: $0) } ?? false
+        let afterMinus = Typography.scale
+        rootView.onSetFontScale?(1.5)
+        let zeroEvent = keyEvent("0", flags: [.command])
+        let resetHandled = zeroEvent.map { rootView.performKeyEquivalent(with: $0) } ?? false
+        expect(
+            increaseHandled && abs(afterPlus - 1.05) < 0.001,
+            "⌘+ 放大字体 5% 并即时生效"
+        )
+        expect(
+            decreaseHandled && abs(afterMinus - 1.0) < 0.001,
+            "⌘- 缩小字体 5% 并即时生效"
+        )
+        expect(resetHandled && abs(Typography.scale - 1.0) < 0.001, "⌘0 恢复默认 100% 字体")
+        let shiftPlusEvent = keyEvent("+", flags: [.command, .shift])
+        let shiftHandled = shiftPlusEvent.map { rootView.performKeyEquivalent(with: $0) } ?? false
+        expect(shiftHandled && abs(Typography.scale - 1.05) < 0.001, "⌘⇧+ 也可放大字体")
+        rootView.onSetFontScale?(1.0)
+
+        // Menu command resets the window to default size for the current scale.
+        let visible = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let custom = NSRect(
+            x: visible.minX + 20,
+            y: visible.minY + 20,
+            width: min(visible.width - 40, 880),
+            height: min(visible.height - 40, 700)
+        )
+        panel.setFrame(custom, display: true)
+        rootView.layoutSubtreeIfNeeded()
+        if let action = resetWindow?.action {
+            _ = NSApp.sendAction(action, to: resetWindow?.target, from: resetWindow)
+        }
+        rootView.layoutSubtreeIfNeeded()
+        let expectedDefault = WindowGeometry.defaultFrame(
+            on: panel.screen ?? NSScreen.main ?? NSScreen.screens[0],
+            fontScale: Typography.scale
+        )
+        expect(
+            abs(panel.frame.width - expectedDefault.width) < 1
+                && abs(panel.frame.height - expectedDefault.height) < 1,
+            "恢复默认窗口大小功能重置窗口尺寸"
+        )
+        rootView.debugTodoTabButton.performClick(nil)
+    }
+
+    private func checkTimerSurvivesWindowAndFontAdjustments() {
+        rootView.debugWeeklyTabButton.performClick(nil)
+        guard let weekly = rootView.weeklyView else {
+            expect(false, "计时缩放自检找不到周计划视图")
+            return
+        }
+        weekly.debugGoToCurrentWeek()
+        weekly.reload()
+        rootView.layoutSubtreeIfNeeded()
+        guard let task = weeklyStore.addOneOff(
+            date: weeklyToday,
+            title: "缩放计时自检",
+            categoryId: TaskCategory.readingID,
+            startMinute: 14 * 60,
+            durationMinutes: 5
+        ) else {
+            expect(false, "无法创建缩放计时自检任务")
+            return
+        }
+        let originalFrame = panel.frame
+        let originalScale = Typography.scale
+        defer {
+            rootView.onSetFontScale?(Double(originalScale))
+            panel.setFrame(originalFrame, display: true)
+            rootView.onFrameSettled?()
+            rootView.debugTodoTabButton.performClick(nil)
+        }
+        let baseDate = Date()
+        expect(weeklyStore.startTimer(id: task.id, at: baseDate, monotonicNow: 1000), "缩放计时自检测试可启动计时")
+        rootView.reloadAll()
+        rootView.debugWeeklyTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        let startedAt = weeklyStore.occurrence(id: task.id)?.timer?.startedAt
+        let before = weeklyStore.activeTimerStatus(
+            at: baseDate.addingTimeInterval(12),
+            monotonicNow: 1012
+        )
+        expect(
+            !rootView.debugTimerBar.isHidden && rootView.debugTimerTickerActive,
+            "缩放计时自检开始时底栏与刷新器运行"
+        )
+
+        let scales: [CGFloat] = [1.25, 1.5, 2.0, 0.75, 1.0]
+        var keptTimer = true
+        var barLayoutOK = true
+        for scale in scales {
+            rootView.onSetFontScale?(Double(scale))
+            let minSize = WindowGeometry.minimumSize(fontScale: scale)
+            let maxSize = WindowGeometry.maximumSize(for: panel.screen ?? NSScreen.main)
+            let targetWidth = min(max(minSize.width + 80, 560), maxSize.width)
+            let targetHeight = min(max(minSize.height + 60, 520), maxSize.height)
+            panel.setFrame(
+                NSRect(
+                    x: originalFrame.minX,
+                    y: originalFrame.maxY - targetHeight,
+                    width: targetWidth,
+                    height: targetHeight
+                ),
+                display: true
+            )
+            rootView.layoutSubtreeIfNeeded()
+            rootView.debugWeeklyTabButton.performClick(nil)
+            rootView.layoutSubtreeIfNeeded()
+
+            let occurrence = weeklyStore.occurrence(id: task.id)
+            let after = weeklyStore.activeTimerStatus(
+                at: baseDate.addingTimeInterval(12),
+                monotonicNow: 1012
+            )
+            if occurrence?.timer?.state != .running
+                || occurrence?.timer?.startedAt != startedAt
+                || after?.status.effectiveSeconds != before?.status.effectiveSeconds
+                || after?.status.remainingSeconds != before?.status.remainingSeconds
+                || occurrence?.executions.isEmpty == false {
+                keptTimer = false
+            }
+            if rootView.debugTimerBar.isHidden
+                || !rootView.debugTimerTickerActive
+                || rootView.debugTimerBar.titleText != "缩放计时自检" {
+                keptTimer = false
+            }
+            let bar = rootView.debugTimerBar
+            let barRect = bar.convert(bar.bounds, to: rootView)
+            if barRect.minX < -0.5 || barRect.maxX > rootView.bounds.width + 0.5
+                || barRect.maxY > rootView.bounds.height + 0.5 {
+                barLayoutOK = false
+            }
+            let barButtons = [
+                bar.debugToggleButton, bar.debugCompleteButton, bar.debugCancelButton, bar.debugRetryButton
+            ].filter { !$0.isHidden }
+            for button in barButtons {
+                let rect = button.frame
+                if rect.minX < -0.5 || rect.maxX > bar.bounds.width + 0.5
+                    || rect.minY < -0.5 || rect.maxY > bar.bounds.height + 0.5 {
+                    barLayoutOK = false
+                }
+            }
+            for i in barButtons.indices {
+                for j in barButtons.indices where j > i {
+                    if barButtons[i].frame.intersects(barButtons[j].frame.insetBy(dx: 0.5, dy: 0.5)) {
+                        barLayoutOK = false
+                    }
+                }
+            }
+            if !weeklyLayoutOK() { barLayoutOK = false }
+        }
+        expect(keptTimer, "计时期间调整窗口与字体不会停止、重置计时或产生重复记录")
+        expect(barLayoutOK, "计时期间调整窗口与字体后底栏按钮仍不重叠、不溢出")
+
+        expect(
+            weeklyStore.completeTimedTask(
+                id: task.id,
+                at: baseDate.addingTimeInterval(20),
+                monotonicNow: 1020
+            ),
+            "窗口和字体调整后仍可手动完成计时"
+        )
+        let finished = weeklyStore.occurrence(id: task.id)
+        expect(
+            finished?.timer == nil
+                && finished?.executions.count == 1
+                && finished?.executions.first?.effectiveSeconds == 20,
+            "调整后完成只生成一条完整执行记录，有效秒数不丢失"
+        )
+        rootView.reloadAll()
+        rootView.layoutSubtreeIfNeeded()
+        _ = weeklyStore.deleteOccurrence(id: task.id)
+        rootView.reloadAll()
+        rootView.debugTodoTabButton.performClick(nil)
     }
 
     // MARK: - Helpers

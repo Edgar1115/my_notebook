@@ -1,8 +1,10 @@
 import AppKit
 import DeskTodoCore
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let options: LaunchOptions
+    private var pendingWindowSave: DispatchWorkItem?
+    private var windowStateReady = false
 
     private var dataDirectory: URL!
     private var instanceLock: InstanceLock?
@@ -64,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         settingsStore = SettingsStore(directory: dataDirectory)
         isPinned = settingsStore.settings.pinned
+        Typography.applyScale(CGFloat(FontScale.normalized(settingsStore.settings.fontScale)))
 
         store = TodoStore(fileURL: dataDirectory.appendingPathComponent("todos.json"))
         store.onError = { message in
@@ -95,7 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let initialFrame = WindowGeometry.initialFrame(
             saved: settingsStore.settings.frame,
             screens: NSScreen.screens,
-            mainScreen: NSScreen.main
+            mainScreen: NSScreen.main,
+            fontScale: Typography.scale
         )
         panel = TodoPanel(frame: initialFrame)
         rootView = RootView(
@@ -111,7 +115,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rootView.onTogglePin = { [weak self] in self?.togglePin() }
         rootView.onHide = { [weak self] in self?.hidePanel() }
         rootView.onFrameSettled = { [weak self] in self?.saveWindowState() }
+        rootView.onFontScaleCommand = { [weak self] command in
+            self?.handleFontScaleCommand(command)
+        }
+        rootView.onSetFontScale = { [weak self] scale in
+            self?.applyFontScale(scale)
+        }
         panel.onMouseDown = { [weak self] in self?.handleCardClick() }
+        panel.delegate = self
+        windowStateReady = true
 
         store.onChange = { [weak self] in self?.rootView?.reloadAll() }
         weeklyStore.onChange = { [weak self] in self?.rootView?.reloadAll() }
@@ -147,6 +159,135 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Window geometry & appearance persistence
+
+    func windowDidMove(_ notification: Notification) {
+        scheduleWindowStateSave()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        scheduleWindowStateSave()
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        saveWindowState()
+    }
+
+    private func scheduleWindowStateSave() {
+        guard windowStateReady else { return }
+        pendingWindowSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingWindowSave = nil
+            self?.saveWindowState()
+        }
+        pendingWindowSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    /// Re-clamps the card after a display configuration change (monitor
+    /// plugged/unplugged, resolution changed, or font scale change).
+    private func refitWindowForCurrentScreens(save: Bool) {
+        guard let panel else { return }
+        let refitted = WindowGeometry.refittedFrame(
+            panel.frame,
+            screens: NSScreen.screens,
+            mainScreen: NSScreen.main,
+            fontScale: Typography.scale
+        )
+        if refitted != panel.frame {
+            panel.setFrame(refitted, display: true)
+            panel.invalidateShadow()
+            rootView?.needsLayout = true
+            rootView?.layoutSubtreeIfNeeded()
+        }
+        if save {
+            saveWindowState()
+        }
+    }
+
+    @objc private func screenParametersChanged(_ notification: Notification) {
+        refitWindowForCurrentScreens(save: true)
+    }
+
+    private func handleFontScaleCommand(_ command: FontScaleCommand) {
+        let current = Double(Typography.scale)
+        switch command {
+        case .increase:
+            applyFontScale(FontScale.increased(current))
+        case .decrease:
+            applyFontScale(FontScale.decreased(current))
+        case .reset:
+            applyFontScale(FontScale.defaultValue)
+        }
+    }
+
+    /// Applies and persists a new global font scale; font changes are
+    /// independent from window resizing and never touch timers or data.
+    private func applyFontScale(_ raw: Double) {
+        let clamped = FontScale.clamped(raw)
+        Typography.applyScale(CGFloat(clamped))
+        refitWindowForCurrentScreens(save: false)
+        rootView?.applyTypographyChange()
+        guard let panel else { return }
+        let frame = FrameState(panel.frame)
+        settingsStore?.update { settings in
+            settings.fontScale = clamped
+            settings.frame = frame
+        }
+    }
+
+    @objc private func openAppearanceSettings() {
+        guard let panel else { return }
+        if !panel.isVisible {
+            showPanel(focus: false)
+        }
+        panel.makeKeyAndOrderFront(nil)
+        activateApp()
+        AppearanceSettingsSheet.present(
+            currentScale: Typography.scale,
+            parentWindow: panel,
+            onApplyScale: { [weak self] scale in
+                self?.applyFontScale(scale)
+            },
+            onResetWindow: { [weak self] in
+                self?.resetDefaultWindowSize(focus: false)
+            }
+        )
+    }
+
+    @objc private func zoomInFont() {
+        handleFontScaleCommand(.increase)
+    }
+
+    @objc private func zoomOutFont() {
+        handleFontScaleCommand(.decrease)
+    }
+
+    @objc private func resetFontScale() {
+        handleFontScaleCommand(.reset)
+    }
+
+    @objc private func menuResetWindowSize() {
+        resetDefaultWindowSize(focus: true)
+    }
+
+    /// Restores the default card size (already scaled to the current font
+    /// size) near the top-right of the current display.
+    private func resetDefaultWindowSize(focus: Bool) {
+        guard let panel else { return }
+        let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen else { return }
+        let frame = WindowGeometry.defaultFrame(on: screen, fontScale: Typography.scale)
+        panel.setFrame(frame, display: true, animate: !options.selfTest)
+        panel.invalidateShadow()
+        rootView?.needsLayout = true
+        rootView?.layoutSubtreeIfNeeded()
+        saveWindowState()
+        if focus {
+            showPanel(focus: true)
+        }
+    }
+
     private func presentTimerRecoveryAlertIfNeeded() {
         guard let notice = weeklyStore.timerRecoveryNotice else { return }
         let confirmed = WeeklyTimerFormat.durationText(seconds: notice.confirmedSeconds)
@@ -166,7 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             rootView: rootView,
             store: store,
             weeklyStore: weeklyStore,
-            dataDirectory: dataDirectory
+            dataDirectory: dataDirectory,
+            appDelegate: self
         )
         let code = runner.run()
         try? FileManager.default.removeItem(at: dataDirectory)
@@ -244,6 +386,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: "h"
         )
         appMenu.addItem(.separator())
+        let settingsItem = NSMenuItem(
+            title: "外观设置…",
+            action: #selector(openAppearanceSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "退出 Desk Todo",
             action: #selector(NSApplication.terminate(_:)),
@@ -264,6 +414,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
+
+        let appearanceMenuItem = NSMenuItem()
+        mainMenu.addItem(appearanceMenuItem)
+        let appearanceMenu = NSMenu(title: "外观")
+        let appearanceEntry = NSMenuItem(
+            title: "外观设置…",
+            action: #selector(openAppearanceSettings),
+            keyEquivalent: ""
+        )
+        appearanceEntry.target = self
+        appearanceMenu.addItem(appearanceEntry)
+        appearanceMenu.addItem(.separator())
+
+        let zoomInItem = NSMenuItem(
+            title: "放大字体",
+            action: #selector(zoomInFont),
+            keyEquivalent: "+"
+        )
+        zoomInItem.keyEquivalentModifierMask = [.command]
+        zoomInItem.target = self
+        appearanceMenu.addItem(zoomInItem)
+
+        let zoomOutItem = NSMenuItem(
+            title: "缩小字体",
+            action: #selector(zoomOutFont),
+            keyEquivalent: "-"
+        )
+        zoomOutItem.keyEquivalentModifierMask = [.command]
+        zoomOutItem.target = self
+        appearanceMenu.addItem(zoomOutItem)
+
+        let resetFontItem = NSMenuItem(
+            title: "恢复默认字体大小",
+            action: #selector(resetFontScale),
+            keyEquivalent: "0"
+        )
+        resetFontItem.keyEquivalentModifierMask = [.command]
+        resetFontItem.target = self
+        appearanceMenu.addItem(resetFontItem)
+
+        appearanceMenu.addItem(.separator())
+        let resetWindowItem = NSMenuItem(
+            title: "恢复默认窗口大小",
+            action: #selector(menuResetWindowSize),
+            keyEquivalent: ""
+        )
+        resetWindowItem.target = self
+        appearanceMenu.addItem(resetWindowItem)
+        appearanceMenuItem.submenu = appearanceMenu
 
         let itemMenuItem = NSMenuItem()
         mainMenu.addItem(itemMenuItem)
@@ -298,6 +497,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showStatusMenu() {
         guard let statusItem, let button = statusItem.button else { return }
+        let menu = makeStatusMenu()
+        statusItem.menu = menu
+        button.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    private func makeStatusMenu() -> NSMenu {
         let menu = NSMenu()
 
         let toggleTitle = panel.isVisible ? "隐藏待办" : "显示待办"
@@ -315,12 +521,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(resetItem)
 
         menu.addItem(.separator())
+        let appearanceItem = NSMenuItem(
+            title: "外观设置…",
+            action: #selector(openAppearanceSettings),
+            keyEquivalent: ""
+        )
+        appearanceItem.target = self
+        menu.addItem(appearanceItem)
+        let resetSizeItem = NSMenuItem(
+            title: "恢复默认窗口大小",
+            action: #selector(menuResetWindowSize),
+            keyEquivalent: ""
+        )
+        resetSizeItem.target = self
+        menu.addItem(resetSizeItem)
+
+        menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "退出 Desk Todo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         menu.addItem(quitItem)
+        return menu
+    }
 
-        statusItem.menu = menu
-        button.performClick(nil)
-        statusItem.menu = nil
+    func debugMakeStatusMenu() -> NSMenu {
+        makeStatusMenu()
+    }
+
+    func debugSettingsFileContents() -> String {
+        guard let data = try? Data(contentsOf: settingsStore.fileURL),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return text
+    }
+
+    func debugPanelFrame() -> NSRect? {
+        panel?.frame
     }
 
     // MARK: - Showing & hiding
@@ -431,14 +666,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuResetPosition() {
-        guard let panel else { return }
-        let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
-        guard let screen else { return }
-        let frame = WindowGeometry.defaultFrame(on: screen)
-        panel.setFrame(frame, display: true, animate: true)
-        panel.invalidateShadow()
-        saveWindowState()
-        showPanel(focus: true)
+        resetDefaultWindowSize(focus: true)
     }
 
     @objc private func newTodoAction() {
@@ -498,6 +726,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didResignActiveNotification,
             object: NSApp
         )
+        center.addObserver(
+            self,
+            selector: #selector(screenParametersChanged(_:)),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
     }
 
     @objc private func panelDidResignKey(_ notification: Notification) {
@@ -547,7 +781,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Persistence helpers
 
     private func saveWindowState() {
-        guard let panel, let settingsStore else { return }
+        pendingWindowSave?.cancel()
+        pendingWindowSave = nil
+        guard windowStateReady, let panel, let settingsStore else { return }
         let frame = FrameState(panel.frame)
         let pinnedNow = isPinned
         settingsStore.update { settings in

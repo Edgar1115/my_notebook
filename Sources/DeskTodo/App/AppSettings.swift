@@ -1,4 +1,5 @@
 import Foundation
+import DeskTodoCore
 
 struct FrameState: Codable, Equatable {
     var x: Double
@@ -22,6 +23,8 @@ struct AppSettings: Codable, Equatable {
     var frame: FrameState?
     /// False (default) keeps the card on the desktop; true keeps it always-on-top.
     var pinned: Bool = false
+    /// Global font multiplier, 0.75–2.0 in 0.05 steps (1.0 = 100%).
+    var fontScale: Double = FontScale.defaultValue
 
     init() {}
 
@@ -29,6 +32,9 @@ struct AppSettings: Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         frame = try container.decodeIfPresent(FrameState.self, forKey: .frame)
         pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        // Files written before appearance settings existed have no fontScale.
+        let decodedScale = try container.decodeIfPresent(Double.self, forKey: .fontScale)
+        fontScale = FontScale.normalized(decodedScale)
     }
 }
 
@@ -50,6 +56,7 @@ final class SettingsStore {
 
     func update(_ mutate: (inout AppSettings) -> Void) {
         mutate(&settings)
+        settings.fontScale = FontScale.normalized(settings.fontScale)
         save()
     }
 

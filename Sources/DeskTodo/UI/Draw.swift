@@ -41,9 +41,26 @@ enum Draw {
         )
     }
 
+    static func wrappedTextSize(
+        _ string: String,
+        font: NSFont,
+        width: CGFloat,
+        lineSpacing: CGFloat = 0
+    ) -> CGSize {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = lineSpacing
+        style.lineBreakMode = .byWordWrapping
+        let rect = (string as NSString).boundingRect(
+            with: NSSize(width: max(20, width), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font, .paragraphStyle: style]
+        )
+        return CGSize(width: ceil(rect.width), height: ceil(rect.height))
+    }
+
     static func titleAttributes(isDone: Bool) -> [NSAttributedString.Key: Any] {
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = 3
+        style.lineSpacing = Typography.spacing(3)
         style.lineBreakMode = .byWordWrapping
         let font = isDone ? Typography.rowDone : Typography.row
         var attributes: [NSAttributedString.Key: Any] = [

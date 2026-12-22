@@ -10,7 +10,36 @@ enum TemplateManagerAction {
 }
 
 final class TemplateRowView: NSView {
-    static let rowHeight: CGFloat = 46
+    static var minimumRowHeight: CGFloat {
+        max(Typography.spacing(46), Typography.lineHeight(Typography.templateTitle) + Typography.lineHeight(Typography.rowMeta) + Typography.spacing(18))
+    }
+
+    static func textWidth(forRowWidth width: CGFloat) -> CGFloat {
+        let deleteWidth = max(Typography.spacing(40), PillButton(title: "删除").intrinsicContentSize.width)
+        let editWidth = max(Typography.spacing(40), PillButton(title: "编辑").intrinsicContentSize.width)
+        let actionsWidth = deleteWidth + Typography.spacing(4) + editWidth + Typography.spacing(12)
+        return max(60, width - actionsWidth - Typography.spacing(8))
+    }
+
+    static func height(template: WeeklyTaskTemplate, category: TaskCategory, width: CGFloat) -> CGFloat {
+        let textW = textWidth(forRowWidth: width)
+        let titleH = Draw.wrappedTextSize(template.title, font: Typography.templateTitle, width: textW).height
+        let meta = metaText(template: template, category: category)
+        let metaH = Draw.wrappedTextSize(meta, font: Typography.rowMeta, width: textW).height
+        return max(
+            minimumRowHeight,
+            Typography.spacing(5) + titleH + Typography.spacing(2) + metaH + Typography.spacing(7)
+        )
+    }
+
+    static func metaText(template: WeeklyTaskTemplate, category: TaskCategory) -> String {
+        let time = PlanTime.rangeOrLabel(
+            startMinute: template.startMinute,
+            timeLabel: template.timeLabel,
+            durationMinutes: template.durationMinutes
+        )
+        return "\(Weekday.summary(template.weekdays)) · \(time) · \(PlanDuration.text(template.durationMinutes)) · \(category.name)"
+    }
 
     let template: WeeklyTaskTemplate
     private let category: TaskCategory
@@ -19,6 +48,8 @@ final class TemplateRowView: NSView {
 
     private let editButton = PillButton(title: "编辑")
     private let deleteButton = PillButton(title: "删除")
+    private var titleRect: NSRect = .zero
+    private var metaRect: NSRect = .zero
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { false }
@@ -45,39 +76,71 @@ final class TemplateRowView: NSView {
 
     override func layout() {
         super.layout()
-        deleteButton.frame = NSRect(x: bounds.width - 8 - 40, y: (bounds.height - 24) / 2, width: 40, height: 24)
-        editButton.frame = NSRect(x: deleteButton.frame.minX - 4 - 40, y: (bounds.height - 24) / 2, width: 40, height: 24)
+        let editSize = editButton.intrinsicContentSize
+        let deleteSize = deleteButton.intrinsicContentSize
+        let editWidth = max(Typography.spacing(40), editSize.width)
+        let deleteWidth = max(Typography.spacing(40), deleteSize.width)
+        let buttonHeight = max(
+            editSize.height,
+            deleteSize.height,
+            Typography.spacing(24)
+        )
+        let buttonY = ((bounds.height - buttonHeight) / 2).rounded()
+        deleteButton.frame = NSRect(
+            x: bounds.width - Typography.spacing(8) - deleteWidth,
+            y: buttonY,
+            width: deleteWidth,
+            height: buttonHeight
+        )
+        editButton.frame = NSRect(
+            x: deleteButton.frame.minX - Typography.spacing(4) - editWidth,
+            y: buttonY,
+            width: editWidth,
+            height: buttonHeight
+        )
+
+        let textWidth = Self.textWidth(forRowWidth: bounds.width)
+        let titleFont = Typography.templateTitle
+        let titleH = Draw.wrappedTextSize(template.title, font: titleFont, width: textWidth).height
+        titleRect = NSRect(
+            x: Typography.spacing(8),
+            y: Typography.spacing(5),
+            width: textWidth,
+            height: titleH + 1
+        )
+        let meta = Self.metaText(template: template, category: category)
+        let metaH = Draw.wrappedTextSize(meta, font: Typography.rowMeta, width: textWidth).height
+        metaRect = NSRect(
+            x: Typography.spacing(8),
+            y: titleRect.maxY + Typography.spacing(2),
+            width: textWidth,
+            height: metaH + 1
+        )
     }
 
     @objc private func editPressed() { onEdit?(template.id) }
     @objc private func deletePressed() { onDelete?(template.id) }
 
     override func draw(_ dirtyRect: NSRect) {
-        let textRight = (editButton.frame.minX - 8)
-        let titleRect = NSRect(x: 8, y: 5, width: max(40, textRight - 8), height: 18)
         let titleStyle = NSMutableParagraphStyle()
-        titleStyle.lineBreakMode = .byTruncatingTail
+        titleStyle.lineBreakMode = .byWordWrapping
         (template.title as NSString).draw(
-            in: titleRect,
-            withAttributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+            with: titleRect,
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [
+                .font: Typography.templateTitle,
                 .foregroundColor: Palette.ink,
                 .paragraphStyle: titleStyle
             ]
         )
 
-        let time = PlanTime.rangeOrLabel(
-            startMinute: template.startMinute,
-            timeLabel: template.timeLabel,
-            durationMinutes: template.durationMinutes
-        )
-        let meta = "\(Weekday.summary(template.weekdays)) · \(time) · \(PlanDuration.text(template.durationMinutes)) · \(category.name)"
-        let metaRect = NSRect(x: 8, y: 24, width: max(40, textRight - 8), height: 15)
+        let meta = Self.metaText(template: template, category: category)
         let metaStyle = NSMutableParagraphStyle()
-        metaStyle.lineBreakMode = .byTruncatingTail
+        metaStyle.lineBreakMode = .byWordWrapping
         (meta as NSString).draw(
-            in: metaRect,
-            withAttributes: [
+            with: metaRect,
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [
                 .font: Typography.rowMeta,
                 .foregroundColor: Palette.inkSecondary,
                 .paragraphStyle: metaStyle
@@ -85,7 +148,12 @@ final class TemplateRowView: NSView {
         )
 
         Palette.hairline.setFill()
-        NSRect(x: 4, y: bounds.height - 1, width: bounds.width - 8, height: 1).fill()
+        NSRect(
+            x: Typography.spacing(4),
+            y: bounds.height - 1,
+            width: max(0, bounds.width - Typography.spacing(8)),
+            height: 1
+        ).fill()
     }
 }
 
@@ -106,23 +174,24 @@ final class TemplateListDocumentView: NSView {
         rowViews.forEach { $0.removeFromSuperview() }
         rowViews.removeAll()
         let rowWidth = max(80, width - sideInset * 2)
-        var y: CGFloat = 2
+        var y: CGFloat = Typography.spacing(2)
         for template in templates {
             let category = store.category(id: template.categoryId)
                 ?? TaskCategory(id: template.categoryId, name: "未分类", colorHex: "#6B7280")
             let row = TemplateRowView(template: template, category: category)
-            row.frame = NSRect(x: sideInset, y: y, width: rowWidth, height: TemplateRowView.rowHeight)
+            let rowHeight = TemplateRowView.height(template: template, category: category, width: rowWidth)
+            row.frame = NSRect(x: sideInset, y: y, width: rowWidth, height: rowHeight)
             row.onEdit = { [weak self] id in self?.onEdit?(id) }
             row.onDelete = { [weak self] id in self?.onDelete?(id) }
             addSubview(row)
             row.needsLayout = true
             row.layoutSubtreeIfNeeded()
             rowViews.append(row)
-            y += TemplateRowView.rowHeight
+            y += rowHeight
         }
-        y += 4
+        y += Typography.spacing(4)
         needsDisplay = true
-        return templates.isEmpty ? max(120, y) : y
+        return templates.isEmpty ? max(Typography.spacing(120), y) : y
     }
 
     var debugRows: [TemplateRowView] { rowViews }
@@ -130,26 +199,40 @@ final class TemplateListDocumentView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard rowViews.isEmpty else { return }
+        let title = "还没有周期任务"
+        let body = "新建后每周会按所选星期自动排入。"
+        let titleSize = Draw.textSize(title, font: Typography.emptySmall)
+        let lineH = Typography.lineHeight(Typography.emptySmall)
+        let bodyWidth = max(40, bounds.width - Typography.spacing(24))
+        let bodySize = Draw.wrappedTextSize(body, font: Typography.sheetHint, width: bodyWidth)
+        let total = titleSize.height + Typography.spacing(8) + bodySize.height
+        let top = max(Typography.spacing(12), ((bounds.height - total) / 2).rounded())
         Draw.centeredText(
-            "还没有周期任务",
+            title,
             centerX: bounds.midX,
-            top: 28,
+            top: top,
             font: Typography.emptySmall,
             color: Palette.inkSecondary
         )
-        Draw.centeredText(
-            "新建后每周会按所选星期自动排入。",
-            centerX: bounds.midX,
-            top: 50,
-            font: Typography.sheetHint,
-            color: Palette.inkTertiary
+        let bodyY = top + max(titleSize.height, lineH) + Typography.spacing(8)
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byWordWrapping
+        (body as NSString).draw(
+            with: NSRect(x: (bounds.midX - bodyWidth / 2).rounded(), y: bodyY, width: bodyWidth, height: bodySize.height + 2),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [
+                .font: Typography.sheetHint,
+                .foregroundColor: Palette.inkTertiary,
+                .paragraphStyle: style
+            ]
         )
     }
 }
 
 final class TemplateManagerSheet: NSObject {
     private let store: WeeklyPlanStore
-    private let width: CGFloat = 430
+    private var width: CGFloat { PlanSheet.preferredWidth(430) }
     private let panel = PlanSheetWindow(contentSize: NSSize(width: 430, height: 480))
     private let form = SheetFormView()
 
@@ -164,7 +247,7 @@ final class TemplateManagerSheet: NSObject {
     private let doneButton = PillButton(title: "完成")
     private let padding = PlanSheet.horizontalPadding
     private var result: TemplateManagerAction = .done
-    private let scrollHeight: CGFloat = 300
+    private var scrollHeight: CGFloat { Typography.spacing(300) }
 
     private init(store: WeeklyPlanStore) {
         self.store = store
@@ -232,18 +315,37 @@ final class TemplateManagerSheet: NSObject {
         }
 
         let innerWidth = width - padding * 2
-        let subtitleH = SheetStyle.wrappedHeight(subtitleLabel.stringValue, width: innerWidth)
-        let headingTop: CGFloat = 20
-        let subtitleTop = headingTop + 26
-        let scrollTop = subtitleTop + subtitleH + 12
-        let buttonsTop = scrollTop + scrollHeight + 12
-        let totalHeight = buttonsTop + 30 + 20
+        headingLabel.font = Typography.sheetTitle
+        subtitleLabel.font = Typography.sheetHint
+        subtitleLabel.isHidden = false
+        let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(Typography.sheetTitle)) + 2)
+        let subtitleH = SheetStyle.wrappedHeight(subtitleLabel.stringValue, font: Typography.sheetHint, width: innerWidth)
+        let headingTop = Typography.spacing(20)
+        let subtitleTop = headingTop + headingHeight + Typography.spacing(4)
+        let scrollTop = subtitleTop + subtitleH + 2 + Typography.spacing(12)
+        let buttonHeight = max(
+            SheetStyle.buttonHeight,
+            newButton.intrinsicContentSize.height,
+            doneButton.intrinsicContentSize.height
+        )
+        let maxPanelHeight = max(320, (NSScreen.main?.visibleFrame.height ?? 900) - Typography.spacing(32))
+        let reserved = scrollTop + Typography.spacing(12) + buttonHeight + Typography.spacing(20)
+        let effectiveScrollHeight = max(100, min(scrollHeight, maxPanelHeight - reserved))
+        let buttonsTop = scrollTop + effectiveScrollHeight + Typography.spacing(12)
+        let totalHeight = buttonsTop + buttonHeight + Typography.spacing(20)
 
-        headingLabel.frame = NSRect(x: padding, y: headingTop, width: innerWidth, height: 22)
+        headingLabel.frame = NSRect(x: padding, y: headingTop, width: innerWidth, height: headingHeight)
         subtitleLabel.frame = NSRect(x: padding, y: subtitleTop, width: innerWidth, height: subtitleH + 2)
-        scrollView.frame = NSRect(x: padding, y: scrollTop, width: innerWidth, height: scrollHeight)
-        newButton.frame = NSRect(x: padding, y: buttonsTop, width: 112, height: 30)
-        doneButton.frame = NSRect(x: padding + innerWidth - 68, y: buttonsTop, width: 68, height: 30)
+        scrollView.frame = NSRect(x: padding, y: scrollTop, width: innerWidth, height: effectiveScrollHeight)
+        let newWidth = max(Typography.spacing(112), newButton.intrinsicContentSize.width)
+        let doneWidth = max(Typography.spacing(68), doneButton.intrinsicContentSize.width)
+        newButton.frame = NSRect(x: padding, y: buttonsTop, width: min(newWidth, innerWidth), height: buttonHeight)
+        doneButton.frame = NSRect(
+            x: padding + innerWidth - doneWidth,
+            y: buttonsTop,
+            width: doneWidth,
+            height: buttonHeight
+        )
 
         let size = NSSize(width: width, height: totalHeight)
         panel.setContentSize(size)
@@ -287,7 +389,9 @@ final class TemplateManagerSheet: NSObject {
 // MARK: - Category manager
 
 final class CategoryRowView: NSView {
-    static let rowHeight: CGFloat = 40
+    static var rowHeight: CGFloat {
+        max(Typography.spacing(40), SheetStyle.fieldHeight + Typography.spacing(14))
+    }
 
     let categoryId: UUID?
     let nameField = SheetStyle.textField(placeholder: "分类名称")
@@ -315,7 +419,7 @@ final class CategoryRowView: NSView {
         super.init(frame: .zero)
         nameField.stringValue = name
         nameField.placeholderString = "分类名称"
-        nameField.font = NSFont.systemFont(ofSize: 13)
+        nameField.font = Typography.editorField
         addSubview(nameField)
 
         colorWell.color = NSColor(hex: colorHex) ?? Palette.accent
@@ -340,19 +444,28 @@ final class CategoryRowView: NSView {
 
     override func layout() {
         super.layout()
-        let side: CGFloat = 24
-        deleteButton.frame = NSRect(x: bounds.width - 8 - side, y: (bounds.height - side) / 2, width: side, height: side)
+        nameField.font = Typography.editorField
+        let side = max(Typography.spacing(24), deleteButton.intrinsicContentSize.width)
+        let fieldHeight = SheetStyle.fieldHeight
+        deleteButton.frame = NSRect(
+            x: bounds.width - Typography.spacing(8) - side,
+            y: (bounds.height - side) / 2,
+            width: side,
+            height: side
+        )
+        let colorWidth = Typography.spacing(34)
+        let colorHeight = min(fieldHeight, max(Typography.spacing(24), 24 * Typography.spacing(1)))
         colorWell.frame = NSRect(
-            x: deleteButton.frame.minX - 6 - 34,
-            y: (bounds.height - 24) / 2,
-            width: 34,
-            height: 24
+            x: deleteButton.frame.minX - Typography.spacing(6) - colorWidth,
+            y: (bounds.height - colorHeight) / 2,
+            width: colorWidth,
+            height: colorHeight
         )
         nameField.frame = NSRect(
-            x: 10,
-            y: (bounds.height - 26) / 2,
-            width: max(60, colorWell.frame.minX - 10 - 10),
-            height: 26
+            x: Typography.spacing(10),
+            y: (bounds.height - fieldHeight) / 2,
+            width: max(60, colorWell.frame.minX - Typography.spacing(10) - Typography.spacing(10)),
+            height: fieldHeight
         )
     }
 
@@ -455,7 +568,7 @@ final class CategoryListDocumentView: NSView {
 
 final class CategoryManagerSheet: NSObject {
     private let store: WeeklyPlanStore
-    private let width: CGFloat = 430
+    private var width: CGFloat { PlanSheet.preferredWidth(430) }
     private let panel = PlanSheetWindow(contentSize: NSSize(width: 430, height: 460))
     private let form = SheetFormView()
 
@@ -470,8 +583,8 @@ final class CategoryManagerSheet: NSObject {
     private let cancelButton = PillButton(title: "取消")
     private let saveButton = PillButton(title: "保存", prominent: true)
     private let errorLabel = SheetStyle.wrappingLabel("", color: Palette.danger)
-    private let padding = PlanSheet.horizontalPadding
-    private let scrollHeight: CGFloat = 240
+    private let padding: CGFloat = PlanSheet.horizontalPadding
+    private var scrollHeight: CGFloat { Typography.spacing(240) }
     private var removedIds: Set<UUID> = []
     private var didSave = false
 
@@ -527,27 +640,62 @@ final class CategoryManagerSheet: NSObject {
         panel.contentView = form
         panel.onCancel = { [weak self] in self?.cancelPressed() }
 
-        let innerWidth = width - padding * 2
-        let subtitleH = SheetStyle.wrappedHeight(subtitleLabel.stringValue, width: innerWidth)
-        let headingTop: CGFloat = 20
-        let subtitleTop = headingTop + 26
-        let scrollTop = subtitleTop + subtitleH + 12
-        let errorTop = scrollTop + scrollHeight + 6
-        let buttonsTop = errorTop + 18 + 8
-        let totalHeight = buttonsTop + 30 + 20
-
-        headingLabel.frame = NSRect(x: padding, y: headingTop, width: innerWidth, height: 22)
-        subtitleLabel.frame = NSRect(x: padding, y: subtitleTop, width: innerWidth, height: subtitleH + 2)
-        scrollView.frame = NSRect(x: padding, y: scrollTop, width: innerWidth, height: scrollHeight)
-        errorLabel.frame = NSRect(x: padding, y: errorTop, width: innerWidth, height: 18)
-        addButton.frame = NSRect(x: padding, y: buttonsTop, width: 88, height: 30)
-        saveButton.frame = NSRect(x: padding + innerWidth - 84, y: buttonsTop, width: 84, height: 30)
-        cancelButton.frame = NSRect(x: saveButton.frame.minX - 8 - 68, y: buttonsTop, width: 68, height: 30)
-
-        let size = NSSize(width: width, height: totalHeight)
-        panel.setContentSize(size)
-        form.frame = NSRect(origin: .zero, size: size)
+        layoutContent(keepTop: false)
         reloadList()
+    }
+
+    private func layoutContent(keepTop: Bool) {
+        let sheetWidth = self.width
+        let innerWidth = sheetWidth - padding * 2
+        headingLabel.font = Typography.sheetTitle
+        subtitleLabel.font = Typography.sheetHint
+        errorLabel.font = Typography.sheetHint
+        let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(Typography.sheetTitle)) + 2)
+        let subtitleH = SheetStyle.wrappedHeight(subtitleLabel.stringValue, font: Typography.sheetHint, width: innerWidth)
+        let headingTop = Typography.spacing(20)
+        let subtitleTop = headingTop + headingHeight + Typography.spacing(4)
+        let scrollTop = subtitleTop + subtitleH + 2 + Typography.spacing(12)
+        let errorText = errorLabel.stringValue
+        let errorHeight = max(
+            SheetStyle.hintLineHeight,
+            errorText.isEmpty ? 0 : SheetStyle.wrappedHeight(errorText, font: Typography.sheetHint, width: innerWidth) + 2
+        )
+        let buttonHeight = max(
+            SheetStyle.buttonHeight,
+            addButton.intrinsicContentSize.height,
+            saveButton.intrinsicContentSize.height,
+            cancelButton.intrinsicContentSize.height
+        )
+        let maxPanelHeight = max(320, (NSScreen.main?.visibleFrame.height ?? 900) - Typography.spacing(32))
+        let fixedBelowScroll = Typography.spacing(6) + errorHeight + Typography.spacing(8) + buttonHeight + Typography.spacing(20)
+        let effectiveScrollHeight = max(100, min(scrollHeight, maxPanelHeight - scrollTop - fixedBelowScroll))
+        let errorTop = scrollTop + effectiveScrollHeight + Typography.spacing(6)
+        let buttonsTop = errorTop + errorHeight + Typography.spacing(8)
+        let totalHeight = buttonsTop + buttonHeight + Typography.spacing(20)
+
+        headingLabel.frame = NSRect(x: padding, y: headingTop, width: innerWidth, height: headingHeight)
+        subtitleLabel.frame = NSRect(x: padding, y: subtitleTop, width: innerWidth, height: subtitleH + 2)
+        scrollView.frame = NSRect(x: padding, y: scrollTop, width: innerWidth, height: effectiveScrollHeight)
+        errorLabel.frame = NSRect(x: padding, y: errorTop, width: innerWidth, height: errorHeight)
+        let addWidth = min(innerWidth, max(Typography.spacing(88), addButton.intrinsicContentSize.width))
+        let saveWidth = max(Typography.spacing(84), saveButton.intrinsicContentSize.width)
+        let cancelWidth = max(Typography.spacing(68), cancelButton.intrinsicContentSize.width)
+        addButton.frame = NSRect(x: padding, y: buttonsTop, width: addWidth, height: buttonHeight)
+        saveButton.frame = NSRect(x: padding + innerWidth - saveWidth, y: buttonsTop, width: saveWidth, height: buttonHeight)
+        cancelButton.frame = NSRect(
+            x: saveButton.frame.minX - Typography.spacing(8) - cancelWidth,
+            y: buttonsTop,
+            width: cancelWidth,
+            height: buttonHeight
+        )
+
+        let size = NSSize(width: sheetWidth, height: totalHeight)
+        if keepTop {
+            PlanSheet.resizeKeepingTop(panel, contentSize: size)
+        } else {
+            panel.setContentSize(size)
+        }
+        form.frame = NSRect(origin: .zero, size: size)
     }
 
     private func reloadList() {
@@ -609,6 +757,7 @@ final class CategoryManagerSheet: NSObject {
 
     private func showError(_ message: String) {
         errorLabel.stringValue = message
+        layoutContent(keepTop: true)
         NSSound.beep()
     }
 

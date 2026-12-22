@@ -160,6 +160,54 @@ final class GlobalTimerBarView: NSView {
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 
+    /// Height needed for two lines of scaled text plus button chrome.
+    static var preferredHeight: CGFloat {
+        let lineHeights = Typography.lineHeight(Typography.timerTitle)
+            + Typography.lineHeight(Typography.timerStatus)
+            + Typography.spacing(7)
+        let buttonHeight = PillButton.height(for: "完成")
+        return max(Typography.spacing(34), lineHeights, buttonHeight + Typography.spacing(8))
+    }
+
+    private var buttonHeight: CGFloat {
+        max(
+            PillButton.height(for: "暂停"),
+            PillButton.height(for: "完成"),
+            PillButton.height(for: "取消"),
+            PillButton.height(for: "重试")
+        )
+    }
+
+    private func visibleButtons() -> [NSButton] {
+        if !occurrence.isNil {
+            return [cancelButton, retryButton, completeButton, toggleButton].filter { !$0.isHidden }
+        }
+        return retryButton.isHidden ? [] : [retryButton]
+    }
+
+    private func buttonsTotalWidth() -> CGFloat {
+        let buttons = visibleButtons()
+        guard !buttons.isEmpty else { return 0 }
+        let widths = buttons.reduce(0) { $0 + ceil($1.intrinsicContentSize.width) }
+        return widths + Typography.spacing(4) * CGFloat(buttons.count - 1) + Typography.spacing(8)
+    }
+
+    private func textAreaWidth(forWidth width: CGFloat) -> CGFloat {
+        let right = max(Typography.spacing(40), width - Typography.spacing(8) - buttonsTotalWidth() - Typography.spacing(6))
+        return max(60, right - Typography.spacing(10) - Typography.spacing(4))
+    }
+
+    /// Height needed so the title and status wrap instead of being truncated
+    /// at large font scales or narrow card widths.
+    func requiredHeight(forWidth width: CGFloat) -> CGFloat {
+        let textWidth = textAreaWidth(forWidth: width)
+        let titleH = Draw.wrappedTextSize(titleText, font: Typography.timerTitle, width: textWidth).height
+        let statusH = Draw.wrappedTextSize(statusText, font: Typography.timerStatus, width: textWidth).height
+        let contentH = titleH + Typography.spacing(2) + statusH
+        let buttonsH = buttonHeight + Typography.spacing(8)
+        return max(Typography.spacing(34), contentH + Typography.spacing(8), buttonsH)
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         toggleButton.target = self
@@ -253,14 +301,20 @@ final class GlobalTimerBarView: NSView {
 
     override func layout() {
         super.layout()
-        let buttonHeight: CGFloat = 24
-        let y = ((bounds.height - buttonHeight) / 2).rounded()
-        let gap: CGFloat = 4
-        var right = bounds.width - 8
+        let height = min(buttonHeight, max(10, bounds.height - Typography.spacing(4)))
+        let y = ((bounds.height - height) / 2).rounded()
+        let gap = Typography.spacing(4)
+        let edge = Typography.spacing(8)
+        var right = bounds.width - edge
 
         func place(_ button: NSButton) {
             let width = ceil(button.intrinsicContentSize.width)
-            button.frame = NSRect(x: max(4, right - width), y: y, width: width, height: buttonHeight)
+            button.frame = NSRect(
+                x: max(Typography.spacing(4), right - width),
+                y: y,
+                width: width,
+                height: height
+            )
             right = button.frame.minX - gap
         }
 
@@ -275,24 +329,27 @@ final class GlobalTimerBarView: NSView {
     }
 
     private var textRight: CGFloat {
-        var right = bounds.width - 8
+        let gap = Typography.spacing(6)
+        var right = bounds.width - Typography.spacing(8)
         if !occurrence.isNil {
-            if !cancelButton.isHidden { right = cancelButton.frame.minX - 6 }
-            if !retryButton.isHidden { right = retryButton.frame.minX - 6 }
-            if !completeButton.isHidden { right = completeButton.frame.minX - 6 }
-            if !toggleButton.isHidden { right = toggleButton.frame.minX - 6 }
+            if !cancelButton.isHidden { right = cancelButton.frame.minX - gap }
+            if !retryButton.isHidden { right = retryButton.frame.minX - gap }
+            if !completeButton.isHidden { right = completeButton.frame.minX - gap }
+            if !toggleButton.isHidden { right = toggleButton.frame.minX - gap }
         } else if !retryButton.isHidden {
-            right = retryButton.frame.minX - 6
+            right = retryButton.frame.minX - gap
         }
         return right
     }
 
     private func drawLine(_ text: String, rect: NSRect, font: NSFont, color: NSColor) {
         let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingTail
+        style.lineBreakMode = .byWordWrapping
+        style.lineSpacing = Typography.spacing(1)
         (text as NSString).draw(
-            in: rect,
-            withAttributes: [
+            with: rect,
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [
                 .font: font,
                 .foregroundColor: color,
                 .paragraphStyle: style
@@ -302,16 +359,22 @@ final class GlobalTimerBarView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let card = bounds.insetBy(dx: 0.5, dy: 0.5)
-        Draw.fillRoundedRect(card, radius: 9, color: Palette.surface)
+        Draw.fillRoundedRect(card, radius: Typography.spacing(9), color: Palette.surface)
         let border = hasSaveError
             ? Palette.danger.withAlphaComponent(0.55)
             : Palette.accent.withAlphaComponent(0.28)
-        Draw.strokeRoundedRect(card, radius: 8.5, color: border, lineWidth: 1)
+        Draw.strokeRoundedRect(card, radius: Typography.spacing(8.5), color: border, lineWidth: 1)
 
         let right = max(40, textRight)
-        let width = max(0, right - 10)
-        let titleFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        let statusFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        let left = Typography.spacing(10)
+        let width = max(0, right - left - Typography.spacing(4))
+        let titleFont = Typography.timerTitle
+        let statusFont = Typography.timerStatus
+        let lineGap = Typography.spacing(2)
+        let titleHeight = Draw.wrappedTextSize(titleText, font: titleFont, width: max(20, width)).height
+        let statusHeight = Draw.wrappedTextSize(statusText, font: statusFont, width: max(20, width)).height
+        let contentHeight = titleHeight + lineGap + statusHeight
+        let top = max(Typography.spacing(3), ((bounds.height - contentHeight) / 2).rounded())
         let statusColor: NSColor
         if status?.isOvertime == true || hasSaveError {
             statusColor = Palette.danger
@@ -322,13 +385,13 @@ final class GlobalTimerBarView: NSView {
         }
         drawLine(
             titleText,
-            rect: NSRect(x: 10, y: 3, width: width, height: 15),
+            rect: NSRect(x: left, y: top, width: width, height: titleHeight + 1),
             font: titleFont,
             color: hasSaveError ? Palette.danger : Palette.ink
         )
         drawLine(
             statusText,
-            rect: NSRect(x: 10, y: 18, width: width, height: 14),
+            rect: NSRect(x: left, y: top + titleHeight + lineGap, width: width, height: statusHeight + 1),
             font: statusFont,
             color: statusColor
         )
@@ -355,12 +418,26 @@ private extension Optional {
 
 /// Shows every immutable timer execution saved for an occurrence, newest
 /// first. Older single-record files are already migrated into `executions`,
-/// so both formats render the same history here.
+/// so both formats render the same history here. Width, row heights and
+/// panel height are all measured from the live font scale; long values wrap
+/// and the record list scrolls when space is tight.
 final class TaskExecutionDetailSheet: NSObject {
+    private struct DetailRowLayout {
+        let name: String
+        let value: String
+        let labelRect: NSRect
+        let valueRect: NSRect
+    }
+
+    private struct RecordLayout {
+        let heading: String
+        let headingRect: NSRect
+        let rows: [DetailRowLayout]
+    }
+
     private let occurrence: WeeklyTaskOccurrence
     private let executions: [WeeklyTaskExecution]
     private let calendar: Calendar
-    private let width: CGFloat = 440
     private let panel = PlanSheetWindow(contentSize: NSSize(width: 440, height: 390))
     private let form = SheetFormView()
     private let scrollView = NSScrollView()
@@ -368,14 +445,10 @@ final class TaskExecutionDetailSheet: NSObject {
 
     private let headingLabel = SheetStyle.heading("执行记录")
     private let titleLabel = SheetStyle.wrappingLabel("", color: Palette.ink)
-    private let summaryFont = NSFont.systemFont(ofSize: 11.5)
-    private let summaryLabel = SheetStyle.wrappingLabel(
-        "",
-        font: NSFont.systemFont(ofSize: 11.5),
-        color: Palette.inkSecondary
-    )
+    private let summaryLabel = SheetStyle.wrappingLabel("", color: Palette.inkSecondary)
     private let closeButton = PillButton(title: "关闭", prominent: true)
-    private let padding = PlanSheet.horizontalPadding
+
+    private var padding: CGFloat { PlanSheet.horizontalPadding }
 
     private init(
         occurrence: WeeklyTaskOccurrence,
@@ -420,47 +493,118 @@ final class TaskExecutionDetailSheet: NSObject {
     }
 
     private func prepareUI() {
+        let width = PlanSheet.preferredWidth(440)
         let innerWidth = width - padding * 2
-        headingLabel.frame = NSRect(x: padding, y: 20, width: innerWidth, height: 22)
+
+        let headingFont = Typography.sheetTitle
+        let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(headingFont)) + 2)
+        headingLabel.font = headingFont
+        headingLabel.frame = NSRect(x: padding, y: Typography.spacing(20), width: innerWidth, height: headingHeight)
         form.addSubview(headingLabel)
 
+        let titleFont = Typography.detailTitle
         titleLabel.stringValue = occurrence.title
-        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        let titleFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        titleLabel.font = titleFont
         let titleH = SheetStyle.wrappedHeight(occurrence.title, font: titleFont, width: innerWidth)
-        titleLabel.frame = NSRect(x: padding, y: 47, width: innerWidth, height: titleH + 2)
+        var y = headingLabel.frame.maxY + Typography.spacing(4)
+        titleLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: titleH + 2)
         form.addSubview(titleLabel)
+        y += titleH + 2 + Typography.spacing(8)
 
-        var headerBottom = 50 + titleH + 8
         if let summary = WeeklyTimerPresentation.executionHistorySummary(for: occurrence) {
+            let summaryFont = Typography.detailSummary
+            summaryLabel.font = summaryFont
             summaryLabel.stringValue = summary
-            let summaryH = SheetStyle.wrappedHeight(
-                summary,
-                font: summaryFont,
-                width: innerWidth
-            )
-            summaryLabel.frame = NSRect(
-                x: padding,
-                y: headerBottom,
-                width: innerWidth,
-                height: summaryH + 2
-            )
+            let summaryH = SheetStyle.wrappedHeight(summary, font: summaryFont, width: innerWidth)
+            summaryLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: summaryH + 2)
             form.addSubview(summaryLabel)
-            headerBottom += summaryH + 8
+            y += summaryH + 2 + Typography.spacing(8)
         }
+        let scrollTop = y
 
-        let recordGap: CGFloat = 14
-        let headingHeight: CGFloat = 20
-        let rowHeight: CGFloat = 28
-        let rowsPerRecord = 8
-        let recordHeight = headingHeight + 6 + CGFloat(rowsPerRecord) * rowHeight
-        let contentHeight = CGFloat(executions.count) * recordHeight
-            + CGFloat(max(0, executions.count - 1)) * recordGap
-        let scrollTop = headerBottom
-        let bottomReserve: CGFloat = 64
+        // Close button metrics (reserved below the scroll area).
+        let closeSize = closeButton.intrinsicContentSize
+        let closeWidth = max(closeSize.width, Typography.spacing(68))
+        let closeHeight = max(closeSize.height, Typography.spacing(30))
+        let bottomReserve = closeHeight + Typography.spacing(34)
+
+        let documentWidth = max(120, width - Typography.spacing(8))
+        let contentInnerWidth = max(80, documentWidth - padding * 2)
+        let ordered = Array(executions.reversed())
+
+        let headingFontRecord = Typography.detailHeading
+        let labelFont = Typography.sheetLabel
+        let valueFont = Typography.detailRow
+        let labelLineHeight = ceil(Typography.lineHeight(labelFont))
+        let valueLineHeight = ceil(Typography.lineHeight(valueFont))
+
+        let sampleLabels = [
+            "计划开始时间", "预计时长", "实际开始时间", "实际完成时间",
+            "累计暂停", "实际有效执行", "时长差值", "完成情况"
+        ]
+        let labelWidth = ceil(sampleLabels.map { Draw.textSize($0, font: labelFont).width }.max() ?? 70)
+            + Typography.spacing(10)
+        let valueWidth = max(60, contentInnerWidth - labelWidth)
+
+        var recordLayouts: [RecordLayout] = []
+        var contentY: CGFloat = Typography.spacing(2)
+        for (offset, execution) in ordered.enumerated() {
+            let ordinal = executions.count - offset
+            let headingText = executions.count == 1
+                ? "本次执行 · \(WeeklyTimerPresentation.detailStatusText(execution))"
+                : "第 \(ordinal) 次计时 · \(WeeklyTimerPresentation.detailStatusText(execution))"
+            let headingH = max(
+                ceil(Typography.lineHeight(headingFontRecord)) + 2,
+                SheetStyle.wrappedHeight(headingText, font: headingFontRecord, width: contentInnerWidth)
+            )
+            let headingRect = NSRect(x: padding, y: contentY, width: contentInnerWidth, height: headingH + 2)
+            contentY += headingH + Typography.spacing(6)
+
+            let plannedStart = PlanTime.display(
+                startMinute: execution.plannedStartMinute,
+                timeLabel: nil
+            )
+            let rows: [(String, String)] = [
+                ("计划开始时间", plannedStart),
+                ("预计时长", WeeklyTimerFormat.durationText(minutes: execution.plannedDurationMinutes)),
+                ("实际开始时间", WeeklyTimerFormat.fullTimestamp(execution.actualStartedAt, calendar: calendar)),
+                ("实际完成时间", WeeklyTimerFormat.fullTimestamp(execution.actualCompletedAt, calendar: calendar)),
+                ("累计暂停", WeeklyTimerFormat.durationText(seconds: execution.pausedSeconds)),
+                ("实际有效执行", "\(WeeklyTimerFormat.durationText(seconds: execution.effectiveSeconds))（\(execution.effectiveMinutes) 分钟）"),
+                ("时长差值", WeeklyTimerPresentation.detailDifferenceText(execution)),
+                ("完成情况", WeeklyTimerPresentation.detailStatusText(execution))
+            ]
+            var rowLayouts: [DetailRowLayout] = []
+            for (name, value) in rows {
+                let valueH = max(
+                    valueLineHeight,
+                    SheetStyle.wrappedHeight(value, font: valueFont, width: valueWidth)
+                )
+                let rowH = max(labelLineHeight, valueH) + Typography.spacing(10)
+                let labelRect = NSRect(
+                    x: padding,
+                    y: contentY + Typography.spacing(2),
+                    width: max(40, labelWidth - Typography.spacing(6)),
+                    height: labelLineHeight + 2
+                )
+                let valueRect = NSRect(
+                    x: padding + labelWidth,
+                    y: contentY + Typography.spacing(1),
+                    width: valueWidth,
+                    height: valueH + 2
+                )
+                rowLayouts.append(DetailRowLayout(name: name, value: value, labelRect: labelRect, valueRect: valueRect))
+                contentY += rowH
+            }
+            recordLayouts.append(RecordLayout(heading: headingText, headingRect: headingRect, rows: rowLayouts))
+            contentY += Typography.spacing(14)
+        }
+        let contentHeight = max(contentY, 1)
+
+        let maxAllowedHeight = max(330, (NSScreen.main?.visibleFrame.height ?? 900) - Typography.spacing(32))
         let desiredHeight = scrollTop + contentHeight + bottomReserve
-        let panelHeight = min(640, max(330, desiredHeight))
-        let scrollHeight = max(100, panelHeight - scrollTop - bottomReserve)
+        let panelHeight = min(maxAllowedHeight, max(Typography.spacing(330), desiredHeight))
+        let scrollHeight = max(80, panelHeight - scrollTop - bottomReserve)
 
         scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: scrollHeight)
         scrollView.drawsBackground = false
@@ -472,73 +616,43 @@ final class TaskExecutionDetailSheet: NSObject {
         scrollView.horizontalScrollElasticity = .none
         scrollView.verticalScrollElasticity = .automatic
 
-        let documentWidth = width - 8
-        scrollDocument.frame = NSRect(x: 0, y: 0, width: documentWidth, height: max(contentHeight, 1))
+        scrollDocument.frame = NSRect(x: 0, y: 0, width: documentWidth, height: contentHeight)
         scrollView.documentView = scrollDocument
         form.addSubview(scrollView)
 
-        let contentInnerWidth = documentWidth - padding * 2
-        var y: CGFloat = 2
-        let ordered = Array(executions.reversed())
-        for (offset, execution) in ordered.enumerated() {
-            let ordinal = executions.count - offset
-            let headingText = executions.count == 1
-                ? "本次执行 · \(WeeklyTimerPresentation.detailStatusText(execution))"
-                : "第 \(ordinal) 次计时 · \(WeeklyTimerPresentation.detailStatusText(execution))"
+        let recordHeadingFont = Typography.detailHeading
+        for layout in recordLayouts {
             let recordHeading = SheetStyle.label(
-                headingText,
-                font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                layout.heading,
+                font: recordHeadingFont,
                 color: Palette.accent
             )
-            recordHeading.frame = NSRect(x: padding, y: y, width: contentInnerWidth, height: 18)
+            recordHeading.lineBreakMode = .byWordWrapping
+            recordHeading.maximumNumberOfLines = 0
+            recordHeading.frame = layout.headingRect
             scrollDocument.addSubview(recordHeading)
-            y += headingHeight + 6
 
-            let plannedStart = PlanTime.display(
-                startMinute: execution.plannedStartMinute,
-                timeLabel: nil
-            )
-            let rows: [(String, String)] = [
-                ("计划开始时间", plannedStart),
-                ("预计时长", WeeklyTimerFormat.durationText(minutes: execution.plannedDurationMinutes)),
-                ("实际开始时间", WeeklyTimerFormat.fullTimestamp(execution.actualStartedAt, calendar: calendar)),
-                ("实际完成时间", WeeklyTimerFormat.fullTimestamp(execution.actualCompletedAt, calendar: calendar)),
-                ("累计暂停时长", WeeklyTimerFormat.durationText(seconds: execution.pausedSeconds)),
-                ("实际有效执行", "\(WeeklyTimerFormat.durationText(seconds: execution.effectiveSeconds))（\(execution.effectiveMinutes) 分钟）"),
-                ("时长差值", WeeklyTimerPresentation.detailDifferenceText(execution)),
-                ("完成情况", WeeklyTimerPresentation.detailStatusText(execution))
-            ]
-            let labelWidth: CGFloat = 104
-            for (name, value) in rows {
-                let nameLabel = SheetStyle.label(name, color: Palette.inkSecondary)
-                nameLabel.frame = NSRect(x: padding, y: y + 5, width: labelWidth, height: 16)
+            for row in layout.rows {
+                let nameLabel = SheetStyle.label(row.name, font: labelFont, color: Palette.inkSecondary)
+                nameLabel.frame = row.labelRect
                 scrollDocument.addSubview(nameLabel)
-                let valueLabel = SheetStyle.label(
-                    value,
-                    font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
-                    color: Palette.ink
-                )
-                valueLabel.lineBreakMode = .byTruncatingTail
-                valueLabel.frame = NSRect(
-                    x: padding + labelWidth + 8,
-                    y: y + 5,
-                    width: max(40, contentInnerWidth - labelWidth - 8),
-                    height: 16
-                )
+
+                let valueLabel = SheetStyle.wrappingLabel(row.value, font: valueFont, color: Palette.ink)
+                valueLabel.lineBreakMode = .byWordWrapping
+                valueLabel.maximumNumberOfLines = 0
+                valueLabel.frame = row.valueRect
                 scrollDocument.addSubview(valueLabel)
-                y += rowHeight
             }
-            y += recordGap
         }
 
         closeButton.target = self
         closeButton.action = #selector(closePressed)
         closeButton.keyEquivalent = "\u{1b}"
         closeButton.frame = NSRect(
-            x: padding + innerWidth - 68,
-            y: panelHeight - 20 - 30,
-            width: 68,
-            height: 30
+            x: padding + innerWidth - closeWidth,
+            y: panelHeight - Typography.spacing(16) - closeHeight,
+            width: closeWidth,
+            height: closeHeight
         )
         form.addSubview(closeButton)
 

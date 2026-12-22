@@ -44,8 +44,17 @@ final class SheetFormView: NSView {
 }
 
 enum PlanSheet {
-    static let width: CGFloat = 410
-    static let horizontalPadding: CGFloat = 22
+    /// Preferred sheet width grows with the font scale and is capped to the
+    /// current display's visible width with a small margin.
+    static func preferredWidth(_ base: CGFloat) -> CGFloat {
+        let scale = CGFloat(FontScale.clamped(Double(Typography.scale)))
+        let screenWidth = NSScreen.main?.visibleFrame.width ?? 1440
+        let available = max(240, screenWidth - Typography.spacing(32))
+        return min(max(base, ceil(base * scale)), available)
+    }
+
+    static var width: CGFloat { preferredWidth(410) }
+    static var horizontalPadding: CGFloat { Typography.spacing(22) }
 
     static func present(_ panel: NSPanel, parentWindow: NSWindow?, focus: NSView?) {
         let size = panel.frame.size
@@ -124,6 +133,29 @@ enum SheetStyle {
 
     static let defaultStartMinute = 9 * 60
 
+    static var fieldHeight: CGFloat {
+        max(Typography.spacing(26), ceil(Typography.lineHeight(Typography.editorField)) + Typography.spacing(8))
+    }
+
+    static var buttonHeight: CGFloat {
+        max(Typography.spacing(30), PillButton.height(for: "保存"))
+    }
+
+    static var labelLineHeight: CGFloat {
+        ceil(Typography.lineHeight(Typography.sheetLabel)) + 1
+    }
+
+    static var hintLineHeight: CGFloat {
+        ceil(Typography.lineHeight(Typography.sheetHint)) + 1
+    }
+
+    static func labelColumnWidth(_ labels: [String]) -> CGFloat {
+        let widest = labels
+            .map { Draw.textSize($0, font: Typography.sheetLabel).width }
+            .max() ?? 40
+        return max(Typography.spacing(58), ceil(widest) + Typography.spacing(10))
+    }
+
     static func configureTimePicker(_ picker: NSDatePicker, calendar: Calendar) {
         picker.datePickerStyle = .textFieldAndStepper
         picker.datePickerMode = .single
@@ -131,7 +163,7 @@ enum SheetStyle {
         picker.locale = Locale(identifier: "en_GB")
         picker.calendar = calendar
         picker.timeZone = calendar.timeZone
-        picker.font = NSFont.systemFont(ofSize: 13)
+        picker.font = Typography.editorField
         picker.appearance = NSAppearance(named: .aqua)
         picker.toolTip = "点击时、分或用上下箭头选择开始时间（24 小时制）"
         picker.dateValue = timeDate(minute: defaultStartMinute, calendar: calendar)
@@ -158,7 +190,7 @@ enum SheetStyle {
         let field = InputTextField(frame: .zero)
         field.stringValue = initial
         field.placeholderString = placeholder
-        field.font = NSFont.systemFont(ofSize: 13)
+        field.font = Typography.editorField
         field.textColor = Palette.ink
         field.isBezeled = true
         field.bezelStyle = .roundedBezel
@@ -195,7 +227,7 @@ enum SheetStyle {
         let button = NSButton(title: title, target: target, action: action)
         button.setButtonType(.pushOnPushOff)
         button.bezelStyle = .rounded
-        button.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        button.font = Typography.weekdayToggle
         button.toolTip = tooltip
         button.setAccessibilityLabel(tooltip)
         return button
@@ -203,7 +235,12 @@ enum SheetStyle {
 
     static func columnLabel(_ text: String, x: CGFloat, rowY: CGFloat) -> NSTextField {
         let label = label(text)
-        label.frame = NSRect(x: x, y: rowY + 7, width: 58, height: 16)
+        label.frame = NSRect(
+            x: x,
+            y: rowY + max(0, (fieldHeight - labelLineHeight) / 2),
+            width: labelColumnWidth([text]),
+            height: labelLineHeight
+        )
         return label
     }
 }
@@ -363,7 +400,7 @@ final class TaskEditorSheet: NSObject {
 
         categoryPopup.removeAllItems()
         categoryPopup.addItems(withTitles: store.categories.map(\.name))
-        categoryPopup.font = NSFont.systemFont(ofSize: 13)
+        categoryPopup.font = Typography.editorPopup
         categoryPopup.controlSize = .regular
         categoryPopup.target = self
         categoryPopup.action = #selector(categoryChanged)
@@ -380,16 +417,18 @@ final class TaskEditorSheet: NSObject {
         }
         weekdayButtons.forEach { form.addSubview($0) }
 
+        kindControl.font = Typography.editorField
         kindControl.target = self
         kindControl.action = #selector(kindChanged)
         kindControl.selectedSegment = 0
+        scopeControl.font = Typography.editorField
         scopeControl.target = self
         scopeControl.action = #selector(scopeChanged)
         scopeControl.selectedSegment = 0
 
         fixedCheckbox.target = self
         fixedCheckbox.action = #selector(fixedTimeChanged)
-        fixedCheckbox.font = NSFont.systemFont(ofSize: 12.5)
+        fixedCheckbox.font = Typography.editorCheckbox
         SheetStyle.configureTimePicker(timePicker, calendar: calendar)
         timeLabelField.toolTip = "不固定开始时间时可写 睡前、上午等；留空显示「随时」"
         timeLabelField.placeholderString = "如 睡前（留空=随时）"
@@ -542,110 +581,252 @@ final class TaskEditorSheet: NSObject {
     private func layoutContent(initial: Bool) -> CGFloat {
         let width = PlanSheet.width
         let innerWidth = width - padding * 2
-        let controlX = padding + 62
-        let controlWidth = innerWidth - 62
-        var y: CGFloat = 20
+        let labelLineHeight = SheetStyle.labelLineHeight
+        let hintLineHeight = SheetStyle.hintLineHeight
+        let fieldHeight = SheetStyle.fieldHeight
+        let rowGap = Typography.spacing(12)
 
-        headingLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 22)
-        y += 26
-        contextLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 15)
-        y += 15 + 12
+        let allLabels: [String]
+        switch mode {
+        case .add:
+            allLabels = ["标题", "分类", "类型", "重复星期", "开始时间", "预计时长"]
+        case .edit:
+            allLabels = ["标题", "分类", "范围", "开始时间", "预计时长", "实际时长"]
+        }
+        let labelWidth = SheetStyle.labelColumnWidth(allLabels)
+        let controlX = padding + labelWidth
+        let controlWidth = max(80, innerWidth - labelWidth)
+        var y: CGFloat = Typography.spacing(20)
 
-        func placeRow(_ label: NSTextField, _ control: NSView, height: CGFloat = 30, gap: CGFloat = 8) {
-            label.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-            control.frame = NSRect(x: controlX, y: y, width: controlWidth, height: 26)
-            y += height + gap
+        let headingFont = Typography.sheetTitle
+        headingLabel.font = headingFont
+        let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(headingFont)) + 2)
+        headingLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: headingHeight)
+        y += headingHeight + Typography.spacing(4)
+
+        let contextFont = Typography.sheetHint
+        contextLabel.font = contextFont
+        let contextHeight = max(hintLineHeight, ceil(Typography.lineHeight(contextFont)) + 2)
+        contextLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: contextHeight)
+        y += contextHeight + Typography.spacing(12)
+
+        func placeRow(_ label: NSTextField, _ control: NSView, height: CGFloat? = nil) {
+            let rowControlHeight = height ?? fieldHeight
+            label.font = Typography.sheetLabel
+            label.frame = NSRect(
+                x: padding,
+                y: y + max(0, (rowControlHeight - labelLineHeight) / 2),
+                width: max(30, labelWidth - Typography.spacing(8)),
+                height: labelLineHeight
+            )
+            control.frame = NSRect(x: controlX, y: y, width: controlWidth, height: rowControlHeight)
+            y += rowControlHeight + rowGap
         }
 
         // Title
         placeRow(titleRowLabel, titleField)
 
         // Category
-        placeRow(categoryRowLabel, categoryPopup)
+        placeRow(categoryRowLabel, categoryPopup, height: max(fieldHeight, SheetStyle.fieldHeight))
 
         if case .add = mode {
             placeRow(typeRowLabel, kindControl)
             if isAddingRecurring {
-                weekdayLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 16)
-                y += 18
-                let gap: CGFloat = 4
-                let buttonWidth = (innerWidth - gap * 6) / 7
+                weekdayLabel.font = Typography.sheetLabel
+                weekdayLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: labelLineHeight + 1)
+                y += labelLineHeight + Typography.spacing(3)
+                let gap = Typography.spacing(4)
+                let buttonWidth = max(24, (innerWidth - gap * 6) / 7)
+                let buttonHeight = max(
+                    fieldHeight,
+                    ceil(Typography.lineHeight(Typography.weekdayToggle)) + Typography.spacing(12)
+                )
                 for (index, button) in weekdayButtons.enumerated() {
+                    button.font = Typography.weekdayToggle
                     button.frame = NSRect(
                         x: padding + CGFloat(index) * (buttonWidth + gap),
                         y: y,
                         width: buttonWidth,
-                        height: 26
+                        height: buttonHeight
                     )
                 }
-                y += 26 + 5
+                y += buttonHeight + Typography.spacing(6)
+                weekdayNote.font = Typography.sheetHint
                 let noteH = SheetStyle.wrappedHeight(weekdayNote.stringValue, width: innerWidth)
                 weekdayNote.frame = NSRect(x: padding, y: y, width: innerWidth, height: noteH + 2)
-                y += noteH + 8
+                y += noteH + 2 + rowGap
             } else {
+                typeNote.font = Typography.sheetHint
                 let noteH = SheetStyle.wrappedHeight(typeNote.stringValue, width: innerWidth)
-                typeNote.frame = NSRect(x: padding, y: y - 2, width: innerWidth, height: noteH + 2)
-                y += noteH + 6
+                typeNote.frame = NSRect(x: padding, y: max(0, y - Typography.spacing(4)), width: innerWidth, height: noteH + 2)
+                y += noteH + 2 + rowGap
             }
         } else {
             if occurrenceTemplateExists {
                 placeRow(scopeRowLabel, scopeControl)
-                // Scope note sits directly under the full-width segmented control.
-                scopeControl.frame = NSRect(x: controlX, y: scopeControl.frame.minY, width: controlWidth, height: 24)
             }
+            typeNote.font = Typography.sheetHint
             let noteH = SheetStyle.wrappedHeight(typeNote.stringValue, width: innerWidth)
-            typeNote.frame = NSRect(x: padding, y: y - 2, width: innerWidth, height: noteH + 2)
-            y += noteH + 8
+            typeNote.frame = NSRect(x: padding, y: max(0, y - Typography.spacing(4)), width: innerWidth, height: noteH + 2)
+            y += noteH + 2 + rowGap
         }
 
-        // Start time
-        startRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-        fixedCheckbox.frame = NSRect(x: controlX, y: y + 2, width: 82, height: 22)
-        timePicker.frame = NSRect(x: controlX + 84, y: y, width: 72, height: 26)
-        timeLabelField.frame = NSRect(
-            x: controlX + 84 + 72 + 4,
-            y: y,
-            width: controlWidth - 84 - 72 - 4,
-            height: 26
+        // Start time: checkbox, time picker and optional label field. If the
+        // row is too narrow the label field wraps below instead of clipping.
+        startRowLabel.font = Typography.sheetLabel
+        startRowLabel.frame = NSRect(
+            x: padding,
+            y: y + max(0, (fieldHeight - labelLineHeight) / 2),
+            width: max(30, labelWidth - Typography.spacing(8)),
+            height: labelLineHeight
         )
-        y += 30 + 8
+        let checkboxFont = Typography.editorCheckbox
+        fixedCheckbox.font = checkboxFont
+        let checkboxTextWidth = Draw.textSize("固定时间", font: checkboxFont).width
+        let checkboxWidth = max(Typography.spacing(82), ceil(checkboxTextWidth) + Typography.spacing(28))
+        let checkboxHeight = max(ceil(Typography.lineHeight(checkboxFont)), Typography.spacing(22))
+        fixedCheckbox.frame = NSRect(
+            x: controlX,
+            y: y + (fieldHeight - checkboxHeight) / 2,
+            width: checkboxWidth,
+            height: checkboxHeight
+        )
+        let pickerWidth = max(
+            Typography.spacing(72),
+            ceil(timePicker.intrinsicContentSize.width) + Typography.spacing(6)
+        )
+        timePicker.frame = NSRect(
+            x: controlX + checkboxWidth + Typography.spacing(2),
+            y: y,
+            width: pickerWidth,
+            height: fieldHeight
+        )
+        let timeLabelX = timePicker.frame.maxX + Typography.spacing(4)
+        let timeLabelWidth = controlX + controlWidth - timeLabelX
+        if timeLabelWidth >= Typography.spacing(70) {
+            timeLabelField.frame = NSRect(x: timeLabelX, y: y, width: timeLabelWidth, height: fieldHeight)
+            y += fieldHeight + rowGap
+        } else {
+            y += fieldHeight + Typography.spacing(4)
+            timeLabelField.frame = NSRect(x: controlX, y: y, width: controlWidth, height: fieldHeight)
+            y += fieldHeight + rowGap
+        }
 
         // Duration
-        durationRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-        durationField.frame = NSRect(x: controlX, y: y, width: 64, height: 26)
-        let suffixSize = Draw.textSize(durationSuffix.stringValue, font: Typography.sheetHint)
-        durationSuffix.frame = NSRect(
-            x: controlX + 70,
-            y: y + (26 - suffixSize.height) / 2,
-            width: controlWidth - 70,
-            height: suffixSize.height + 1
+        durationRowLabel.font = Typography.sheetLabel
+        durationRowLabel.frame = NSRect(
+            x: padding,
+            y: y + max(0, (fieldHeight - labelLineHeight) / 2),
+            width: max(30, labelWidth - Typography.spacing(8)),
+            height: labelLineHeight
         )
-        y += 30 + 8
+        durationField.font = Typography.editorField
+        let durationWidth = min(
+            controlWidth,
+            max(
+                Typography.spacing(64),
+                ceil(Draw.textSize("1440", font: Typography.editorField).width) + Typography.spacing(20)
+            )
+        )
+        durationField.frame = NSRect(x: controlX, y: y, width: durationWidth, height: fieldHeight)
+        durationSuffix.font = Typography.sheetHint
+        let durationSuffixX = durationField.frame.maxX + Typography.spacing(6)
+        let durationSuffixWidth = controlX + controlWidth - durationSuffixX
+        if durationSuffixWidth >= Typography.spacing(60) {
+            let size = Draw.wrappedTextSize(
+                durationSuffix.stringValue,
+                font: Typography.sheetHint,
+                width: durationSuffixWidth
+            )
+            durationSuffix.frame = NSRect(
+                x: durationSuffixX,
+                y: y + (fieldHeight - size.height) / 2,
+                width: durationSuffixWidth,
+                height: size.height + 1
+            )
+            y += fieldHeight + rowGap
+        } else {
+            y += fieldHeight + Typography.spacing(4)
+            let size = Draw.wrappedTextSize(
+                durationSuffix.stringValue,
+                font: Typography.sheetHint,
+                width: controlWidth
+            )
+            durationSuffix.frame = NSRect(x: controlX, y: y, width: controlWidth, height: size.height + 2)
+            y += size.height + 2 + rowGap
+        }
 
         // Actual time (edit only)
         if case .edit = mode {
-            actualRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-            actualField.frame = NSRect(x: controlX, y: y, width: 64, height: 26)
-            let actualSuffixSize = Draw.textSize(actualSuffix.stringValue, font: Typography.sheetHint)
-            actualSuffix.frame = NSRect(
-                x: controlX + 70,
-                y: y + (26 - actualSuffixSize.height) / 2,
-                width: controlWidth - 70,
-                height: actualSuffixSize.height + 1
+            actualRowLabel.font = Typography.sheetLabel
+            actualRowLabel.frame = NSRect(
+                x: padding,
+                y: y + max(0, (fieldHeight - labelLineHeight) / 2),
+                width: max(30, labelWidth - Typography.spacing(8)),
+                height: labelLineHeight
             )
-            y += 30 + 4
+            actualField.font = Typography.editorField
+            let actualWidth = min(
+                controlWidth,
+                max(
+                    Typography.spacing(64),
+                    ceil(Draw.textSize("1440", font: Typography.editorField).width) + Typography.spacing(20)
+                )
+            )
+            actualField.frame = NSRect(x: controlX, y: y, width: actualWidth, height: fieldHeight)
+            actualSuffix.font = Typography.sheetHint
+            let actualSuffixX = actualField.frame.maxX + Typography.spacing(6)
+            let actualSuffixWidth = controlX + controlWidth - actualSuffixX
+            if actualSuffixWidth >= Typography.spacing(60) {
+                let size = Draw.wrappedTextSize(
+                    actualSuffix.stringValue,
+                    font: Typography.sheetHint,
+                    width: actualSuffixWidth
+                )
+                actualSuffix.frame = NSRect(
+                    x: actualSuffixX,
+                    y: y + (fieldHeight - size.height) / 2,
+                    width: actualSuffixWidth,
+                    height: size.height + 1
+                )
+                y += fieldHeight + Typography.spacing(6)
+            } else {
+                y += fieldHeight + Typography.spacing(4)
+                let size = Draw.wrappedTextSize(
+                    actualSuffix.stringValue,
+                    font: Typography.sheetHint,
+                    width: controlWidth
+                )
+                actualSuffix.frame = NSRect(x: controlX, y: y, width: controlWidth, height: size.height + 2)
+                y += size.height + 2 + Typography.spacing(6)
+            }
+            actualNote.font = Typography.sheetHint
             let actualNoteH = SheetStyle.wrappedHeight(actualNote.stringValue, width: innerWidth)
             actualNote.frame = NSRect(x: padding, y: y, width: innerWidth, height: actualNoteH + 2)
-            y += actualNoteH + 8
+            y += actualNoteH + 2 + rowGap
         }
 
         // Error line is always reserved so the sheet does not jump.
-        errorLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 16)
-        y += 16 + 6
+        errorLabel.font = Typography.sheetHint
+        let errorHeight = max(Typography.spacing(16), ceil(Typography.lineHeight(Typography.sheetHint)) + 2)
+        errorLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: errorHeight)
+        y += errorHeight + Typography.spacing(6)
 
-        saveButton.frame = NSRect(x: padding + innerWidth - 84, y: y, width: 84, height: 30)
-        cancelButton.frame = NSRect(x: saveButton.frame.minX - 8 - 68, y: y, width: 68, height: 30)
-        y += 30 + 20
+        let buttonHeight = max(
+            SheetStyle.buttonHeight,
+            saveButton.intrinsicContentSize.height,
+            cancelButton.intrinsicContentSize.height
+        )
+        let saveWidth = max(Typography.spacing(84), saveButton.intrinsicContentSize.width)
+        let cancelWidth = max(Typography.spacing(68), cancelButton.intrinsicContentSize.width)
+        saveButton.frame = NSRect(x: padding + innerWidth - saveWidth, y: y, width: saveWidth, height: buttonHeight)
+        cancelButton.frame = NSRect(
+            x: saveButton.frame.minX - Typography.spacing(8) - cancelWidth,
+            y: y,
+            width: cancelWidth,
+            height: buttonHeight
+        )
+        y += buttonHeight + Typography.spacing(20)
 
         layoutHeight = y
         let size = NSSize(width: width, height: layoutHeight)
@@ -921,7 +1102,7 @@ final class TemplateEditorSheet: NSObject {
 
         categoryPopup.removeAllItems()
         categoryPopup.addItems(withTitles: store.categories.map(\.name))
-        categoryPopup.font = NSFont.systemFont(ofSize: 13)
+        categoryPopup.font = Typography.editorPopup
 
         weekdayButtons = Weekday.allCases.map { day in
             let button = SheetStyle.weekdayToggle(
@@ -937,7 +1118,7 @@ final class TemplateEditorSheet: NSObject {
 
         fixedCheckbox.target = self
         fixedCheckbox.action = #selector(fixedTimeChanged)
-        fixedCheckbox.font = NSFont.systemFont(ofSize: 12.5)
+        fixedCheckbox.font = Typography.editorCheckbox
         timeLabelField.placeholderString = "如 睡前（留空=随时）"
         SheetStyle.configureTimePicker(timePicker, calendar: calendar)
         timeLabelField.toolTip = "不固定开始时间时可写 睡前、上午等；留空显示「随时」"
@@ -1004,66 +1185,166 @@ final class TemplateEditorSheet: NSObject {
     private func layoutContent() {
         let width = PlanSheet.width
         let innerWidth = width - padding * 2
-        let controlX = padding + 62
-        let controlWidth = innerWidth - 62
-        var y: CGFloat = 20
+        let labelLineHeight = SheetStyle.labelLineHeight
+        let fieldHeight = SheetStyle.fieldHeight
+        let rowGap = Typography.spacing(12)
+        let labelWidth = SheetStyle.labelColumnWidth(["标题", "分类", "重复星期", "开始时间", "预计时长"])
+        let controlX = padding + labelWidth
+        let controlWidth = max(80, innerWidth - labelWidth)
+        var y: CGFloat = Typography.spacing(20)
 
-        headingLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 22)
-        y += 26
+        headingLabel.font = Typography.sheetTitle
+        let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(Typography.sheetTitle)) + 2)
+        headingLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: headingHeight)
+        y += headingHeight + Typography.spacing(4)
+
+        contextLabel.font = Typography.sheetHint
         let contextH = SheetStyle.wrappedHeight(contextLabel.stringValue, width: innerWidth)
         contextLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: contextH + 2)
-        y += contextH + 12
+        y += contextH + 2 + Typography.spacing(12)
 
-        titleRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-        titleField.frame = NSRect(x: controlX, y: y, width: controlWidth, height: 26)
-        y += 30 + 8
+        func placeRow(_ label: NSTextField, _ control: NSView, height: CGFloat? = nil) {
+            let rowControlHeight = height ?? fieldHeight
+            label.font = Typography.sheetLabel
+            label.frame = NSRect(
+                x: padding,
+                y: y + max(0, (rowControlHeight - labelLineHeight) / 2),
+                width: max(30, labelWidth - Typography.spacing(8)),
+                height: labelLineHeight
+            )
+            control.frame = NSRect(x: controlX, y: y, width: controlWidth, height: rowControlHeight)
+            y += rowControlHeight + rowGap
+        }
 
-        categoryRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-        categoryPopup.frame = NSRect(x: controlX, y: y, width: controlWidth, height: 26)
-        y += 30 + 8
+        titleField.font = Typography.editorField
+        placeRow(titleRowLabel, titleField)
+        categoryPopup.font = Typography.editorPopup
+        placeRow(categoryRowLabel, categoryPopup)
 
-        weekdayLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 16)
-        y += 18
-        let gap: CGFloat = 4
-        let buttonWidth = (innerWidth - gap * 6) / 7
+        weekdayLabel.font = Typography.sheetLabel
+        weekdayLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: labelLineHeight + 1)
+        y += labelLineHeight + Typography.spacing(3)
+        let gap = Typography.spacing(4)
+        let buttonWidth = max(24, (innerWidth - gap * 6) / 7)
+        let weekdayButtonHeight = max(
+            fieldHeight,
+            ceil(Typography.lineHeight(Typography.weekdayToggle)) + Typography.spacing(12)
+        )
         for (index, button) in weekdayButtons.enumerated() {
+            button.font = Typography.weekdayToggle
             button.frame = NSRect(
                 x: padding + CGFloat(index) * (buttonWidth + gap),
                 y: y,
                 width: buttonWidth,
-                height: 26
+                height: weekdayButtonHeight
             )
         }
-        y += 26 + 10
+        y += weekdayButtonHeight + rowGap
 
-        startRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-        fixedCheckbox.frame = NSRect(x: controlX, y: y + 2, width: 82, height: 22)
-        timePicker.frame = NSRect(x: controlX + 84, y: y, width: 72, height: 26)
-        timeLabelField.frame = NSRect(
-            x: controlX + 84 + 72 + 4,
+        // Start time
+        startRowLabel.font = Typography.sheetLabel
+        startRowLabel.frame = NSRect(
+            x: padding,
+            y: y + max(0, (fieldHeight - labelLineHeight) / 2),
+            width: max(30, labelWidth - Typography.spacing(8)),
+            height: labelLineHeight
+        )
+        let checkboxFont = Typography.editorCheckbox
+        fixedCheckbox.font = checkboxFont
+        let checkboxTextWidth = Draw.textSize("固定时间", font: checkboxFont).width
+        let checkboxWidth = max(Typography.spacing(82), ceil(checkboxTextWidth) + Typography.spacing(28))
+        let checkboxHeight = max(ceil(Typography.lineHeight(checkboxFont)), Typography.spacing(22))
+        fixedCheckbox.frame = NSRect(
+            x: controlX,
+            y: y + (fieldHeight - checkboxHeight) / 2,
+            width: checkboxWidth,
+            height: checkboxHeight
+        )
+        let pickerWidth = max(
+            Typography.spacing(72),
+            ceil(timePicker.intrinsicContentSize.width) + Typography.spacing(6)
+        )
+        timePicker.frame = NSRect(
+            x: controlX + checkboxWidth + Typography.spacing(2),
             y: y,
-            width: controlWidth - 84 - 72 - 4,
-            height: 26
+            width: pickerWidth,
+            height: fieldHeight
         )
-        y += 30 + 8
+        let timeLabelX = timePicker.frame.maxX + Typography.spacing(4)
+        let timeLabelWidth = controlX + controlWidth - timeLabelX
+        if timeLabelWidth >= Typography.spacing(70) {
+            timeLabelField.frame = NSRect(x: timeLabelX, y: y, width: timeLabelWidth, height: fieldHeight)
+            y += fieldHeight + rowGap
+        } else {
+            y += fieldHeight + Typography.spacing(4)
+            timeLabelField.frame = NSRect(x: controlX, y: y, width: controlWidth, height: fieldHeight)
+            y += fieldHeight + rowGap
+        }
 
-        durationRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-        durationField.frame = NSRect(x: controlX, y: y, width: 64, height: 26)
-        let suffixSize = Draw.textSize(durationSuffix.stringValue, font: Typography.sheetHint)
-        durationSuffix.frame = NSRect(
-            x: controlX + 70,
-            y: y + (26 - suffixSize.height) / 2,
-            width: controlWidth - 70,
-            height: suffixSize.height + 1
+        // Duration
+        durationRowLabel.font = Typography.sheetLabel
+        durationRowLabel.frame = NSRect(
+            x: padding,
+            y: y + max(0, (fieldHeight - labelLineHeight) / 2),
+            width: max(30, labelWidth - Typography.spacing(8)),
+            height: labelLineHeight
         )
-        y += 30 + 8
+        durationField.font = Typography.editorField
+        let durationWidth = min(
+            controlWidth,
+            max(
+                Typography.spacing(64),
+                ceil(Draw.textSize("1440", font: Typography.editorField).width) + Typography.spacing(20)
+            )
+        )
+        durationField.frame = NSRect(x: controlX, y: y, width: durationWidth, height: fieldHeight)
+        durationSuffix.font = Typography.sheetHint
+        let suffixX = durationField.frame.maxX + Typography.spacing(6)
+        let suffixWidth = controlX + controlWidth - suffixX
+        if suffixWidth >= Typography.spacing(60) {
+            let size = Draw.wrappedTextSize(
+                durationSuffix.stringValue,
+                font: Typography.sheetHint,
+                width: suffixWidth
+            )
+            durationSuffix.frame = NSRect(
+                x: suffixX,
+                y: y + (fieldHeight - size.height) / 2,
+                width: suffixWidth,
+                height: size.height + 1
+            )
+            y += fieldHeight + rowGap
+        } else {
+            y += fieldHeight + Typography.spacing(4)
+            let size = Draw.wrappedTextSize(
+                durationSuffix.stringValue,
+                font: Typography.sheetHint,
+                width: controlWidth
+            )
+            durationSuffix.frame = NSRect(x: controlX, y: y, width: controlWidth, height: size.height + 2)
+            y += size.height + 2 + rowGap
+        }
 
-        errorLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: 16)
-        y += 16 + 6
+        errorLabel.font = Typography.sheetHint
+        let errorHeight = max(Typography.spacing(16), ceil(Typography.lineHeight(Typography.sheetHint)) + 2)
+        errorLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: errorHeight)
+        y += errorHeight + Typography.spacing(6)
 
-        saveButton.frame = NSRect(x: padding + innerWidth - 84, y: y, width: 84, height: 30)
-        cancelButton.frame = NSRect(x: saveButton.frame.minX - 8 - 68, y: y, width: 68, height: 30)
-        y += 30 + 20
+        let buttonHeight = max(
+            SheetStyle.buttonHeight,
+            saveButton.intrinsicContentSize.height,
+            cancelButton.intrinsicContentSize.height
+        )
+        let saveWidth = max(Typography.spacing(84), saveButton.intrinsicContentSize.width)
+        let cancelWidth = max(Typography.spacing(68), cancelButton.intrinsicContentSize.width)
+        saveButton.frame = NSRect(x: padding + innerWidth - saveWidth, y: y, width: saveWidth, height: buttonHeight)
+        cancelButton.frame = NSRect(
+            x: saveButton.frame.minX - Typography.spacing(8) - cancelWidth,
+            y: y,
+            width: cancelWidth,
+            height: buttonHeight
+        )
+        y += buttonHeight + Typography.spacing(20)
 
         let size = NSSize(width: width, height: y)
         panel.setContentSize(size)

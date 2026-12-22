@@ -2,9 +2,12 @@ import AppKit
 
 // MARK: - Check button
 
-/// A 28pt hit target with a 20pt rounded-square box. The completion state is
-/// drawn directly instead of using the stock macOS checkbox.
+/// A rounded-square checkbox whose hit target and drawn box follow the font
+/// scale. The completion state is drawn directly instead of using the stock
+/// macOS checkbox.
 final class CheckButton: NSButton {
+    static var side: CGFloat { max(24, Typography.spacing(28)) }
+
     var isChecked: Bool = false {
         didSet {
             guard oldValue != isChecked else { return }
@@ -33,7 +36,9 @@ final class CheckButton: NSButton {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: 28, height: 28) }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: Self.side, height: Self.side)
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -70,14 +75,15 @@ final class CheckButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let side: CGFloat = 20
+        let side = min(20, min(bounds.width, bounds.height) * (20 / 28))
+        let k = side / 20
         let box = NSRect(
-            x: ((bounds.width - side) / 2).rounded(),
-            y: ((bounds.height - side) / 2).rounded(),
+            x: (bounds.midX - side / 2).rounded(),
+            y: (bounds.midY - side / 2).rounded(),
             width: side,
             height: side
         )
-        let path = NSBezierPath(roundedRect: box, xRadius: 6.5, yRadius: 6.5)
+        let path = NSBezierPath(roundedRect: box, xRadius: 6.5 * k, yRadius: 6.5 * k)
 
         if isChecked {
             let fill = isHighlighted
@@ -87,10 +93,10 @@ final class CheckButton: NSButton {
             path.fill()
 
             let check = NSBezierPath()
-            check.move(to: NSPoint(x: box.minX + 5.1, y: box.minY + 10.3))
-            check.line(to: NSPoint(x: box.minX + 8.5, y: box.minY + 13.8))
-            check.line(to: NSPoint(x: box.minX + 14.9, y: box.minY + 6.7))
-            check.lineWidth = 2.0
+            check.move(to: NSPoint(x: box.minX + 5.1 * k, y: box.minY + 10.3 * k))
+            check.line(to: NSPoint(x: box.minX + 8.5 * k, y: box.minY + 13.8 * k))
+            check.line(to: NSPoint(x: box.minX + 14.9 * k, y: box.minY + 6.7 * k))
+            check.lineWidth = 2.0 * k
             check.lineCapStyle = .round
             check.lineJoinStyle = .round
             NSColor.white.setStroke()
@@ -104,7 +110,7 @@ final class CheckButton: NSButton {
                 path.fill()
             }
             (isHovered ? Palette.accent : Palette.checkIdle).setStroke()
-            path.lineWidth = 1.5
+            path.lineWidth = 1.5 * k
             path.stroke()
         }
     }
@@ -113,8 +119,10 @@ final class CheckButton: NSButton {
 // MARK: - Icon button
 
 /// Borderless SF Symbol button with hover/pressed wash. Used for pin, hide and
-/// per-row delete controls.
+/// per-row action controls.
 final class IconButton: NSButton {
+    static var defaultSide: CGFloat { max(24, Typography.spacing(28)) }
+
     var symbolName: String {
         didSet { needsDisplay = true }
     }
@@ -161,7 +169,9 @@ final class IconButton: NSButton {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: 28, height: 28) }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: Self.defaultSide, height: Self.defaultSide)
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -208,13 +218,13 @@ final class IconButton: NSButton {
             background = nil
         }
         if let background {
-            Draw.fillRoundedRect(bounds, radius: 9, color: background)
+            Draw.fillRoundedRect(bounds, radius: Typography.spacing(9), color: background)
         }
         let tint = (isHovered || isHighlighted) ? hoverTint : normalTint
         let alpha: CGFloat = isEnabled ? 1 : 0.35
         Draw.symbol(
             symbolName,
-            pointSize: symbolSize,
+            pointSize: Typography.size(min(symbolSize, min(bounds.width, bounds.height) * 0.55)),
             weight: symbolWeight,
             color: tint.withAlphaComponent(alpha),
             in: bounds,
@@ -265,9 +275,18 @@ final class PillButton: NSButton {
         fatalError("init(coder:) has not been implemented")
     }
 
+    static func height(for title: String) -> CGFloat {
+        let textHeight = Draw.textSize(title, font: Typography.pill).height
+        return max(Typography.spacing(26), textHeight + Typography.spacing(8))
+    }
+
     override var intrinsicContentSize: NSSize {
-        let width = Draw.textSize(titleText, font: Typography.pill).width
-        return NSSize(width: width + (isProminent ? 24 : 20), height: 26)
+        let textSize = Draw.textSize(titleText, font: Typography.pill)
+        let horizontalPadding = Typography.spacing(isProminent ? 24 : 20)
+        return NSSize(
+            width: ceil(textSize.width) + horizontalPadding,
+            height: Self.height(for: titleText)
+        )
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -305,6 +324,7 @@ final class PillButton: NSButton {
             x: ((bounds.width - size.width) / 2).rounded(),
             y: ((bounds.height - size.height) / 2).rounded()
         )
+        let radius = min(Typography.spacing(8), bounds.height / 2)
         if isProminent {
             let base = Palette.accent
             let fill: NSColor
@@ -315,13 +335,13 @@ final class PillButton: NSButton {
             } else {
                 fill = base
             }
-            Draw.fillRoundedRect(bounds, radius: 8, color: fill)
+            Draw.fillRoundedRect(bounds, radius: radius, color: fill)
             Draw.text(titleText, at: origin, font: Typography.pill, color: .white)
             return
         }
         if isHovered || isHighlighted {
             let alpha: CGFloat = isHighlighted ? 0.17 : 0.10
-            Draw.fillRoundedRect(bounds, radius: 8, color: Palette.accent.withAlphaComponent(alpha))
+            Draw.fillRoundedRect(bounds, radius: radius, color: Palette.accent.withAlphaComponent(alpha))
         }
         let tint = (isHovered || isHighlighted) ? Palette.accent : Palette.inkSecondary
         Draw.text(titleText, at: origin, font: Typography.pill, color: tint)
@@ -398,7 +418,12 @@ final class TabButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         if isHovered || isHighlighted {
             let alpha: CGFloat = isHighlighted ? 0.14 : 0.07
-            Draw.fillRoundedRect(bounds.insetBy(dx: 2, dy: 2), radius: 8, color: Palette.accent.withAlphaComponent(alpha))
+            let inset = Typography.spacing(2)
+            Draw.fillRoundedRect(
+                bounds.insetBy(dx: inset, dy: inset),
+                radius: Typography.spacing(8),
+                color: Palette.accent.withAlphaComponent(alpha)
+            )
         }
         let tint: NSColor
         if isSelected {
@@ -411,18 +436,19 @@ final class TabButton: NSButton {
         let size = Draw.textSize(titleText, font: Typography.tab)
         let origin = NSPoint(
             x: ((bounds.width - size.width) / 2).rounded(),
-            y: ((bounds.height - size.height) / 2 - 1).rounded()
+            y: ((bounds.height - size.height) / 2 - Typography.spacing(1)).rounded()
         )
         Draw.text(titleText, at: origin, font: Typography.tab, color: tint)
         if isSelected {
-            let underlineWidth = min(bounds.width - 16, size.width + 4)
+            let underlineWidth = min(bounds.width - Typography.spacing(16), size.width + Typography.spacing(4))
+            let underlineHeight = max(2, Typography.spacing(2.5))
             let underline = NSRect(
                 x: ((bounds.width - underlineWidth) / 2).rounded(),
-                y: bounds.height - 4,
+                y: bounds.height - underlineHeight - Typography.spacing(1.5),
                 width: underlineWidth,
-                height: 2.5
+                height: underlineHeight
             )
-            Draw.fillRoundedRect(underline, radius: 1.25, color: Palette.accent)
+            Draw.fillRoundedRect(underline, radius: underlineHeight / 2, color: Palette.accent)
         }
     }
 }
@@ -471,8 +497,18 @@ func configureInlineTextField(
 
 // MARK: - Input container
 
-/// Rounded input strip with a drawn plus icon and return-key hint.
+/// Rounded input strip with a drawn plus icon and return-key hint. Height,
+/// text metrics and chrome all derive from the live font scale.
 final class InputContainerView: NSView {
+    static let placeholder = "写下一件要做的事…"
+
+    static var preferredHeight: CGFloat {
+        max(Typography.spacing(44), Typography.lineHeight(Typography.input) + Typography.spacing(16))
+    }
+
+    static var leftInset: CGFloat { Typography.spacing(38) }
+    static var rightReserve: CGFloat { Typography.spacing(42) }
+
     let textField = InputTextField()
     var onClick: (() -> Void)?
     var isFocused: Bool = false {
@@ -487,12 +523,7 @@ final class InputContainerView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        configureInlineTextField(
-            textField,
-            font: Typography.input,
-            textColor: Palette.ink,
-            placeholder: "写下一件要做的事…"
-        )
+        configureField()
         addSubview(textField)
     }
 
@@ -500,15 +531,36 @@ final class InputContainerView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func applyTypographyChange() {
+        let hadFocus = textField.currentEditor() != nil
+        let selected = textField.currentEditor()?.selectedRange
+        configureField()
+        if hadFocus { needsLayout = true }
+        if let selected, let editor = textField.currentEditor() {
+            editor.selectedRange = selected
+        }
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    private func configureField() {
+        configureInlineTextField(
+            textField,
+            font: Typography.input,
+            textColor: Palette.ink,
+            placeholder: Self.placeholder
+        )
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func layout() {
         super.layout()
-        let fieldHeight: CGFloat = 22
+        let fieldHeight = ceil(Typography.lineHeight(Typography.input)) + 4
         textField.frame = NSRect(
-            x: 38,
+            x: Self.leftInset,
             y: ((bounds.height - fieldHeight) / 2).rounded(),
-            width: max(20, bounds.width - 38 - 42),
+            width: max(20, bounds.width - Self.leftInset - Self.rightReserve),
             height: fieldHeight
         )
     }
@@ -518,7 +570,7 @@ final class InputContainerView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let radius: CGFloat = 12
+        let radius = min(Typography.spacing(12), bounds.height / 2)
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         Palette.paperShade.setFill()
         path.fill()
@@ -527,37 +579,50 @@ final class InputContainerView: NSView {
         path.stroke()
 
         // Plus icon aligned with the first text line.
-        let plusCenter = NSPoint(x: 22, y: bounds.midY)
+        let plusSize = Typography.spacing(5.5)
+        let plusCenter = NSPoint(x: Typography.spacing(22), y: bounds.midY)
         let plus = NSBezierPath()
-        plus.move(to: NSPoint(x: plusCenter.x - 5.5, y: plusCenter.y))
-        plus.line(to: NSPoint(x: plusCenter.x + 5.5, y: plusCenter.y))
-        plus.move(to: NSPoint(x: plusCenter.x, y: plusCenter.y - 5.5))
-        plus.line(to: NSPoint(x: plusCenter.x, y: plusCenter.y + 5.5))
-        plus.lineWidth = 1.8
+        plus.move(to: NSPoint(x: plusCenter.x - plusSize, y: plusCenter.y))
+        plus.line(to: NSPoint(x: plusCenter.x + plusSize, y: plusCenter.y))
+        plus.move(to: NSPoint(x: plusCenter.x, y: plusCenter.y - plusSize))
+        plus.line(to: NSPoint(x: plusCenter.x, y: plusCenter.y + plusSize))
+        plus.lineWidth = max(1.4, Typography.spacing(1.8))
         plus.lineCapStyle = .round
         Palette.accent.setStroke()
         plus.stroke()
 
-        // Return-key hint.
-        let hint = NSRect(x: bounds.width - 34, y: ((bounds.height - 22) / 2).rounded(), width: 22, height: 22)
-        Draw.fillRoundedRect(hint, radius: 6, color: Palette.paper.withAlphaComponent(0.9))
-        Draw.strokeRoundedRect(hint.insetBy(dx: 0.5, dy: 0.5), radius: 5.5, color: Palette.ink.withAlphaComponent(0.10), lineWidth: 1)
+        // Return-key hint, scaled to stay inside the container.
+        let hintSide = min(Typography.spacing(22), max(14, bounds.height - Typography.spacing(12)))
+        let k = hintSide / 22
+        let hint = NSRect(
+            x: bounds.width - Typography.spacing(12) - hintSide,
+            y: ((bounds.height - hintSide) / 2).rounded(),
+            width: hintSide,
+            height: hintSide
+        )
+        Draw.fillRoundedRect(hint, radius: 6 * k, color: Palette.paper.withAlphaComponent(0.9))
+        Draw.strokeRoundedRect(
+            hint.insetBy(dx: 0.5, dy: 0.5),
+            radius: 5.5 * k,
+            color: Palette.ink.withAlphaComponent(0.10),
+            lineWidth: 1
+        )
 
         let arrow = NSBezierPath()
         let ax = hint.minX
         let ay = hint.minY
-        arrow.move(to: NSPoint(x: ax + 15, y: ay + 5.5))
-        arrow.line(to: NSPoint(x: ax + 15, y: ay + 10.5))
+        arrow.move(to: NSPoint(x: ax + 15 * k, y: ay + 5.5 * k))
+        arrow.line(to: NSPoint(x: ax + 15 * k, y: ay + 10.5 * k))
         arrow.curve(
-            to: NSPoint(x: ax + 11, y: ay + 14.5),
-            controlPoint1: NSPoint(x: ax + 15, y: ay + 12.8),
-            controlPoint2: NSPoint(x: ax + 13.3, y: ay + 14.5)
+            to: NSPoint(x: ax + 11 * k, y: ay + 14.5 * k),
+            controlPoint1: NSPoint(x: ax + 15 * k, y: ay + 12.8 * k),
+            controlPoint2: NSPoint(x: ax + 13.3 * k, y: ay + 14.5 * k)
         )
-        arrow.line(to: NSPoint(x: ax + 6.5, y: ay + 14.5))
-        arrow.move(to: NSPoint(x: ax + 9, y: ay + 12))
-        arrow.line(to: NSPoint(x: ax + 6.5, y: ay + 14.5))
-        arrow.line(to: NSPoint(x: ax + 9, y: ay + 17))
-        arrow.lineWidth = 1.4
+        arrow.line(to: NSPoint(x: ax + 6.5 * k, y: ay + 14.5 * k))
+        arrow.move(to: NSPoint(x: ax + 9 * k, y: ay + 12 * k))
+        arrow.line(to: NSPoint(x: ax + 6.5 * k, y: ay + 14.5 * k))
+        arrow.line(to: NSPoint(x: ax + 9 * k, y: ay + 17 * k))
+        arrow.lineWidth = 1.4 * k
         arrow.lineCapStyle = .round
         arrow.lineJoinStyle = .round
         Palette.inkTertiary.setStroke()

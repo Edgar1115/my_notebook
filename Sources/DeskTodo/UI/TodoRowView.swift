@@ -4,15 +4,18 @@ import DeskTodoCore
 /// One task row. The title is drawn directly (wrapping to multiple lines) and
 /// becomes a real text field only while editing, keeping the common case light.
 final class TodoRowView: NSView, NSTextFieldDelegate {
-    static let textLeading: CGFloat = 46
-    static let deleteColumn: CGFloat = 36
-    private static let contentInset: CGFloat = 8
-    private static let minHeight: CGFloat = 50
-    private static let firstLineHeight: CGFloat = {
-        let a = Typography.row
-        let b = Typography.rowDone
-        return ceil(max(a.ascender - a.descender + a.leading, b.ascender - b.descender + b.leading))
-    }()
+    static var textLeading: CGFloat { Typography.spacing(46) }
+    static var deleteColumn: CGFloat {
+        max(IconButton.defaultSide + Typography.spacing(8), Typography.spacing(36))
+    }
+    private static var contentInset: CGFloat { Typography.spacing(8) }
+    private static var minHeight: CGFloat {
+        max(Typography.spacing(50), firstLineHeight + Typography.spacing(26))
+    }
+    private static var firstLineHeight: CGFloat {
+        ceil(max(Typography.lineHeight(Typography.row), Typography.lineHeight(Typography.rowDone)))
+    }
+    private static var verticalPadding: CGFloat { Typography.spacing(26) }
 
     let item: TodoItem
     var onToggle: ((UUID) -> Void)?
@@ -62,7 +65,7 @@ final class TodoRowView: NSView, NSTextFieldDelegate {
             isDone: item.isDone,
             width: titleWidth(forRowWidth: rowWidth)
         )
-        return max(minHeight, ceil(textHeight) + 26)
+        return max(minHeight, ceil(textHeight) + Self.verticalPadding)
     }
 
     // MARK: - Setup
@@ -87,28 +90,32 @@ final class TodoRowView: NSView, NSTextFieldDelegate {
         super.layout()
         let textWidth = Self.titleWidth(forRowWidth: bounds.width)
         let textHeight = Draw.titleHeight(item.title, isDone: item.isDone, width: textWidth)
-        let top = max(11, ((bounds.height - textHeight) / 2).rounded())
+        let top = max(Typography.spacing(11), ((bounds.height - textHeight) / 2).rounded())
         titleRect = NSRect(x: Self.textLeading, y: top, width: textWidth, height: textHeight + 1)
 
         let centerY = top + min(textHeight, Self.firstLineHeight) / 2
+        let checkSide = checkButton.intrinsicContentSize
         checkButton.frame = NSRect(
             x: Self.contentInset,
-            y: (centerY - 14).rounded(),
-            width: 28,
-            height: 28
+            y: (centerY - checkSide.height / 2).rounded(),
+            width: checkSide.width,
+            height: checkSide.height
         )
+        let deleteSide = deleteButton.intrinsicContentSize
         deleteButton.frame = NSRect(
-            x: bounds.width - Self.contentInset - 28,
-            y: (centerY - 14).rounded(),
-            width: 28,
-            height: 28
+            x: bounds.width - Self.contentInset - deleteSide.width,
+            y: (centerY - deleteSide.height / 2).rounded(),
+            width: deleteSide.width,
+            height: deleteSide.height
         )
         if let editField {
+            let font = item.isDone ? Typography.rowDone : Typography.row
+            let fieldHeight = ceil(Typography.lineHeight(font)) + 6
             editField.frame = NSRect(
                 x: Self.textLeading,
                 y: top - 2,
-                width: max(60, bounds.width - Self.textLeading - 6),
-                height: 24
+                width: max(60, bounds.width - Self.textLeading - Typography.spacing(6)),
+                height: max(Typography.spacing(24), fieldHeight)
             )
         }
     }

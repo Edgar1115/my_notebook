@@ -1,59 +1,113 @@
 import AppKit
+import DeskTodoCore
 
+/// Screen-aware window geometry wrapper around `DisplayWindowLayout`.
+/// There is no fixed maximum card size: the limit is the current display's
+/// visible area, and the minimum adapts to the global font scale.
 enum WindowGeometry {
-    static let defaultSize = NSSize(width: 376, height: 620)
-    static let minSize = NSSize(width: 320, height: 380)
-    static let maxSize = NSSize(width: 560, height: 900)
-    private static let margin: CGFloat = 28
-    private static let edgeMargin: CGFloat = 8
+    static let defaultSize = DisplayWindowLayout.defaultSize
+    static let edgeMargin = DisplayWindowLayout.edgeMargin
+
+    /// Minimum size at 100% font scale; use `minimumSize(fontScale:)` for
+    /// dynamic limits at other scales.
+    static let minSize = DisplayWindowLayout.minimumSize(fontScale: 1.0)
+
+    static func minimumSize(fontScale: CGFloat = Typography.scale) -> CGSize {
+        DisplayWindowLayout.minimumSize(fontScale: Double(fontScale))
+    }
+
+    static func maximumSize(for screen: NSScreen?) -> CGSize {
+        guard let visible = screen?.visibleFrame ?? NSScreen.main?.visibleFrame else {
+            return CGSize(width: 1280, height: 800)
+        }
+        return DisplayWindowLayout.maximumSize(visibleFrame: visible)
+    }
 
     /// Restores a saved frame onto the best matching screen, or places the card
     /// near the top-right of the main screen on first launch.
-    static func initialFrame(saved: FrameState?, screens: [NSScreen], mainScreen: NSScreen?) -> NSRect {
-        let availableScreens = screens.isEmpty ? [mainScreen].compactMap { $0 } : screens
-        if let saved, let target = bestScreen(for: saved.rect, screens: availableScreens) {
-            return clamped(saved.rect, to: target)
-        }
-        let fallback = mainScreen ?? availableScreens.first
-        guard let fallback else {
-            return NSRect(origin: .zero, size: defaultSize)
-        }
-        return defaultFrame(on: fallback)
+    static func initialFrame(
+        saved: FrameState?,
+        screens: [NSScreen],
+        mainScreen: NSScreen?,
+        fontScale: CGFloat = Typography.scale
+    ) -> NSRect {
+        let visibleFrames = screens.map(\.visibleFrame)
+        let rect = DisplayWindowLayout.initialFrame(
+            saved: saved?.rect,
+            visibleFrames: visibleFrames,
+            mainVisibleFrame: mainScreen?.visibleFrame,
+            fontScale: Double(fontScale)
+        )
+        return NSRect(x: rect.origin.x, y: rect.origin.y, width: rect.width, height: rect.height)
     }
 
     /// Default position: top-right corner of the given screen's visible frame.
-    static func defaultFrame(on screen: NSScreen) -> NSRect {
-        let visible = screen.visibleFrame
-        let width = min(defaultSize.width, max(minSize.width, visible.width - edgeMargin * 2))
-        let height = min(defaultSize.height, max(minSize.height, visible.height - edgeMargin * 2))
-        let x = max(visible.minX + edgeMargin, visible.maxX - width - margin)
-        let y = max(visible.minY + edgeMargin, visible.maxY - height - margin)
-        return NSRect(x: x.rounded(), y: y.rounded(), width: width, height: height)
+    static func defaultFrame(
+        on screen: NSScreen,
+        fontScale: CGFloat = Typography.scale
+    ) -> NSRect {
+        let rect = DisplayWindowLayout.defaultFrame(
+            in: screen.visibleFrame,
+            fontScale: Double(fontScale)
+        )
+        return NSRect(x: rect.origin.x, y: rect.origin.y, width: rect.width, height: rect.height)
     }
 
-    private static func bestScreen(for rect: NSRect, screens: [NSScreen]) -> NSScreen? {
-        var best: (screen: NSScreen, area: CGFloat)?
-        for screen in screens {
-            let intersection = rect.intersection(screen.visibleFrame)
-            guard !intersection.isNull, !intersection.isEmpty else { continue }
-            let area = intersection.width * intersection.height
-            if area >= 64 * 64 && (best == nil || area > best!.area) {
-                best = (screen, area)
-            }
-        }
-        return best?.screen
+    /// Re-clamps an existing frame onto the current display arrangement
+    /// (monitor change, resolution change or font scale change).
+    static func refittedFrame(
+        _ frame: NSRect,
+        screens: [NSScreen] = NSScreen.screens,
+        mainScreen: NSScreen? = NSScreen.main,
+        fontScale: CGFloat = Typography.scale
+    ) -> NSRect {
+        let rect = DisplayWindowLayout.refittedFrame(
+            frame,
+            visibleFrames: screens.map(\.visibleFrame),
+            mainVisibleFrame: mainScreen?.visibleFrame,
+            fontScale: Double(fontScale)
+        )
+        return NSRect(x: rect.origin.x, y: rect.origin.y, width: rect.width, height: rect.height)
     }
 
-    private static func clamped(_ rect: NSRect, to screen: NSScreen) -> NSRect {
-        let visible = screen.visibleFrame
-        let maxWidth = max(minSize.width, min(maxSize.width, visible.width - edgeMargin * 2))
-        let maxHeight = max(minSize.height, min(maxSize.height, visible.height - edgeMargin * 2))
-        let width = min(max(minSize.width, rect.width), maxWidth)
-        let height = min(max(minSize.height, rect.height), maxHeight)
-        let maxX = max(visible.minX + edgeMargin, visible.maxX - width - edgeMargin)
-        let maxY = max(visible.minY + edgeMargin, visible.maxY - height - edgeMargin)
-        let x = min(max(rect.origin.x, visible.minX + edgeMargin), maxX)
-        let y = min(max(rect.origin.y, visible.minY + edgeMargin), maxY)
-        return NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
+    /// One bottom-right grip drag step against the current display.
+    /// `delta` is a size delta (positive height grows the window).
+    static func resizedFrame(
+        from startFrame: NSRect,
+        delta: CGSize,
+        screen: NSScreen?,
+        fontScale: CGFloat = Typography.scale
+    ) -> NSRect {
+        let rect = DisplayWindowLayout.resizedFrame(
+            from: startFrame,
+            delta: delta,
+            visibleFrame: usableVisibleFrame(on: screen),
+            fontScale: Double(fontScale)
+        )
+        return NSRect(x: rect.origin.x, y: rect.origin.y, width: rect.width, height: rect.height)
+    }
+
+    /// One live bottom-right grip drag step against the current display.
+    /// `pointerDelta` is raw pointer movement in AppKit screen coordinates
+    /// (y grows upward), so dragging downward enlarges the window.
+    static func resizedFrame(
+        from startFrame: NSRect,
+        pointerDelta: CGSize,
+        screen: NSScreen?,
+        fontScale: CGFloat = Typography.scale
+    ) -> NSRect {
+        let rect = DisplayWindowLayout.resizedFrame(
+            from: startFrame,
+            pointerDelta: pointerDelta,
+            visibleFrame: usableVisibleFrame(on: screen),
+            fontScale: Double(fontScale)
+        )
+        return NSRect(x: rect.origin.x, y: rect.origin.y, width: rect.width, height: rect.height)
+    }
+
+    private static func usableVisibleFrame(on screen: NSScreen?) -> NSRect {
+        screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 }
