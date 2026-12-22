@@ -1454,6 +1454,87 @@ final class SelfTestRunner {
         } else {
             expect(false, "无法生成历史执行记录面板")
         }
+
+        // Migrated legacy records must clearly separate raw history from the
+        // amount actually included in statistics.
+        let legacyExecution = WeeklyTaskExecution(
+            plannedStartMinute: 9 * 60,
+            plannedDurationMinutes: 30,
+            actualStartedAt: historyBase.addingTimeInterval(-7200),
+            actualCompletedAt: historyBase.addingTimeInterval(-5400),
+            pausedSeconds: 0,
+            effectiveSeconds: 1800
+        )
+        let newExecution = WeeklyTaskExecution(
+            plannedStartMinute: 9 * 60,
+            plannedDurationMinutes: 30,
+            actualStartedAt: historyBase,
+            actualCompletedAt: historyBase.addingTimeInterval(300),
+            pausedSeconds: 0,
+            effectiveSeconds: 300
+        )
+        let migration = LegacyActualMinutesMigration(
+            originalActualMinutes: 10,
+            includedExecutionCount: 1
+        )
+        let migratedOccurrence = WeeklyTaskOccurrence(
+            date: weeklyToday,
+            title: "迁移详情自检",
+            categoryId: TaskCategory.readingID,
+            startMinute: 9 * 60,
+            durationMinutes: 30,
+            isDone: true,
+            completedAt: historyBase,
+            actualMinutes: 15,
+            manualActualMinutes: nil,
+            actualMinutesMigration: migration,
+            executions: [legacyExecution, newExecution],
+            createdAt: historyBase
+        )
+        if let migratedPanel = TaskExecutionDetailSheet.debugMakePanel(
+            occurrence: migratedOccurrence,
+            calendar: weeklyStore.calendar
+        ) {
+            expectSubviewsInside(migratedPanel, "迁移执行记录面板")
+            let texts = allLabelTexts(in: migratedPanel.contentView)
+            expect(
+                texts.contains(where: { $0.contains("原始有效合计 35 分钟") }),
+                "迁移详情区分原始计时记录合计"
+            )
+            expect(
+                texts.contains(where: { $0.contains("迁移保留 1 条历史记录（不计入统计）") }),
+                "迁移详情注明保留的历史记录不计入统计"
+            )
+            expect(
+                texts.contains(where: { $0.contains("当前实际纳入统计 15 分钟") }),
+                "迁移详情显示实际纳入统计的时长"
+            )
+        } else {
+            expect(false, "无法生成迁移执行记录面板")
+        }
+        let singleMigrated = WeeklyTaskOccurrence(
+            date: weeklyToday,
+            title: "单条迁移详情",
+            categoryId: TaskCategory.readingID,
+            startMinute: nil,
+            durationMinutes: 30,
+            isDone: true,
+            actualMinutes: 10,
+            manualActualMinutes: nil,
+            actualMinutesMigration: LegacyActualMinutesMigration(
+                originalActualMinutes: 10,
+                includedExecutionCount: 1
+            ),
+            executions: [legacyExecution],
+            createdAt: historyBase
+        )
+        let singleSummary = WeeklyTimerPresentation.executionHistorySummary(for: singleMigrated)
+        expect(
+            singleSummary?.contains("原始有效合计 30 分钟") == true
+                && singleSummary?.contains("迁移保留 1 条历史记录（不计入统计）") == true
+                && singleSummary?.contains("当前实际纳入统计 10 分钟") == true,
+            "单条迁移记录也明确区分原始记录与纳入统计时长"
+        )
     }
 
     private func checkEditorSheetsLayout() {

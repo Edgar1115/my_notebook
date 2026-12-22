@@ -169,40 +169,57 @@ public final class WeeklyPlanStore {
             ?? TaskCategory.otherID
     }
 
-    /// Actual learning minutes are computed from raw effective seconds first
-    /// and rounded once at the end. Normal records sum manual minutes plus all
-    /// execution records. Legacy migration records preserve an immutable old
-    /// total and only count executions appended after migration plus any new
-    /// manual minutes, so historical data is never silently changed or double
-    /// counted.
+    /// Returns the raw actual-learning seconds that should count toward
+    /// statistics and whether anything was recorded at all. Legacy migration
+    /// records preserve their original total and only count executions appended
+    /// after migration.
+    private func actualContribution(
+        manual: Int?,
+        executions: [WeeklyTaskExecution],
+        migration: LegacyActualMinutesMigration?
+    ) -> (seconds: TimeInterval, recorded: Bool)? {
+        if let migration {
+            let included = min(max(0, migration.includedExecutionCount), executions.count)
+            let newExecutions = executions[included...]
+            let legacyMinutes = migration.originalActualMinutes
+            let legacySeconds = TimeInterval(max(0, legacyMinutes ?? 0) * 60)
+            let manualSeconds = TimeInterval(max(0, manual ?? 0) * 60)
+            let newTimerSeconds = newExecutions.reduce(0) {
+                $0 + max(0, $1.effectiveSeconds)
+            }
+            let recorded = legacyMinutes != nil || manual != nil || !newExecutions.isEmpty
+            guard recorded else { return nil }
+            return (legacySeconds + manualSeconds + newTimerSeconds, true)
+        }
+        let manualSeconds = TimeInterval(max(0, manual ?? 0) * 60)
+        let timerSeconds = executions.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
+        guard manual != nil || !executions.isEmpty else { return nil }
+        return (manualSeconds + timerSeconds, true)
+    }
+
+    private func actualContribution(
+        for occurrence: WeeklyTaskOccurrence
+    ) -> (seconds: TimeInterval, recorded: Bool)? {
+        actualContribution(
+            manual: occurrence.manualActualMinutes,
+            executions: occurrence.executions,
+            migration: occurrence.actualMinutesMigration
+        )
+    }
+
+    /// Per-task cache used for row display. Aggregated statistics always sum
+    /// raw seconds across tasks first and round once at the end.
     private func combinedActualMinutes(
         manual: Int?,
         executions: [WeeklyTaskExecution],
         migration: LegacyActualMinutesMigration? = nil
     ) -> Int? {
-        if let migration {
-            let included = min(max(0, migration.includedExecutionCount), executions.count)
-            let newExecutions = executions[included...]
-            let legacyMinutes = migration.originalActualMinutes
-            let manualMinutes = manual
-            let legacySeconds = TimeInterval(max(0, legacyMinutes ?? 0) * 60)
-            let manualSeconds = TimeInterval(max(0, manualMinutes ?? 0) * 60)
-            let newTimerSeconds = newExecutions.reduce(0) {
-                $0 + max(0, $1.effectiveSeconds)
-            }
-            if legacyMinutes == nil && manualMinutes == nil && newExecutions.isEmpty {
-                return nil
-            }
-            return WeeklyTimerFormat.roundedMinutes(
-                legacySeconds + manualSeconds + newTimerSeconds
-            )
-        }
-        let manualSeconds = TimeInterval(max(0, manual ?? 0) * 60)
-        let timerSeconds = executions.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
-        if manual == nil && executions.isEmpty {
-            return nil
-        }
-        return WeeklyTimerFormat.roundedMinutes(manualSeconds + timerSeconds)
+        guard let contribution = actualContribution(
+            manual: manual,
+            executions: executions,
+            migration: migration
+        ) else { return nil }
+        return WeeklyTimerFormat.roundedMinutes(contribution.seconds)
     }
 
     private func recomputeActualMinutes(_ occurrence: inout WeeklyTaskOccurrence) {
@@ -1754,7 +1771,7 @@ public final class WeeklyPlanStore {
     // MARK: - Statistics
 
     public func dayStats(on date: LocalDate) -> DayStats {
-        Self.stats(for: date, occurrences: occurrences(on: date))
+        stats(for: date, occurrences: occurrences(on: date))
     }
 
     public func weekStats(weekStarting rawStart: LocalDate) -> WeekStats {
@@ -1762,15 +1779,16 @@ public final class WeeklyPlanStore {
         let all = occurrences(inWeekStarting: start)
         let days: [DayStats] = (0..<7).map { offset in
             let date = start.adding(days: offset, calendar: calendar)
-            return Self.stats(for: date, occurrences: all.filter { $0.date == date })
+            return stats(for: date, occurrences: all.filter { $0.date == date })
         }
         let completed = all.filter(\.isDone)
-        let actualValues = all.compactMap(\.actualMinutes)
 
-        var totals: [UUID: (planned: Int, completed: Int, actual: Int, actualCount: Int)] = [:]
+        var totals: [UUID: (planned: Int, completed: Int, actualSeconds: TimeInterval, actualCount: Int)] = [:]
         for category in categories {
             totals[category.id] = (0, 0, 0, 0)
         }
+        var weekSeconds: TimeInterval = 0
+        var weekRecordedCount = 0
         for occurrence in all {
             let key = totals[occurrence.categoryId] != nil
                 ? occurrence.categoryId
@@ -1780,9 +1798,11 @@ public final class WeeklyPlanStore {
             if occurrence.isDone {
                 entry.completed += occurrence.durationMinutes
             }
-            if let actual = occurrence.actualMinutes {
-                entry.actual += actual
+            if let contribution = actualContribution(for: occurrence) {
+                entry.actualSeconds += contribution.seconds
                 entry.actualCount += 1
+                weekSeconds += contribution.seconds
+                weekRecordedCount += 1
             }
             totals[key] = entry
         }
@@ -1792,7 +1812,7 @@ public final class WeeklyPlanStore {
                 categoryId: category.id,
                 plannedMinutes: entry.planned,
                 completedPlannedMinutes: entry.completed,
-                actualMinutes: entry.actual,
+                actualMinutes: WeeklyTimerFormat.roundedMinutes(entry.actualSeconds),
                 actualRecordedCount: entry.actualCount
             )
         }
@@ -1804,26 +1824,35 @@ public final class WeeklyPlanStore {
             completedCount: completed.count,
             plannedMinutes: all.reduce(0) { $0 + $1.durationMinutes },
             completedPlannedMinutes: completed.reduce(0) { $0 + $1.durationMinutes },
-            actualMinutes: actualValues.reduce(0, +),
-            actualRecordedCount: actualValues.count,
+            actualMinutes: WeeklyTimerFormat.roundedMinutes(weekSeconds),
+            actualRecordedCount: weekRecordedCount,
             categoryDurations: categoryDurations
         )
     }
 
-    private static func stats(
+    /// Aggregates raw seconds across all tasks first, then rounds once so
+    /// multiple short tasks do not accumulate per-task rounding drift.
+    private func stats(
         for date: LocalDate,
         occurrences: [WeeklyTaskOccurrence]
     ) -> DayStats {
         let completed = occurrences.filter(\.isDone)
-        let actualValues = occurrences.compactMap(\.actualMinutes)
+        var actualSeconds: TimeInterval = 0
+        var actualRecordedCount = 0
+        for occurrence in occurrences {
+            if let contribution = actualContribution(for: occurrence) {
+                actualSeconds += contribution.seconds
+                actualRecordedCount += 1
+            }
+        }
         return DayStats(
             date: date,
             totalCount: occurrences.count,
             completedCount: completed.count,
             plannedMinutes: occurrences.reduce(0) { $0 + $1.durationMinutes },
             completedPlannedMinutes: completed.reduce(0) { $0 + $1.durationMinutes },
-            actualMinutes: actualValues.reduce(0, +),
-            actualRecordedCount: actualValues.count
+            actualMinutes: WeeklyTimerFormat.roundedMinutes(actualSeconds),
+            actualRecordedCount: actualRecordedCount
         )
     }
 

@@ -2642,6 +2642,73 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertEqual(store.occurrence(id: occurrence.id)?.actualMinutes, 2)
     }
 
+    func testTaskStatisticsAggregateRawSecondsAcrossTasksAndCategories() throws {
+        let store = makeStore { self.date(2026, 1, 7, hour: 12) }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+        let readingOne = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "阅读一",
+            categoryId: TaskCategory.readingID,
+            startMinute: 9 * 60,
+            durationMinutes: 1
+        ))
+        let readingTwo = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "阅读二",
+            categoryId: TaskCategory.readingID,
+            startMinute: 9 * 60 + 10,
+            durationMinutes: 1
+        ))
+        let job = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "求职一",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60 + 20,
+            durationMinutes: 1
+        ))
+
+        func completeThirtySeconds(_ id: UUID, minuteOffset: Int, monotonic: TimeInterval) {
+            let start = dateTime(2026, 1, 7, 9, minuteOffset)
+            XCTAssertTrue(store.startTimer(id: id, at: start, monotonicNow: monotonic))
+            XCTAssertTrue(store.completeTimedTask(
+                id: id,
+                at: start.addingTimeInterval(30),
+                monotonicNow: monotonic + 30
+            ))
+        }
+        completeThirtySeconds(readingOne.id, minuteOffset: 0, monotonic: 100)
+        completeThirtySeconds(readingTwo.id, minuteOffset: 2, monotonic: 200)
+        completeThirtySeconds(job.id, minuteOffset: 4, monotonic: 300)
+
+        // Each task's cached value rounds 30s up to 1 minute.
+        XCTAssertEqual(store.occurrence(id: readingOne.id)?.actualMinutes, 1)
+        XCTAssertEqual(store.occurrence(id: readingTwo.id)?.actualMinutes, 1)
+        XCTAssertEqual(store.occurrence(id: job.id)?.actualMinutes, 1)
+
+        // Daily and weekly statistics first aggregate 90 raw seconds, then
+        // convert once: 90s -> 2 minutes, not 1 + 1 + 1 = 3.
+        let day = store.dayStats(on: today)
+        XCTAssertEqual(day.actualMinutes, 2)
+        XCTAssertEqual(day.actualRecordedCount, 3)
+        let week = store.weekStats(weekStarting: LocalDate(year: 2026, month: 1, day: 5))
+        XCTAssertEqual(week.actualMinutes, 2)
+        XCTAssertEqual(week.actualRecordedCount, 3)
+        XCTAssertEqual(week.dayStats(on: today).actualMinutes, 2)
+
+        // Category statistics also aggregate across tasks in that category:
+        // two reading tasks = 60 raw seconds -> 1 minute, job = 30s -> 1 minute.
+        let reading = try XCTUnwrap(week.categoryDurations.first {
+            $0.categoryId == TaskCategory.readingID
+        })
+        XCTAssertEqual(reading.actualMinutes, 1)
+        XCTAssertEqual(reading.actualRecordedCount, 2)
+        let jobCategory = try XCTUnwrap(week.categoryDurations.first {
+            $0.categoryId == TaskCategory.jobSearchID
+        })
+        XCTAssertEqual(jobCategory.actualMinutes, 1)
+        XCTAssertEqual(jobCategory.actualRecordedCount, 1)
+    }
+
     func testTerminationDialogOnlyExplicitThirdButtonDiscards() {
         XCTAssertEqual(WeeklyTerminationSaveChoice(alertButtonIndex: 0), .retry)
         XCTAssertEqual(WeeklyTerminationSaveChoice(alertButtonIndex: 1), .cancel)

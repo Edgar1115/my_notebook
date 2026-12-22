@@ -70,6 +70,48 @@ enum WeeklyTimerPresentation {
         case .overtime: return "超时完成"
         }
     }
+
+    /// Summary header for the execution history sheet. Migrated records must
+    /// distinguish the raw history still visible here from the amount that is
+    /// actually counted by statistics.
+    static func executionHistorySummary(for occurrence: WeeklyTaskOccurrence) -> String? {
+        let executions = occurrence.executions
+        guard !executions.isEmpty else { return nil }
+        let rawSeconds = executions.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
+        let rawMinutes = WeeklyTimerFormat.roundedMinutes(rawSeconds)
+        if let migration = occurrence.actualMinutesMigration {
+            let included = min(max(0, migration.includedExecutionCount), executions.count)
+            let newCount = executions.count - included
+            var parts: [String] = [
+                "共 \(executions.count) 条计时记录，原始有效合计 \(rawMinutes) 分钟。"
+            ]
+            let originalText = migration.originalActualMinutes.map { "\($0) 分钟" }
+                ?? "未记录（已保留清空状态）"
+            parts.append(
+                "迁移保留 \(included) 条历史记录（不计入统计），原始实际值 \(originalText)。"
+            )
+            var additions: [String] = []
+            if newCount > 0 {
+                additions.append("新增 \(newCount) 条计时")
+            }
+            if let manual = occurrence.manualActualMinutes {
+                additions.append("新增手动记录 \(manual) 分钟")
+            }
+            if additions.isEmpty {
+                parts.append("迁移后无新增记录，")
+            } else {
+                parts.append("迁移后" + additions.joined(separator: "、") + "，")
+            }
+            if let actual = occurrence.actualMinutes {
+                parts.append("当前实际纳入统计 \(actual) 分钟。")
+            } else {
+                parts.append("当前实际纳入统计：未记录。")
+            }
+            return parts.joined()
+        }
+        guard executions.count > 1 else { return nil }
+        return "共 \(executions.count) 条计时记录 · 原始有效合计 \(rawMinutes) 分钟（已纳入实际学习时长）"
+    }
 }
 
 // MARK: - Confirmation dialogs
@@ -326,7 +368,12 @@ final class TaskExecutionDetailSheet: NSObject {
 
     private let headingLabel = SheetStyle.heading("执行记录")
     private let titleLabel = SheetStyle.wrappingLabel("", color: Palette.ink)
-    private let summaryLabel = SheetStyle.label("", color: Palette.inkSecondary)
+    private let summaryFont = NSFont.systemFont(ofSize: 11.5)
+    private let summaryLabel = SheetStyle.wrappingLabel(
+        "",
+        font: NSFont.systemFont(ofSize: 11.5),
+        color: Palette.inkSecondary
+    )
     private let closeButton = PillButton(title: "关闭", prominent: true)
     private let padding = PlanSheet.horizontalPadding
 
@@ -385,13 +432,21 @@ final class TaskExecutionDetailSheet: NSObject {
         form.addSubview(titleLabel)
 
         var headerBottom = 50 + titleH + 8
-        if executions.count > 1 {
-            let totalSeconds = executions.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
-            let totalMinutes = WeeklyTimerFormat.roundedMinutes(totalSeconds)
-            summaryLabel.stringValue = "共 \(executions.count) 条计时记录 · 累计有效 \(totalMinutes) 分钟（已纳入实际学习时长）"
-            summaryLabel.frame = NSRect(x: padding, y: headerBottom, width: innerWidth, height: 16)
+        if let summary = WeeklyTimerPresentation.executionHistorySummary(for: occurrence) {
+            summaryLabel.stringValue = summary
+            let summaryH = SheetStyle.wrappedHeight(
+                summary,
+                font: summaryFont,
+                width: innerWidth
+            )
+            summaryLabel.frame = NSRect(
+                x: padding,
+                y: headerBottom,
+                width: innerWidth,
+                height: summaryH + 2
+            )
             form.addSubview(summaryLabel)
-            headerBottom += 22
+            headerBottom += summaryH + 8
         }
 
         let recordGap: CGFloat = 14
