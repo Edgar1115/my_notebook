@@ -2261,10 +2261,17 @@ final class SelfTestRunner {
                     + (sheetIssues.isEmpty ? "" : "（\(sheetIssues.joined(separator: "; "))）")
             )
             if let editPanel = panels.first(where: { $0.0 == "编辑任务" })?.1 as? PlanSheetWindow,
-               let popup = editPanel.contentView?.subviews.compactMap({ $0 as? NSPopUpButton }).first {
+               let popup = editPanel.contentView?.subviews.compactMap({ $0 as? SheetPopupButton }).first {
                 expect(
                     abs((popup.font?.pointSize ?? 0) - 13 * scale) < 0.05,
                     "\(pct)% 字体下编辑弹窗控件字号同步"
+                )
+                let ink = popup.titleInkRect(for: popup.titleText)
+                let topGap = popup.bounds.maxY - ink.maxY
+                let bottomGap = ink.minY
+                expect(
+                    !popup.titleText.isEmpty && ink.height > 0 && abs(topGap - bottomGap) < 0.75,
+                    "\(pct)% 字体下编辑弹窗分类选择文字上下边距一致"
                 )
             }
             if let reviewPanel = panels.first(where: { $0.0 == "周复盘" })?.1,
@@ -2276,6 +2283,43 @@ final class SelfTestRunner {
                         && abs(document.frame.width - reviewPanel.frame.width) < 1,
                     "\(pct)% 字体下周复盘内容可容纳并在需要时滚动"
                 )
+                let visible = scroll.documentVisibleRect
+                expect(
+                    !scroll.automaticallyAdjustsContentInsets
+                        && visible.minY >= -0.5 && visible.minY <= 0.5
+                        && visible.minX >= -0.5 && visible.minX <= 0.5,
+                    "\(pct)% 字体下复盘滚动内容从顶部完整显示（不被标题栏安全区下移）"
+                )
+                if let save = document.subviews.compactMap({ $0 as? PillButton }).first(where: { $0.titleText == "保存" }) {
+                    let fits = document.frame.height <= scroll.frame.height + 0.5
+                    expect(
+                        save.frame.maxY <= document.bounds.height + 0.5
+                            && (!fits || save.frame.maxY <= visible.maxY + 0.5)
+                            && save.frame.maxX <= document.bounds.width + 0.5,
+                        "\(pct)% 字体下周复盘保存按钮完整显示不裁切"
+                    )
+                } else {
+                    expect(false, "\(pct)% 字体下找不到周复盘保存按钮")
+                }
+                if let historyPopup = document.subviews.compactMap({ $0 as? SheetPopupButton }).first {
+                    let ink = historyPopup.titleInkRect(for: historyPopup.titleText)
+                    let topGap = historyPopup.bounds.maxY - ink.maxY
+                    let bottomGap = ink.minY
+                    expect(
+                        !historyPopup.titleText.isEmpty
+                            && abs(topGap - bottomGap) < 0.75
+                            && ink.maxX <= historyPopup.bounds.width - Typography.spacing(20) + 0.5
+                            && historyPopup.frame.height >= ceil(Typography.lineHeight(Typography.editorPopup)),
+                        "\(pct)% 字体下历史记录日期框文字垂直居中且完整显示"
+                    )
+                    expect(
+                        historyPopup.numberOfItems > 0
+                            && historyPopup.titleText == historyPopup.itemTitles[historyPopup.indexOfSelectedItem],
+                        "\(pct)% 字体下历史记录日期框保留所选周"
+                    )
+                } else {
+                    expect(false, "\(pct)% 字体下找不到历史记录日期框")
+                }
             }
         }
         // Restore default 100% before menu tests.

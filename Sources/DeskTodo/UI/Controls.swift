@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 
 // MARK: - Check button
 
@@ -345,6 +346,300 @@ final class PillButton: NSButton {
         }
         let tint = (isHovered || isHighlighted) ? Palette.accent : Palette.inkSecondary
         Draw.text(titleText, at: origin, font: Typography.pill, color: tint)
+    }
+}
+
+// MARK: - Sheet popup button
+
+/// Custom-drawn popup field used by the sheet forms. A stock `NSPopUpButton`
+/// keeps a fixed control height that does not grow with the global font scale
+/// and top-aligns its bezel inside a taller row, leaving uneven top/bottom
+/// margins around the title. This control draws the field itself, measures
+/// the live typography, and centers the selected title vertically.
+final class SheetPopupButton: NSButton {
+    private(set) var itemTitles: [String] = []
+    private(set) var selectedIndex: Int = -1
+    private var isHovered = false
+    private var isMenuOpen = false
+    private var hoverTracking: NSTrackingArea?
+
+    static var fieldHeight: CGFloat {
+        max(
+            Typography.spacing(26),
+            ceil(Typography.lineHeight(Typography.editorPopup)) + Typography.spacing(8)
+        )
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        title = ""
+        setButtonType(.momentaryChange)
+        focusRingType = .none
+        setAccessibilityRole(.popUpButton)
+        font = Typography.editorPopup
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    var numberOfItems: Int { itemTitles.count }
+    var indexOfSelectedItem: Int { selectedIndex }
+    var titleText: String {
+        itemTitles.indices.contains(selectedIndex) ? itemTitles[selectedIndex] : ""
+    }
+
+    func removeAllItems() {
+        itemTitles.removeAll()
+        selectedIndex = -1
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    func addItem(withTitle title: String) {
+        itemTitles.append(title)
+        if selectedIndex < 0 {
+            selectedIndex = 0
+        }
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    func addItems(withTitles titles: [String]) {
+        for title in titles {
+            itemTitles.append(title)
+        }
+        if selectedIndex < 0, !itemTitles.isEmpty {
+            selectedIndex = 0
+        }
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    func selectItem(at index: Int) {
+        guard itemTitles.indices.contains(index) else { return }
+        selectedIndex = index
+        setAccessibilityValue(titleText)
+        needsDisplay = true
+    }
+
+    func selectItem(withTitle title: String) {
+        if let index = itemTitles.firstIndex(of: title) {
+            selectItem(at: index)
+        }
+    }
+
+    /// Leading text margin inside the field.
+    private var leadingInset: CGFloat { Typography.spacing(10) }
+    /// Trailing space reserved for the chevron indicator.
+    private var chevronZone: CGFloat { Typography.spacing(24) }
+
+    private var titleMaxWidth: CGFloat {
+        max(10, bounds.width - leadingInset - chevronZone)
+    }
+
+    private func displayLine(for title: String, color: NSColor) -> CTLine? {
+        guard !title.isEmpty else { return nil }
+        let fontsAndColors: [NSAttributedString.Key: Any] = [
+            .font: Typography.editorPopup,
+            .foregroundColor: color
+        ]
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: title, attributes: fontsAndColors)
+        )
+        let width = CTLineGetTypographicBounds(line, nil, nil, nil)
+        guard width > Double(titleMaxWidth) else { return line }
+        let ellipsis = CTLineCreateWithAttributedString(
+            NSAttributedString(string: "…", attributes: fontsAndColors)
+        )
+        return CTLineCreateTruncatedLine(line, Double(titleMaxWidth), .end, ellipsis) ?? ellipsis
+    }
+
+    /// Ink bounds of the selected title in the button's coordinate space.
+    /// The title is centered by its glyph outline so the visible top and
+    /// bottom margins are equal regardless of font scale or content.
+    func titleInkRect(for title: String) -> NSRect {
+        guard let line = displayLine(for: title, color: Palette.ink) else { return .zero }
+        let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        let baselineX = leadingInset - ink.minX
+        let baselineY = (bounds.height - ink.height) / 2 - ink.minY
+        return NSRect(
+            x: baselineX + ink.minX,
+            y: baselineY + ink.minY,
+            width: ink.width,
+            height: ink.height
+        )
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let widest = itemTitles
+            .map { Draw.textSize($0, font: Typography.editorPopup).width }
+            .max() ?? 0
+        return NSSize(
+            width: ceil(widest) + leadingInset + chevronZone,
+            height: Self.fieldHeight
+        )
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking {
+            removeTrackingArea(hoverTracking)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard !isHovered else { return }
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard isHovered else { return }
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        showMenu()
+    }
+
+    override func performClick(_ sender: Any?) {
+        showMenu()
+    }
+
+    private func showMenu() {
+        guard isEnabled, !itemTitles.isEmpty, window != nil else { return }
+        let menu = NSMenu()
+        menu.appearance = NSAppearance(named: .aqua)
+        menu.autoenablesItems = false
+        for (index, title) in itemTitles.enumerated() {
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(menuItemChosen(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = index
+            item.state = index == selectedIndex ? .on : .off
+            item.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [
+                    .font: Typography.editorPopup,
+                    .foregroundColor: Palette.ink
+                ]
+            )
+            menu.addItem(item)
+        }
+        isMenuOpen = true
+        needsDisplay = true
+        if let superview {
+            // Anchor the menu just below the field's bottom-left corner.
+            let corner = isFlipped
+                ? NSPoint(x: 0, y: bounds.height)
+                : NSPoint(x: 0, y: 0)
+            let anchor = convert(corner, to: superview)
+            let offset = superview.isFlipped ? Typography.spacing(3) : -Typography.spacing(3)
+            menu.popUp(
+                positioning: nil,
+                at: NSPoint(x: anchor.x, y: anchor.y + offset),
+                in: superview
+            )
+        } else {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: 0), in: self)
+        }
+        isMenuOpen = false
+        needsDisplay = true
+    }
+
+    @objc private func menuItemChosen(_ sender: NSMenuItem) {
+        let index = sender.tag
+        guard itemTitles.indices.contains(index) else { return }
+        selectedIndex = index
+        setAccessibilityValue(titleText)
+        needsDisplay = true
+        if let action {
+            _ = sendAction(action, to: target)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let fieldRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let radius = min(Typography.spacing(7), fieldRect.height / 2)
+        let fill: NSColor
+        if !isEnabled {
+            fill = Palette.paperShade
+        } else if isMenuOpen {
+            fill = Palette.accentSoft
+        } else if isHovered {
+            fill = Palette.surface
+        } else {
+            fill = NSColor.white
+        }
+        Draw.fillRoundedRect(fieldRect, radius: radius, color: fill)
+        let borderColor = (isHovered || isMenuOpen)
+            ? Palette.ink.withAlphaComponent(0.32)
+            : Palette.ink.withAlphaComponent(0.20)
+        Draw.strokeRoundedRect(
+            fieldRect,
+            radius: radius,
+            color: borderColor,
+            lineWidth: 1
+        )
+
+        // Selected title, optically centered by glyph outline inside the field.
+        let titleColor = isEnabled ? Palette.ink : Palette.inkTertiary
+        if let line = displayLine(for: titleText, color: titleColor),
+           let context = NSGraphicsContext.current?.cgContext {
+            let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            let baselineX = leadingInset - ink.minX
+            context.saveGState()
+            if isFlipped {
+                // NSButton is a flipped view (y grows downward), so flip the
+                // text matrix and place the baseline from the top edge.
+                context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+                let baselineY = (bounds.height + ink.height) / 2 + ink.minY
+                context.textPosition = CGPoint(x: baselineX, y: baselineY)
+            } else {
+                context.textMatrix = .identity
+                let baselineY = (bounds.height - ink.height) / 2 - ink.minY
+                context.textPosition = CGPoint(x: baselineX, y: baselineY)
+            }
+            CTLineDraw(line, context)
+            context.restoreGState()
+        }
+
+        // Double chevron on the trailing side.
+        let centerX = bounds.maxX - chevronZone / 2 - 1
+        let centerY = bounds.midY
+        let halfWidth = Typography.size(3.4)
+        let halfHeight = Typography.size(2.2)
+        let gap = Typography.spacing(2.2)
+        let path = NSBezierPath()
+        // Upper chevron (points up in the default y-up coordinate space).
+        path.move(to: NSPoint(x: centerX - halfWidth, y: centerY + gap / 2))
+        path.line(to: NSPoint(x: centerX, y: centerY + gap / 2 + halfHeight))
+        path.line(to: NSPoint(x: centerX + halfWidth, y: centerY + gap / 2))
+        // Lower chevron (points down).
+        path.move(to: NSPoint(x: centerX - halfWidth, y: centerY - gap / 2))
+        path.line(to: NSPoint(x: centerX, y: centerY - gap / 2 - halfHeight))
+        path.line(to: NSPoint(x: centerX + halfWidth, y: centerY - gap / 2))
+        path.lineWidth = max(1, Typography.size(1.3))
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        (isEnabled ? Palette.inkSecondary : Palette.inkTertiary).setStroke()
+        path.stroke()
     }
 }
 

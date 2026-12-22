@@ -284,7 +284,7 @@ docs/
 ./todo --import-weekly <文件>   # 导入周计划模板（应用需先停止；全程持有数据目录锁；可与 --demo 连用）
 ./todo --foreground             # 前台运行，占用终端（Ctrl+C 退出）
 swift test                       # 80 个单元测试（待办 10 + 周计划 50 + 显示/字体布局 20）
-./todo --self-test               # 444 项内置交互冒烟测试（真实视图与控件，临时数据目录）
+./todo --self-test               # 469 项内置交互冒烟测试（真实视图与控件，临时数据目录）
 swift build -c release           # 只编译
 ./todo --help                    # 查看全部参数
 ```

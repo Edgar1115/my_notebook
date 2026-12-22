@@ -264,7 +264,7 @@ final class TaskEditorSheet: NSObject {
     private let titleRowLabel = SheetStyle.label("标题")
     private let titleField = SheetStyle.textField(placeholder: "例如：晨间阅读")
     private let categoryRowLabel = SheetStyle.label("分类")
-    private let categoryPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let categoryPopup = SheetPopupButton(frame: .zero)
     private let typeRowLabel = SheetStyle.label("类型")
     private let kindControl = NSSegmentedControl(
         labels: ["单次", "每周重复"],
@@ -401,7 +401,6 @@ final class TaskEditorSheet: NSObject {
         categoryPopup.removeAllItems()
         categoryPopup.addItems(withTitles: store.categories.map(\.name))
         categoryPopup.font = Typography.editorPopup
-        categoryPopup.controlSize = .regular
         categoryPopup.target = self
         categoryPopup.action = #selector(categoryChanged)
 
@@ -627,7 +626,8 @@ final class TaskEditorSheet: NSObject {
         placeRow(titleRowLabel, titleField)
 
         // Category
-        placeRow(categoryRowLabel, categoryPopup, height: max(fieldHeight, SheetStyle.fieldHeight))
+        categoryPopup.font = Typography.editorPopup
+        placeRow(categoryRowLabel, categoryPopup, height: max(fieldHeight, SheetPopupButton.fieldHeight))
 
         if case .add = mode {
             placeRow(typeRowLabel, kindControl)
@@ -997,7 +997,7 @@ final class TemplateEditorSheet: NSObject {
     private let titleRowLabel = SheetStyle.label("标题")
     private let titleField = SheetStyle.textField(placeholder: "例如：晨间阅读")
     private let categoryRowLabel = SheetStyle.label("分类")
-    private let categoryPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let categoryPopup = SheetPopupButton(frame: .zero)
     private let weekdayLabel = SheetStyle.label("重复星期")
     private var weekdayButtons: [NSButton] = []
     private let startRowLabel = SheetStyle.label("开始时间")

@@ -147,7 +147,7 @@ final class WeeklyReviewSheet: NSObject {
     private let todayButton = PillButton(title: "本周")
     private let weekLabel = SheetStyle.wrappingLabel("", font: Typography.weekRange, color: Palette.ink)
     private let historyLabel = SheetStyle.label("历史记录", font: Typography.sheetLabel, color: Palette.inkSecondary)
-    private let historyPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let historyPopup = SheetPopupButton(frame: .zero)
     private let statsLabel = SheetStyle.wrappingLabel("", font: Typography.statisticSmall, color: Palette.inkSecondary)
     private let reviewLabel = SheetStyle.label("本周复盘", font: Typography.sectionLabel, color: Palette.ink)
     private let reviewHint = SheetStyle.label("做得好的、卡住的地方", font: Typography.sheetHint, color: Palette.inkTertiary)
@@ -217,9 +217,6 @@ final class WeeklyReviewSheet: NSObject {
         todayButton.toolTip = "回到本周"
 
         historyPopup.font = Typography.editorPopup
-        // The card keeps its light paper palette even in system dark mode, so
-        // the native history popup must also render with dark readable text.
-        historyPopup.appearance = NSAppearance(named: .aqua)
         historyPopup.target = self
         historyPopup.action = #selector(historyChanged)
 
@@ -241,6 +238,11 @@ final class WeeklyReviewSheet: NSObject {
         scrollView.scrollerStyle = .overlay
         scrollView.horizontalScrollElasticity = .none
         scrollView.verticalScrollElasticity = .automatic
+        // The sheet content draws its own paper edge to edge; automatic
+        // titlebar safe-area insets would shift the form down and clip the
+        // bottom action row (the save button).
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
         scrollView.documentView = form
         panel.contentView = scrollView
         panel.onCancel = { [weak self] in self?.closePressed() }
@@ -331,17 +333,19 @@ final class WeeklyReviewSheet: NSObject {
         func placeSectionHeader(label: NSTextField, hint: NSTextField) -> CGFloat {
             label.font = Typography.sectionLabel
             hint.font = Typography.sheetHint
-            let labelW = ceil(Draw.textSize(label.stringValue, font: Typography.sectionLabel).width) + 2
+            // NSTextField's cell needs a little slack beyond the raw glyph
+            // measurement; without it Chinese titles get tail-truncated.
+            let labelW = ceil(Draw.textSize(label.stringValue, font: Typography.sectionLabel).width) + Typography.spacing(6)
             let hintText = hint.stringValue
             let hintLineH = ceil(Typography.lineHeight(Typography.sheetHint)) + 1
             let labelLineH = max(hintLineH, ceil(Typography.lineHeight(Typography.sectionLabel)) + 1)
-            let hintSize = Draw.textSize(hintText, font: Typography.sheetHint)
-            if labelW + Typography.spacing(12) + hintSize.width <= innerWidth {
+            let hintW = ceil(Draw.textSize(hintText, font: Typography.sheetHint).width) + Typography.spacing(6)
+            if labelW + Typography.spacing(12) + hintW <= innerWidth {
                 label.frame = NSRect(x: sheetPadding, y: y, width: min(innerWidth, labelW), height: labelLineH)
                 hint.frame = NSRect(
-                    x: sheetPadding + innerWidth - hintSize.width,
+                    x: sheetPadding + innerWidth - hintW,
                     y: y + max(0, (labelLineH - hintLineH) / 2),
-                    width: hintSize.width,
+                    width: hintW,
                     height: hintLineH
                 )
                 return labelLineH
@@ -484,25 +488,13 @@ final class WeeklyReviewSheet: NSObject {
         historyWeeks = weeks
         historyPopup.removeAllItems()
         historyPopup.font = Typography.editorPopup
-        let titleAttributes: [NSAttributedString.Key: Any] = [
-            .font: Typography.editorPopup,
-            .foregroundColor: Palette.ink
-        ]
         for week in weeks {
             let hasReview = store.review(weekStarting: week) != nil
             let title = WeekFormat.compactRange(weekStart: week) + (hasReview ? " · 有复盘" : "")
             historyPopup.addItem(withTitle: title)
-            historyPopup.lastItem?.attributedTitle = NSAttributedString(
-                string: title,
-                attributes: titleAttributes
-            )
-            historyPopup.lastItem?.representedObject = week.iso
         }
         if let index = weeks.firstIndex(of: start) {
             historyPopup.selectItem(at: index)
-        }
-        if let selected = historyPopup.selectedItem?.attributedTitle {
-            historyPopup.attributedTitle = selected
         }
     }
 
@@ -611,11 +603,9 @@ final class WeeklyReviewSheet: NSObject {
     }
 
     @objc private func historyChanged() {
-        guard let iso = historyPopup.selectedItem?.representedObject as? String,
-              let week = LocalDate(isoString: iso) else {
-            return
-        }
-        switchToWeek(week)
+        let index = historyPopup.indexOfSelectedItem
+        guard historyWeeks.indices.contains(index) else { return }
+        switchToWeek(historyWeeks[index])
     }
 
     @objc private func savePressed() {
@@ -644,7 +634,7 @@ final class WeeklyReviewSheet: NSObject {
     var debugPanel: PlanSheetWindow { panel }
     var debugReviewTextView: ReviewTextView { reviewTextView }
     var debugGoalsTextView: ReviewTextView { goalsTextView }
-    var debugHistoryPopup: NSPopUpButton { historyPopup }
+    var debugHistoryPopup: SheetPopupButton { historyPopup }
     var debugStatsLabel: NSTextField { statsLabel }
     var debugSaveButton: NSButton { saveButton }
     var debugStatusLabel: NSTextField { statusLabel }
