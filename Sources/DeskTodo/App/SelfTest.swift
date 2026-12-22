@@ -55,6 +55,8 @@ final class SelfTestRunner {
         checkWeeklyReviewAndCategories()
         checkWeeklyMinLayout()
         checkEditorSheetsLayout()
+        checkImportCommandLockBehavior()
+        checkWeeklySaveFailureUI()
 
         print("")
         if failures.isEmpty {
@@ -539,6 +541,54 @@ final class SelfTestRunner {
         strip.debugSelect(index: offset)
         expect(weekly.selectedDate == weeklyToday, "可切回今天")
 
+        // Date-change / wake behavior: following today vs browsing history.
+        expect(weekly.debugIsFollowingToday, "回到今天后界面处于跟随今天状态")
+        let simulatedNextWeekDay = weeklyToday.adding(days: 14, calendar: weeklyStore.calendar)
+        let simulatedNextWeekStart = LocalDate.weekStart(for: simulatedNextWeekDay, calendar: weeklyStore.calendar)
+        weekly.debugHandleDayOrWakeChange(today: simulatedNextWeekDay)
+        expect(
+            weekly.selectedDate == simulatedNextWeekDay && weekly.selectedWeekStart == simulatedNextWeekStart,
+            "日期变更时跟随今天的界面自动切到新日期"
+        )
+        expect(weekly.debugIsFollowingToday, "自动切换后仍保持跟随今天")
+        expect(
+            weeklyStore.occurrences(inWeekStarting: simulatedNextWeekStart).filter { $0.title == "周计划自检" }.count == 7,
+            "日期变更时自动生成新的当前周计划"
+        )
+        weekly.debugGoToCurrentWeek()
+        expect(
+            weekly.selectedDate == weeklyToday && weekly.selectedWeekStart == weeklyCurrentStart && weekly.debugIsFollowingToday,
+            "回到本周后恢复跟随今天"
+        )
+
+        weekly.debugStepWeek(-1)
+        let historyDate = weekly.selectedDate
+        let historyWeek = weekly.selectedWeekStart
+        expect(!weekly.debugIsFollowingToday, "查看历史周后不再跟随今天")
+        weekly.debugHandleDayOrWakeChange(today: simulatedNextWeekDay)
+        expect(
+            weekly.selectedDate == historyDate && weekly.selectedWeekStart == historyWeek,
+            "日期变更时查看历史周的界面保留用户选择"
+        )
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        expect(
+            weekly.selectedDate == historyDate && weekly.selectedWeekStart == historyWeek,
+            "唤醒通知时历史周选择保持不变"
+        )
+        weekly.debugGoToCurrentWeek()
+        NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
+        expect(
+            weekly.selectedDate == weeklyToday && weekly.selectedWeekStart == weeklyCurrentStart,
+            "日期变更通知后回到当前周并选中今天"
+        )
+        weekly.debugStepWeek(-1)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        expect(
+            weekly.selectedDate == historyDate && weekly.selectedWeekStart == historyWeek,
+            "唤醒通知不会把历史周视图拉回今天"
+        )
+        weekly.debugGoToCurrentWeek()
+
         // Delete the single-occurrence task through the row's trash button.
         guard let interval = reloadWeekly(),
               let oneOffRow = interval.documentView.debugRows.first(where: { $0.occurrence.title == "单次自检" }) else {
@@ -671,6 +721,145 @@ final class SelfTestRunner {
         }
         expect(content.bounds.width >= 400, "\(name) 宽度足够输入")
         expect(content.bounds.height >= 240, "\(name) 高度足够显示表单")
+    }
+
+    private struct ImportProcessResult {
+        let code: Int32
+        let stdout: String
+        let stderr: String
+    }
+
+    private func runImportProcess(directory: URL, template: URL) -> ImportProcessResult {
+        let process = Process()
+        let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        process.executableURL = executable
+        process.arguments = ["--import-weekly", template.path]
+        var environment = ProcessInfo.processInfo.environment
+        environment["DESKTODO_DATA_DIR"] = directory.path
+        process.environment = environment
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        do {
+            try process.run()
+            process.waitUntilExit()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            return ImportProcessResult(
+                code: process.terminationStatus,
+                stdout: String(data: outData, encoding: .utf8) ?? "",
+                stderr: String(data: errData, encoding: .utf8) ?? ""
+            )
+        } catch {
+            return ImportProcessResult(
+                code: 1,
+                stdout: "",
+                stderr: "无法启动导入进程：\(error.localizedDescription)"
+            )
+        }
+    }
+
+    private func checkImportCommandLockBehavior() {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeskTodoImportSelfTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        do {
+            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        } catch {
+            expect(false, "无法创建导入自检临时目录")
+            return
+        }
+
+        let templateURL = base.appendingPathComponent("template.json")
+        let templateJSON = """
+        {
+          "version": 1,
+          "categories": [{"name": "学习", "color": "#1F44E6"}],
+          "templates": [
+            {"title": "导入自检", "category": "学习", "start": "08:00", "durationMinutes": 30, "weekdays": [1, 2, 3, 4, 5, 6, 7]}
+          ]
+        }
+        """
+        let badTemplateURL = base.appendingPathComponent("bad-template.json")
+        do {
+            try Data(templateJSON.utf8).write(to: templateURL)
+            try Data("not json".utf8).write(to: badTemplateURL)
+        } catch {
+            expect(false, "无法写入导入自检模板文件")
+            return
+        }
+
+        let invalid = runImportProcess(directory: base.appendingPathComponent("invalid"), template: badTemplateURL)
+        expect(invalid.code != 0, "导入无效模板返回非零退出码")
+        expect(invalid.stderr.contains("导入失败"), "导入无效模板输出错误提示")
+
+        // While another Desk Todo process holds the same InstanceLock, import
+        // must refuse and leave the data directory untouched.
+        let lockedDirectory = base.appendingPathComponent("locked", isDirectory: true)
+        let lockURL = lockedDirectory.appendingPathComponent("instance.lock")
+        do {
+            try FileManager.default.createDirectory(at: lockedDirectory, withIntermediateDirectories: true)
+        } catch {
+            expect(false, "无法创建导入锁自检目录")
+            return
+        }
+        let busy: ImportProcessResult
+        switch InstanceLock.acquire(at: lockURL) {
+        case .acquired(let lock):
+            busy = withExtendedLifetime(lock) {
+                runImportProcess(directory: lockedDirectory, template: templateURL)
+            }
+        default:
+            expect(false, "自检无法获取临时数据目录锁")
+            return
+        }
+        expect(busy.code != 0, "数据目录已持锁时导入命令返回非零退出码")
+        expect(
+            !FileManager.default.fileExists(atPath: lockedDirectory.appendingPathComponent("weekly-plans.json").path),
+            "持锁时导入命令不会写入周计划文件"
+        )
+
+        // Without a competing lock the import succeeds and releases the lock
+        // when the command finishes.
+        let goodDirectory = base.appendingPathComponent("good", isDirectory: true)
+        let good = runImportProcess(directory: goodDirectory, template: templateURL)
+        expect(good.code == 0, "未持锁时导入命令成功退出")
+        expect(
+            FileManager.default.fileExists(atPath: goodDirectory.appendingPathComponent("weekly-plans.json").path),
+            "导入命令写入周计划文件"
+        )
+        switch InstanceLock.acquire(at: goodDirectory.appendingPathComponent("instance.lock")) {
+        case .acquired(_):
+            expect(true, "导入完成后释放数据目录锁")
+        default:
+            expect(false, "导入完成后释放数据目录锁")
+        }
+    }
+
+    private func checkWeeklySaveFailureUI() {
+        let blocker = dataDirectory.appendingPathComponent("save-blocker")
+        let blockedStoreURL = blocker.appendingPathComponent("weekly-plans.json")
+        do {
+            try Data("x".utf8).write(to: blocker)
+        } catch {
+            expect(false, "无法创建保存失败自检占位文件")
+            return
+        }
+        let failingStore = WeeklyPlanStore(fileURL: blockedStoreURL)
+        failingStore.load()
+        let sheet = WeeklyReviewSheet.debugMakeSheet(
+            store: failingStore,
+            weekStart: failingStore.currentWeekStart
+        )
+        sheet.debugReviewTextView.string = "保存失败时不应显示已保存"
+        sheet.debugSaveButton.performClick(nil)
+        expect(failingStore.review(weekStarting: failingStore.currentWeekStart) == nil, "保存失败时复盘不会写入内存状态")
+        expect(
+            sheet.debugStatusLabel.stringValue.contains("失败"),
+            "保存失败时复盘面板显示错误而不是已保存（实际状态：\(sheet.debugStatusLabel.stringValue)）"
+        )
+        expect(sheet.debugStatusLabel.stringValue != "已保存", "保存失败时复盘面板不会显示已保存")
     }
 
     private func checkEditorSheetsLayout() {

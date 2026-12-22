@@ -687,7 +687,7 @@ final class TaskEditorSheet: NSObject {
                     from: date
                 )
                 guard created != nil else {
-                    showError("无法保存周期任务，请检查输入")
+                    showError(store.lastSaveError ?? "无法保存周期任务，请检查输入")
                     return
                 }
             } else {
@@ -700,7 +700,7 @@ final class TaskEditorSheet: NSObject {
                     durationMinutes: duration
                 )
                 guard created != nil else {
-                    showError("无法保存任务，请检查输入")
+                    showError(store.lastSaveError ?? "无法保存任务，请检查输入")
                     return
                 }
             }
@@ -731,7 +731,7 @@ final class TaskEditorSheet: NSObject {
                 scope: scope
             )
             guard updated else {
-                showError("无法保存修改，请检查输入")
+                showError(store.lastSaveError ?? "无法保存修改，请检查输入")
                 return
             }
         }
@@ -1062,7 +1062,7 @@ final class TemplateEditorSheet: NSObject {
         }
 
         if let template = editingTemplate {
-            _ = store.updateTemplate(
+            let updated = store.updateTemplate(
                 id: template.id,
                 title: title,
                 categoryId: categoryId,
@@ -1071,6 +1071,11 @@ final class TemplateEditorSheet: NSObject {
                 timeLabel: timeLabel,
                 durationMinutes: duration
             )
+            // `false` with no save error means the form matched the template.
+            if !updated, let error = store.lastSaveError {
+                showError(error)
+                return
+            }
         } else {
             let created = store.addTemplate(
                 title: title,
@@ -1083,7 +1088,7 @@ final class TemplateEditorSheet: NSObject {
                 from: selectedDate
             )
             guard created != nil else {
-                showError("无法保存周期任务，请检查输入")
+                showError(store.lastSaveError ?? "无法保存周期任务，请检查输入")
                 return
             }
         }

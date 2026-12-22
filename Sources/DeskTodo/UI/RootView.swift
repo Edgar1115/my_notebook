@@ -156,6 +156,12 @@ final class RootView: NSView, NSTextFieldDelegate {
             name: .NSCalendarDayChanged,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(dayChanged(_:)),
+            name: .NSSystemClockDidChange,
+            object: nil
+        )
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(dayChanged(_:)),
@@ -316,9 +322,11 @@ final class RootView: NSView, NSTextFieldDelegate {
 
     @objc private func dayChanged(_ notification: Notification) {
         needsDisplay = true
-        // Roll the highlighted "today", regenerate the week if Monday arrived,
-        // and let the weekly document refresh its date-aware state.
-        weeklyView?.reload()
+        // Roll the highlighted "today", generate the new current week even if
+        // the app stayed open across midnight/week boundaries, and let the
+        // weekly view update (following today or preserving a history view).
+        weeklyStore.ensureCurrentWeek()
+        weeklyView?.handleDayOrWakeChange()
     }
 
     private func updatePinButton() {

@@ -154,6 +154,12 @@ final class WeeklyReviewSheet: NSObject {
         return sheet.panel
     }
 
+    static func debugMakeSheet(store: WeeklyPlanStore, weekStart: LocalDate) -> WeeklyReviewSheet {
+        let sheet = WeeklyReviewSheet(store: store, weekStart: weekStart)
+        sheet.prepareUI()
+        return sheet
+    }
+
     private func prepareUI() {
         let views: [NSView] = [
             headingLabel, prevButton, nextButton, todayButton, weekLabel, historyLabel, historyPopup,
@@ -266,7 +272,9 @@ final class WeeklyReviewSheet: NSObject {
         let review = store.review(weekStarting: start)
         reviewTextView.string = review?.review ?? ""
         goalsTextView.string = review?.nextWeekGoals ?? ""
-        if review == nil {
+        if showSaveErrorIfNeeded() {
+            // Keep the error visible instead of claiming the draft was saved.
+        } else if review == nil {
             statusLabel.stringValue = "尚未保存复盘"
             statusLabel.textColor = Palette.inkTertiary
         } else {
@@ -274,6 +282,14 @@ final class WeeklyReviewSheet: NSObject {
             statusLabel.textColor = Palette.inkTertiary
         }
         rebuildHistory(selecting: start)
+    }
+
+    @discardableResult
+    private func showSaveErrorIfNeeded() -> Bool {
+        guard let error = store.lastSaveError else { return false }
+        statusLabel.stringValue = error
+        statusLabel.textColor = Palette.danger
+        return true
     }
 
     private func rebuildHistory(selecting start: LocalDate) {
@@ -302,6 +318,10 @@ final class WeeklyReviewSheet: NSObject {
             review: reviewTextView.string,
             nextWeekGoals: goalsTextView.string
         )
+        if showSaveErrorIfNeeded() {
+            rebuildHistory(selecting: currentWeekStart)
+            return false
+        }
         if showStatus || changed {
             statusLabel.stringValue = "已保存"
             statusLabel.textColor = Palette.accent
@@ -363,5 +383,6 @@ final class WeeklyReviewSheet: NSObject {
     var debugHistoryPopup: NSPopUpButton { historyPopup }
     var debugStatsLabel: NSTextField { statsLabel }
     var debugSaveButton: NSButton { saveButton }
+    var debugStatusLabel: NSTextField { statusLabel }
     var debugCurrentWeekStart: LocalDate { currentWeekStart }
 }

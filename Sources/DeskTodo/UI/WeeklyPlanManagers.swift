@@ -216,7 +216,11 @@ final class TemplateManagerSheet: NSObject {
         }
         listView.onDelete = { [weak self] id in
             guard let self else { return }
-            self.store.deleteTemplate(id: id)
+            let deleted = self.store.deleteTemplate(id: id)
+            if !deleted, let error = self.store.lastSaveError {
+                fputs("Desk Todo: \(error)\n", stderr)
+                NSSound.beep()
+            }
             self.reloadList()
         }
 
@@ -648,18 +652,18 @@ final class CategoryManagerSheet: NSObject {
                 guard let existing = store.category(id: id) else { continue }
                 if existing.name != entry.name || existing.colorHex != entry.colorHex {
                     guard store.updateCategory(id: id, name: entry.name, colorHex: entry.colorHex) else {
-                        showError("无法保存分类「\(entry.name)」")
+                        showError(store.lastSaveError ?? "无法保存分类「\(entry.name)」")
                         return
                     }
                 }
             } else if store.addCategory(name: entry.name, colorHex: entry.colorHex) == nil {
-                showError("无法添加分类「\(entry.name)」")
+                showError(store.lastSaveError ?? "无法添加分类「\(entry.name)」")
                 return
             }
         }
         for id in removedIds {
             if !store.deleteCategory(id: id) {
-                showError("无法删除分类（可能正在使用）")
+                showError(store.lastSaveError ?? "无法删除分类（可能正在使用）")
                 return
             }
         }

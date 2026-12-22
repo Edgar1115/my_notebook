@@ -18,6 +18,7 @@ public final class WeeklyPlanStore {
     private enum StoreError: Error, CustomStringConvertible {
         case unsupportedVersion(Int)
         case malformed(String)
+        case writesBlocked
 
         var description: String {
             switch self {
@@ -25,6 +26,8 @@ public final class WeeklyPlanStore {
                 return "版本不受支持（v\(version)）"
             case .malformed(let reason):
                 return reason
+            case .writesBlocked:
+                return "原始数据文件损坏且备份失败，已禁止覆盖原文件"
             }
         }
     }
@@ -39,8 +42,9 @@ public final class WeeklyPlanStore {
     public private(set) var lastLoadIssue: String?
     public private(set) var lastSaveError: String?
 
-    /// Called after every successful mutation (and after a failed save, so the
-    /// UI can reflect the in-memory state and show an error).
+    /// Called after every successful mutation. A failed save rolls the state
+    /// back and reports through `onError`/`lastSaveError` instead, so listeners
+    /// do not re-enter a failing write.
     public var onChange: (() -> Void)?
     public var onError: ((String) -> Void)?
 
@@ -48,6 +52,9 @@ public final class WeeklyPlanStore {
     private let now: () -> Date
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    /// Set when a corrupt original could not be moved aside; every later write
+    /// is refused so the only copy of the original file is never overwritten.
+    private var writesBlocked = false
 
     public init(
         fileURL: URL,
@@ -127,6 +134,7 @@ public final class WeeklyPlanStore {
     public func load() {
         lastLoadIssue = nil
         lastSaveError = nil
+        writesBlocked = false
         guard fileManager.fileExists(atPath: fileURL.path) else {
             categories = TaskCategory.defaultCategories
             templates = []
@@ -223,13 +231,22 @@ public final class WeeklyPlanStore {
                 }
                 cleanedOccurrences.append(occurrence)
             }
+            var cleanedExceptions: [WeeklyTaskException] = []
+            var seenExceptions = Set<String>()
+            for exception in stored.exceptions {
+                let key = Self.exceptionKey(templateId: exception.templateId, date: exception.date)
+                guard !seenExceptions.contains(key) else { continue }
+                seenExceptions.insert(key)
+                cleanedExceptions.append(exception)
+            }
             // A week that is actually listed in the file counts as generated,
             // even if the user deleted every task in it.
             byStart[start] = WeeklyPlanWeek(
                 weekStart: start,
                 generatedAt: stored.generatedAt,
                 occurrences: sortedOccurrences(cleanedOccurrences),
-                review: stored.review
+                review: stored.review,
+                exceptions: cleanedExceptions
             )
             order.append(start)
         }
@@ -239,14 +256,14 @@ public final class WeeklyPlanStore {
     private func recoverFromCorruptFile(reason: String) {
         let backupURL = makeBackupURL()
         do {
-            if let backupURL {
-                try fileManager.moveItem(at: fileURL, to: backupURL)
-                lastLoadIssue = "周计划文件无法读取（\(reason)），已备份为 \(backupURL.lastPathComponent)"
-            } else {
-                lastLoadIssue = "周计划文件无法读取（\(reason)），已从空计划开始"
+            guard let backupURL else {
+                throw StoreError.malformed("无法生成备份文件名")
             }
+            try fileManager.moveItem(at: fileURL, to: backupURL)
+            lastLoadIssue = "周计划文件无法读取（\(reason)），已备份为 \(backupURL.lastPathComponent)"
         } catch {
-            lastLoadIssue = "周计划文件无法读取（\(reason)），且备份失败：\(error.localizedDescription)"
+            writesBlocked = true
+            lastLoadIssue = "周计划文件无法读取（\(reason)），且备份失败：\(error.localizedDescription)；为避免覆盖原文件，本次不会写入周计划文件"
         }
         categories = TaskCategory.defaultCategories
         templates = []
@@ -320,20 +337,121 @@ public final class WeeklyPlanStore {
         list.sorted(by: Self.occurrenceComesBefore)
     }
 
+    // MARK: - Exceptions and transactions
+
+    private static func exceptionKey(templateId: UUID, date: LocalDate) -> String {
+        "\(templateId.uuidString)|\(date.iso)"
+    }
+
+    private func exception(
+        templateId: UUID,
+        date: LocalDate,
+        inWeek index: Int
+    ) -> WeeklyTaskException? {
+        weeks[index].exceptions.first {
+            $0.templateId == templateId && $0.date == date
+        }
+    }
+
+    private func hasException(
+        templateId: UUID,
+        date: LocalDate,
+        inWeek index: Int
+    ) -> Bool {
+        exception(templateId: templateId, date: date, inWeek: index) != nil
+    }
+
+    private func setException(_ exception: WeeklyTaskException, weekIndex: Int) {
+        weeks[weekIndex].exceptions.removeAll {
+            $0.templateId == exception.templateId && $0.date == exception.date
+        }
+        weeks[weekIndex].exceptions.append(exception)
+        weeks[weekIndex].exceptions.sort {
+            if $0.date != $1.date { return $0.date < $1.date }
+            return $0.templateId.uuidString < $1.templateId.uuidString
+        }
+    }
+
+    private func removeException(templateId: UUID, date: LocalDate, weekIndex: Int) {
+        weeks[weekIndex].exceptions.removeAll {
+            $0.templateId == templateId && $0.date == date
+        }
+    }
+
+    private struct StateSnapshot {
+        let categories: [TaskCategory]
+        let templates: [WeeklyTaskTemplate]
+        let weeks: [WeeklyPlanWeek]
+    }
+
+    private func takeSnapshot() -> StateSnapshot {
+        StateSnapshot(categories: categories, templates: templates, weeks: weeks)
+    }
+
+    private func restore(_ snapshot: StateSnapshot) {
+        categories = snapshot.categories
+        templates = snapshot.templates
+        weeks = snapshot.weeks
+    }
+
+    private func failureMessage(for error: Error) -> String {
+        let reason = (error as? StoreError)?.description ?? error.localizedDescription
+        return "保存周计划失败：\(reason)"
+    }
+
+    /// Persists the current in-memory state. On failure the snapshot is
+    /// restored so a failed save never looks like a successful mutation.
+    @discardableResult
+    private func commitOrRollback(_ snapshot: StateSnapshot) -> Bool {
+        do {
+            try persist()
+            lastSaveError = nil
+            onChange?()
+            return true
+        } catch {
+            restore(snapshot)
+            let message = failureMessage(for: error)
+            lastSaveError = message
+            onError?(message)
+            return false
+        }
+    }
+
+    private func commitOrThrow(_ snapshot: StateSnapshot) throws {
+        do {
+            try persist()
+            lastSaveError = nil
+            onChange?()
+        } catch {
+            restore(snapshot)
+            let reason = (error as? StoreError)?.description ?? error.localizedDescription
+            lastSaveError = "保存周计划失败：\(reason)"
+            onError?(lastSaveError ?? "保存周计划失败")
+            throw WeeklyPlanImportError.saveFailed(reason)
+        }
+    }
+
     // MARK: - Week generation
 
     /// Returns the week record, generating it from current templates the first
     /// time it is requested. Never regenerates an existing week, so completion
-    /// records and one-off edits are never duplicated or lost.
+    /// records and one-off edits are never duplicated or lost. Returns nil when
+    /// a newly generated week could not be saved.
     @discardableResult
-    public func ensureWeek(startingAt rawStart: LocalDate) -> WeeklyPlanWeek {
+    public func ensureWeek(startingAt rawStart: LocalDate) -> WeeklyPlanWeek? {
+        lastSaveError = nil
+        let snapshot = takeSnapshot()
         let (index, created) = ensureWeekRecord(rawStart)
-        if created { commit() }
+        if created {
+            guard commitOrRollback(snapshot) else { return nil }
+            let start = normalizedWeekStart(rawStart)
+            return weeks.first(where: { $0.weekStart == start })
+        }
         return weeks[index]
     }
 
     @discardableResult
-    public func ensureCurrentWeek() -> WeeklyPlanWeek {
+    public func ensureCurrentWeek() -> WeeklyPlanWeek? {
         ensureWeek(startingAt: currentWeekStart)
     }
 
@@ -455,6 +573,7 @@ public final class WeeklyPlanStore {
         appliedInWeekStarting rawDisplayedWeek: LocalDate? = nil,
         from selectedDate: LocalDate? = nil
     ) -> WeeklyTaskTemplate? {
+        lastSaveError = nil
         let days = WeeklyPlanValidation.normalizedWeekdays(weekdays)
         guard !days.isEmpty,
               let fields = normalizeTaskFields(
@@ -466,6 +585,7 @@ public final class WeeklyPlanStore {
               ) else {
             return nil
         }
+        let snapshot = takeSnapshot()
         let timestamp = now()
         let creationDay = LocalDate(date: timestamp, calendar: calendar)
         let currentStart = currentWeekStart
@@ -504,7 +624,7 @@ public final class WeeklyPlanStore {
                 weeks[index].occurrences = sortedOccurrences(weeks[index].occurrences)
             }
         }
-        commit()
+        guard commitOrRollback(snapshot) else { return nil }
         return template
     }
 
@@ -537,6 +657,7 @@ public final class WeeklyPlanStore {
         timeLabel: String? = nil,
         durationMinutes: Int
     ) -> Bool {
+        lastSaveError = nil
         let days = WeeklyPlanValidation.normalizedWeekdays(weekdays)
         guard !days.isEmpty,
               let fields = normalizeTaskFields(
@@ -558,6 +679,7 @@ public final class WeeklyPlanStore {
             && existing.durationMinutes == fields.durationMinutes
         guard !unchanged else { return false }
 
+        let snapshot = takeSnapshot()
         let timestamp = now()
         let updated = WeeklyTaskTemplate(
             id: existing.id,
@@ -576,42 +698,64 @@ public final class WeeklyPlanStore {
         for index in weeks.indices where weeks[index].weekStart > currentStart {
             reconcile(weekIndex: index, template: updated, timestamp: timestamp)
         }
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
     /// Deletes a template. Archived and current weeks keep their snapshots;
-    /// future weeks drop linked uncompleted occurrences, while completed ones
-    /// are preserved as detached records.
+    /// future weeks drop ordinary linked uncompleted occurrences, while
+    /// completed ones, single-edited exceptions and occurrences with recorded
+    /// actual time are preserved as detached records.
     @discardableResult
     public func deleteTemplate(id: UUID) -> Bool {
+        lastSaveError = nil
         guard let templateIndex = templates.firstIndex(where: { $0.id == id }) else {
             return false
         }
+        let snapshot = takeSnapshot()
         templates.remove(at: templateIndex)
         let currentStart = currentWeekStart
         for index in weeks.indices where weeks[index].weekStart > currentStart {
+            let modifiedDates = Set(
+                weeks[index].exceptions
+                    .filter { $0.templateId == id && $0.kind == .modified }
+                    .map(\.date)
+            )
             weeks[index].occurrences = sortedOccurrences(
                 weeks[index].occurrences.compactMap { occurrence in
                     guard occurrence.templateId == id else { return occurrence }
-                    if occurrence.isDone {
-                        var copy = occurrence
-                        copy.templateId = nil
-                        return copy
-                    }
-                    return nil
+                    let keep = occurrence.isDone
+                        || occurrence.actualMinutes != nil
+                        || modifiedDates.contains(occurrence.date)
+                    guard keep else { return nil }
+                    var copy = occurrence
+                    copy.templateId = nil
+                    return copy
                 }
             )
+            weeks[index].exceptions.removeAll { $0.templateId == id }
         }
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
     /// Rebuilds a future week's linked, not-yet-completed occurrences from the
-    /// template while preserving completed ones and detached/one-off ones.
-    private func reconcile(weekIndex: Int, template: WeeklyTaskTemplate, timestamp: Date) {
+    /// template while preserving completed ones, single-edited/deleted
+    /// exceptions, occurrences with recorded actual time and detached/one-off
+    /// ones.
+    private func reconcile(
+        weekIndex: Int,
+        template: WeeklyTaskTemplate,
+        timestamp: Date,
+        notBefore: LocalDate? = nil,
+        preservingBefore: LocalDate? = nil
+    ) {
         let weekStart = weeks[weekIndex].weekStart
-        let desired = matchingDates(for: template, weekStart: weekStart)
+        let exceptionDates = Set(
+            weeks[weekIndex].exceptions
+                .filter { $0.templateId == template.id }
+                .map(\.date)
+        )
+        let desired = matchingDates(for: template, weekStart: weekStart, notBefore: notBefore)
+            .filter { !exceptionDates.contains($0) }
         let desiredSet = Set(desired)
         var kept: [WeeklyTaskOccurrence] = []
         var covered = Set<LocalDate>()
@@ -621,7 +765,41 @@ public final class WeeklyPlanStore {
                 kept.append(occurrence)
                 continue
             }
+            if let preservingBefore, occurrence.date < preservingBefore {
+                kept.append(occurrence)
+                continue
+            }
+            if let exception = exception(
+                templateId: template.id,
+                date: occurrence.date,
+                inWeek: weekIndex
+            ) {
+                if exception.kind == .modified {
+                    kept.append(occurrence)
+                    covered.insert(occurrence.date)
+                } else if occurrence.isDone || occurrence.actualMinutes != nil {
+                    var preserved = occurrence
+                    preserved.templateId = nil
+                    kept.append(preserved)
+                }
+                continue
+            }
             if occurrence.isDone {
+                kept.append(occurrence)
+                covered.insert(occurrence.date)
+                continue
+            }
+            if occurrence.actualMinutes != nil {
+                // Recorded actual time belongs to the user, not the template.
+                // Keep the occurrence (and association) even when its date was
+                // removed from the template, updating it only when still planned.
+                if desiredSet.contains(occurrence.date), !covered.contains(occurrence.date) {
+                    occurrence.title = template.title
+                    occurrence.categoryId = template.categoryId
+                    occurrence.startMinute = template.startMinute
+                    occurrence.timeLabel = template.timeLabel
+                    occurrence.durationMinutes = template.durationMinutes
+                }
                 kept.append(occurrence)
                 covered.insert(occurrence.date)
                 continue
@@ -656,6 +834,7 @@ public final class WeeklyPlanStore {
         durationMinutes: Int,
         actualMinutes: Int? = nil
     ) -> WeeklyTaskOccurrence? {
+        lastSaveError = nil
         guard let fields = normalizeTaskFields(
                 title: title,
                 categoryId: categoryId,
@@ -666,6 +845,7 @@ public final class WeeklyPlanStore {
               WeeklyPlanValidation.validActualMinutes(actualMinutes) else {
             return nil
         }
+        let snapshot = takeSnapshot()
         let (weekIndex, _) = ensureWeekRecord(date)
         let occurrence = WeeklyTaskOccurrence(
             date: date,
@@ -680,7 +860,7 @@ public final class WeeklyPlanStore {
         )
         weeks[weekIndex].occurrences.append(occurrence)
         weeks[weekIndex].occurrences = sortedOccurrences(weeks[weekIndex].occurrences)
-        commit()
+        guard commitOrRollback(snapshot) else { return nil }
         return occurrence
     }
 
@@ -688,21 +868,24 @@ public final class WeeklyPlanStore {
 
     @discardableResult
     public func toggleOccurrence(id: UUID) -> Bool {
+        lastSaveError = nil
         guard let weekIndex = weeks.firstIndex(where: { $0.occurrences.contains(where: { $0.id == id }) }),
               let occurrenceIndex = weeks[weekIndex].occurrences.firstIndex(where: { $0.id == id }) else {
             return false
         }
+        let snapshot = takeSnapshot()
         weeks[weekIndex].occurrences[occurrenceIndex].isDone.toggle()
         weeks[weekIndex].occurrences[occurrenceIndex].completedAt =
             weeks[weekIndex].occurrences[occurrenceIndex].isDone ? now() : nil
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
     /// Records or clears actual time spent. This never happens automatically:
-    /// checking a task off leaves `actualMinutes` untouched.
+    /// checking a task off leaves `actualMinutes` untouched, and recording
+    /// actual time never detaches a recurring occurrence from its template.
     @discardableResult
     public func setActualMinutes(id: UUID, minutes: Int?) -> Bool {
+        lastSaveError = nil
         guard WeeklyPlanValidation.validActualMinutes(minutes),
               let weekIndex = weeks.firstIndex(where: { $0.occurrences.contains(where: { $0.id == id }) }),
               let occurrenceIndex = weeks[weekIndex].occurrences.firstIndex(where: { $0.id == id }) else {
@@ -711,16 +894,18 @@ public final class WeeklyPlanStore {
         guard weeks[weekIndex].occurrences[occurrenceIndex].actualMinutes != minutes else {
             return false
         }
+        let snapshot = takeSnapshot()
         weeks[weekIndex].occurrences[occurrenceIndex].actualMinutes = minutes
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
-    /// Edits an occurrence. With `.occurrenceOnly` the occurrence is detached
-    /// from its template (which stays unchanged). With `.template` the
-    /// template is updated too: this occurrence changes, and linked,
-    /// not-yet-completed occurrences after it in the current and future weeks
-    /// follow; archived weeks and completed records are untouched.
+    /// Edits an occurrence. With `.occurrenceOnly` the occurrence keeps its
+    /// template id/date association and is recorded as a modified exception,
+    /// so template updates, re-imports and future syncs never overwrite it or
+    /// generate a duplicate for that date. With `.template` the template is
+    /// updated too: this occurrence changes, and linked, not-yet-completed
+    /// occurrences after it in the current and future weeks follow; archived
+    /// weeks, completed records and modified exceptions are untouched.
     @discardableResult
     public func updateOccurrence(
         id: UUID,
@@ -732,6 +917,7 @@ public final class WeeklyPlanStore {
         actualMinutes: Int? = nil,
         scope: RecurringEditScope = .occurrenceOnly
     ) -> Bool {
+        lastSaveError = nil
         guard let fields = normalizeTaskFields(
                 title: title,
                 categoryId: categoryId,
@@ -744,7 +930,7 @@ public final class WeeklyPlanStore {
               let occurrenceIndex = weeks[weekIndex].occurrences.firstIndex(where: { $0.id == id }) else {
             return false
         }
-
+        let snapshot = takeSnapshot()
         let timestamp = now()
         let original = weeks[weekIndex].occurrences[occurrenceIndex]
         let templateId: UUID? = original.templateId.flatMap { candidate in
@@ -760,12 +946,24 @@ public final class WeeklyPlanStore {
         updated.durationMinutes = fields.durationMinutes
         updated.actualMinutes = actualMinutes
         if effectiveScope == .occurrenceOnly {
-            updated.templateId = nil
+            // Keep the original template id and date association; the
+            // exception record tells template reconciliation to leave it alone.
+            if let originalTemplateId = original.templateId {
+                setException(
+                    WeeklyTaskException(
+                        templateId: originalTemplateId,
+                        date: original.date,
+                        kind: .modified
+                    ),
+                    weekIndex: weekIndex
+                )
+            }
         }
         weeks[weekIndex].occurrences[occurrenceIndex] = updated
 
         if effectiveScope == .template, let templateId,
            let templateIndex = templates.firstIndex(where: { $0.id == templateId }) {
+            removeException(templateId: templateId, date: original.date, weekIndex: weekIndex)
             let existingTemplate = templates[templateIndex]
             let updatedTemplate = WeeklyTaskTemplate(
                 id: existingTemplate.id,
@@ -788,7 +986,8 @@ public final class WeeklyPlanStore {
                     let other = weeks[index].occurrences[otherIndex]
                     guard other.templateId == templateId,
                           !other.isDone,
-                          other.date > originalDate else {
+                          other.date > originalDate,
+                          !hasException(templateId: templateId, date: other.date, inWeek: index) else {
                         continue
                     }
                     weeks[index].occurrences[otherIndex].title = updatedTemplate.title
@@ -801,25 +1000,33 @@ public final class WeeklyPlanStore {
         }
 
         weeks[weekIndex].occurrences = sortedOccurrences(weeks[weekIndex].occurrences)
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
     @discardableResult
     public func deleteOccurrence(id: UUID) -> Bool {
+        lastSaveError = nil
         guard let weekIndex = weeks.firstIndex(where: { $0.occurrences.contains(where: { $0.id == id }) }),
               let occurrenceIndex = weeks[weekIndex].occurrences.firstIndex(where: { $0.id == id }) else {
             return false
         }
+        let snapshot = takeSnapshot()
+        let original = weeks[weekIndex].occurrences[occurrenceIndex]
+        if let templateId = original.templateId {
+            setException(
+                WeeklyTaskException(templateId: templateId, date: original.date, kind: .deleted),
+                weekIndex: weekIndex
+            )
+        }
         weeks[weekIndex].occurrences.remove(at: occurrenceIndex)
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
     // MARK: - Weekly review
 
     @discardableResult
     public func setReview(weekStarting rawStart: LocalDate, review: String, nextWeekGoals: String) -> Bool {
+        lastSaveError = nil
         let start = normalizedWeekStart(rawStart)
         let trimmedReview = review.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedGoals = nextWeekGoals.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -827,17 +1034,21 @@ public final class WeeklyPlanStore {
             ? nil
             : WeeklyReview(review: trimmedReview, nextWeekGoals: trimmedGoals, updatedAt: now())
 
+        let snapshot = takeSnapshot()
         let (weekIndex, _) = ensureWeekRecord(start)
         let existing = weeks[weekIndex].review
-        if existing == nil && newReview == nil { return false }
+        if existing == nil && newReview == nil {
+            restore(snapshot)
+            return false
+        }
         if let existing, let newReview,
            existing.review == newReview.review,
            existing.nextWeekGoals == newReview.nextWeekGoals {
+            restore(snapshot)
             return false
         }
         weeks[weekIndex].review = newReview
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
     // MARK: - Statistics
@@ -920,19 +1131,22 @@ public final class WeeklyPlanStore {
 
     @discardableResult
     public func addCategory(name: String, colorHex: String) -> TaskCategory? {
+        lastSaveError = nil
         let normalized = WeeklyPlanValidation.categoryName(name)
         guard !normalized.isEmpty, let hex = ColorHex.normalize(colorHex) else { return nil }
         guard !categories.contains(where: { $0.name.caseInsensitiveCompare(normalized) == .orderedSame }) else {
             return nil
         }
+        let snapshot = takeSnapshot()
         let category = TaskCategory(name: normalized, colorHex: hex)
         categories.append(category)
-        commit()
+        guard commitOrRollback(snapshot) else { return nil }
         return category
     }
 
     @discardableResult
     public func updateCategory(id: UUID, name: String, colorHex: String) -> Bool {
+        lastSaveError = nil
         let normalized = WeeklyPlanValidation.categoryName(name)
         guard !normalized.isEmpty, let hex = ColorHex.normalize(colorHex) else { return false }
         guard let index = categories.firstIndex(where: { $0.id == id }) else { return false }
@@ -944,10 +1158,10 @@ public final class WeeklyPlanStore {
         guard categories[index].name != normalized || categories[index].colorHex != hex else {
             return false
         }
+        let snapshot = takeSnapshot()
         categories[index].name = normalized
         categories[index].colorHex = hex
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
     public func isCategoryInUse(id: UUID) -> Bool {
@@ -961,14 +1175,15 @@ public final class WeeklyPlanStore {
     /// their category by accident.
     @discardableResult
     public func deleteCategory(id: UUID) -> Bool {
+        lastSaveError = nil
         guard categories.count > 1,
               let index = categories.firstIndex(where: { $0.id == id }),
               !isCategoryInUse(id: id) else {
             return false
         }
+        let snapshot = takeSnapshot()
         categories.remove(at: index)
-        commit()
-        return true
+        return commitOrRollback(snapshot)
     }
 
     // MARK: - Import
@@ -984,168 +1199,172 @@ public final class WeeklyPlanStore {
 
     /// Applies a locally supplied plan template. Categories are matched by
     /// name; templates are upserted by title. The current and future weeks are
-    /// reconciled idempotently (no duplicates, completed occurrences kept),
-    /// while archived weeks stay untouched.
+    /// reconciled idempotently (no duplicates, completed occurrences and
+    /// single-edit/delete exceptions kept), archived weeks stay untouched, and
+    /// the current week only starts generating/updating from the import day.
+    /// A failed save rolls back all changes and throws `.saveFailed`.
     @discardableResult
     public func importPlan(_ plan: WeeklyPlanImport) throws -> ImportResult {
-        var categoriesAdded = 0
-        var categoriesUpdated = 0
-        var templatesAdded = 0
-        var templatesUpdated = 0
+        lastSaveError = nil
+        let snapshot = takeSnapshot()
+        do {
+            var categoriesAdded = 0
+            var categoriesUpdated = 0
+            var templatesAdded = 0
+            var templatesUpdated = 0
 
-        for entry in plan.categories {
-            let name = WeeklyPlanValidation.categoryName(entry.name)
-            guard !name.isEmpty else {
-                throw WeeklyPlanImportError.invalidCategory("分类名称为空")
-            }
-            var hex: String?
-            if let raw = entry.colorHex {
-                guard let normalized = ColorHex.normalize(raw) else {
-                    throw WeeklyPlanImportError.invalidCategory("分类「\(name)」的颜色格式应为 #RRGGBB")
+            for entry in plan.categories {
+                let name = WeeklyPlanValidation.categoryName(entry.name)
+                guard !name.isEmpty else {
+                    throw WeeklyPlanImportError.invalidCategory("分类名称为空")
                 }
-                hex = normalized
-            }
-            if let index = categories.firstIndex(where: {
-                $0.name.caseInsensitiveCompare(name) == .orderedSame
-            }) {
-                if let hex, categories[index].colorHex != hex {
-                    categories[index].colorHex = hex
-                    categoriesUpdated += 1
-                }
-            } else {
-                let fallback = hex
-                    ?? TaskCategory.fallbackColors[categories.count % TaskCategory.fallbackColors.count]
-                categories.append(TaskCategory(name: name, colorHex: fallback))
-                categoriesAdded += 1
-            }
-        }
-
-        let currentStart = currentWeekStart
-        let importAnchor = currentStart.date(in: calendar)
-        var importedTemplateIds: [UUID] = []
-
-        for entry in plan.templates {
-            let title = WeeklyPlanValidation.title(entry.title)
-            guard !title.isEmpty else {
-                throw WeeklyPlanImportError.invalidTemplate("title 为空")
-            }
-            let categoryName = WeeklyPlanValidation.categoryName(entry.categoryName)
-            guard !categoryName.isEmpty else {
-                throw WeeklyPlanImportError.invalidTemplate("「\(title)」缺少 category")
-            }
-            let categoryId: UUID
-            if let existingCategory = categories.first(where: {
-                $0.name.caseInsensitiveCompare(categoryName) == .orderedSame
-            }) {
-                categoryId = existingCategory.id
-            } else {
                 var hex: String?
                 if let raw = entry.colorHex {
                     guard let normalized = ColorHex.normalize(raw) else {
-                        throw WeeklyPlanImportError.invalidTemplate("「\(title)」的颜色格式应为 #RRGGBB")
+                        throw WeeklyPlanImportError.invalidCategory("分类「\(name)」的颜色格式应为 #RRGGBB")
                     }
                     hex = normalized
                 }
-                let fallback = hex
-                    ?? TaskCategory.fallbackColors[categories.count % TaskCategory.fallbackColors.count]
-                let newCategory = TaskCategory(name: categoryName, colorHex: fallback)
-                categories.append(newCategory)
-                categoryId = newCategory.id
-                categoriesAdded += 1
+                if let index = categories.firstIndex(where: {
+                    $0.name.caseInsensitiveCompare(name) == .orderedSame
+                }) {
+                    if let hex, categories[index].colorHex != hex {
+                        categories[index].colorHex = hex
+                        categoriesUpdated += 1
+                    }
+                } else {
+                    let fallback = hex
+                        ?? TaskCategory.fallbackColors[categories.count % TaskCategory.fallbackColors.count]
+                    categories.append(TaskCategory(name: name, colorHex: fallback))
+                    categoriesAdded += 1
+                }
             }
 
-            let days = WeeklyPlanValidation.normalizedWeekdays(entry.weekdays)
-            guard !days.isEmpty else {
-                throw WeeklyPlanImportError.invalidTemplate("「\(title)」至少要选择一天")
-            }
-            guard WeeklyPlanValidation.validDuration(entry.durationMinutes) else {
-                throw WeeklyPlanImportError.invalidTemplate("「\(title)」的 durationMinutes 应为 1–1440")
-            }
-            guard let resolved = WeeklyPlanValidation.resolvedTime(
-                startMinute: entry.startMinute,
-                timeLabel: entry.timeLabel
-            ) else {
-                throw WeeklyPlanImportError.invalidTemplate("「\(title)」的开始时间无效")
-            }
             let timestamp = now()
+            let importDay = LocalDate(date: timestamp, calendar: calendar)
+            let currentStart = LocalDate.weekStart(for: importDay, calendar: calendar)
+            var importedTemplateIds: [UUID] = []
 
-            if let index = templates.firstIndex(where: {
-                $0.title.caseInsensitiveCompare(title) == .orderedSame
-            }) {
-                let existing = templates[index]
-                let updated = WeeklyTaskTemplate(
-                    id: existing.id,
-                    title: title,
-                    categoryId: categoryId,
-                    weekdays: days,
-                    startMinute: resolved.startMinute,
-                    timeLabel: resolved.timeLabel,
-                    durationMinutes: entry.durationMinutes,
-                    createdAt: existing.createdAt,
-                    updatedAt: timestamp
-                )
-                let changed = existing.title != updated.title
-                    || existing.categoryId != updated.categoryId
-                    || existing.weekdays != updated.weekdays
-                    || existing.startMinute != updated.startMinute
-                    || existing.timeLabel != updated.timeLabel
-                    || existing.durationMinutes != updated.durationMinutes
-                templates[index] = updated
-                if changed { templatesUpdated += 1 }
-                importedTemplateIds.append(updated.id)
-            } else {
-                // Anchor imported templates at Monday so the current week is
-                // complete, while earlier weeks still never get generated.
-                let template = WeeklyTaskTemplate(
-                    title: title,
-                    categoryId: categoryId,
-                    weekdays: days,
-                    startMinute: resolved.startMinute,
-                    timeLabel: resolved.timeLabel,
-                    durationMinutes: entry.durationMinutes,
-                    createdAt: importAnchor,
-                    updatedAt: timestamp
-                )
-                templates.append(template)
-                templatesAdded += 1
-                importedTemplateIds.append(template.id)
-            }
-        }
+            for entry in plan.templates {
+                let title = WeeklyPlanValidation.title(entry.title)
+                guard !title.isEmpty else {
+                    throw WeeklyPlanImportError.invalidTemplate("title 为空")
+                }
+                let normalizedCategory = WeeklyPlanValidation.categoryName(entry.categoryName)
+                let categoryName = normalizedCategory.isEmpty ? "其他" : normalizedCategory
+                let categoryId: UUID
+                if let existingCategory = categories.first(where: {
+                    $0.name.caseInsensitiveCompare(categoryName) == .orderedSame
+                }) {
+                    categoryId = existingCategory.id
+                } else {
+                    var hex: String?
+                    if let raw = entry.colorHex {
+                        guard let normalized = ColorHex.normalize(raw) else {
+                            throw WeeklyPlanImportError.invalidTemplate("「\(title)」的颜色格式应为 #RRGGBB")
+                        }
+                        hex = normalized
+                    }
+                    let fallback = hex
+                        ?? TaskCategory.fallbackColors[categories.count % TaskCategory.fallbackColors.count]
+                    let newCategory = TaskCategory(name: categoryName, colorHex: fallback)
+                    categories.append(newCategory)
+                    categoryId = newCategory.id
+                    categoriesAdded += 1
+                }
 
-        let (currentIndex, _) = ensureWeekRecord(currentStart)
-        let timestamp = now()
-        for index in weeks.indices where weeks[index].weekStart >= currentStart {
-            for templateId in importedTemplateIds {
-                guard let template = templates.first(where: { $0.id == templateId }) else { continue }
-                reconcile(weekIndex: index, template: template, timestamp: timestamp)
+                let days = WeeklyPlanValidation.normalizedWeekdays(entry.weekdays)
+                guard !days.isEmpty else {
+                    throw WeeklyPlanImportError.invalidTemplate("「\(title)」至少要选择一天")
+                }
+                guard WeeklyPlanValidation.validDuration(entry.durationMinutes) else {
+                    throw WeeklyPlanImportError.invalidTemplate("「\(title)」的 durationMinutes 应为 1–1440")
+                }
+                guard let resolved = WeeklyPlanValidation.resolvedTime(
+                    startMinute: entry.startMinute,
+                    timeLabel: entry.timeLabel
+                ) else {
+                    throw WeeklyPlanImportError.invalidTemplate("「\(title)」的开始时间无效")
+                }
+
+                if let index = templates.firstIndex(where: {
+                    $0.title.caseInsensitiveCompare(title) == .orderedSame
+                }) {
+                    let existing = templates[index]
+                    let updated = WeeklyTaskTemplate(
+                        id: existing.id,
+                        title: title,
+                        categoryId: categoryId,
+                        weekdays: days,
+                        startMinute: resolved.startMinute,
+                        timeLabel: resolved.timeLabel,
+                        durationMinutes: entry.durationMinutes,
+                        createdAt: existing.createdAt,
+                        updatedAt: timestamp
+                    )
+                    let changed = existing.title != updated.title
+                        || existing.categoryId != updated.categoryId
+                        || existing.weekdays != updated.weekdays
+                        || existing.startMinute != updated.startMinute
+                        || existing.timeLabel != updated.timeLabel
+                        || existing.durationMinutes != updated.durationMinutes
+                    templates[index] = updated
+                    if changed { templatesUpdated += 1 }
+                    importedTemplateIds.append(updated.id)
+                } else {
+                    // New templates start on the import day: the current week
+                    // gets records from today onward, not for earlier days.
+                    let template = WeeklyTaskTemplate(
+                        title: title,
+                        categoryId: categoryId,
+                        weekdays: days,
+                        startMinute: resolved.startMinute,
+                        timeLabel: resolved.timeLabel,
+                        durationMinutes: entry.durationMinutes,
+                        createdAt: timestamp,
+                        updatedAt: timestamp
+                    )
+                    templates.append(template)
+                    templatesAdded += 1
+                    importedTemplateIds.append(template.id)
+                }
             }
+
+            let (currentIndex, _) = ensureWeekRecord(currentStart)
+            let reconcileTimestamp = now()
+            for index in weeks.indices where weeks[index].weekStart >= currentStart {
+                let isCurrentWeek = weeks[index].weekStart == currentStart
+                for templateId in importedTemplateIds {
+                    guard let template = templates.first(where: { $0.id == templateId }) else { continue }
+                    reconcile(
+                        weekIndex: index,
+                        template: template,
+                        timestamp: reconcileTimestamp,
+                        notBefore: isCurrentWeek ? importDay : nil,
+                        preservingBefore: isCurrentWeek ? importDay : nil
+                    )
+                }
+            }
+            let result = ImportResult(
+                categoriesAdded: categoriesAdded,
+                categoriesUpdated: categoriesUpdated,
+                templatesAdded: templatesAdded,
+                templatesUpdated: templatesUpdated,
+                currentWeekOccurrences: weeks[currentIndex].occurrences.count,
+                weekStart: currentStart
+            )
+            try commitOrThrow(snapshot)
+            return result
+        } catch {
+            restore(snapshot)
+            throw error
         }
-        commit()
-        return ImportResult(
-            categoriesAdded: categoriesAdded,
-            categoriesUpdated: categoriesUpdated,
-            templatesAdded: templatesAdded,
-            templatesUpdated: templatesUpdated,
-            currentWeekOccurrences: weeks[currentIndex].occurrences.count,
-            weekStart: currentStart
-        )
     }
 
     // MARK: - Persistence
 
-    private func commit() {
-        do {
-            try persist()
-            lastSaveError = nil
-        } catch {
-            let message = "保存周计划失败：\(error.localizedDescription)"
-            lastSaveError = message
-            onError?(message)
-        }
-        onChange?()
-    }
-
     private func persist() throws {
+        guard !writesBlocked else { throw StoreError.writesBlocked }
         let directory = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(
             at: directory,

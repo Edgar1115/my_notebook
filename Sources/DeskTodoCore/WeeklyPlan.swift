@@ -343,8 +343,9 @@ public struct WeeklyTaskTemplate: Codable, Equatable, Identifiable {
     }
 }
 
-/// One planned task on one calendar day. Recurring occurrences carry the
-/// `templateId` they came from; changing only one occurrence sets it to nil.
+/// One planned task on one calendar day. Recurring occurrences keep the
+/// `templateId` they came from, including when only one occurrence is edited;
+/// per-week exception records decide whether that date follows the template.
 public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
     public let id: UUID
     public var date: LocalDate
@@ -396,6 +397,25 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
     public var timeSortKey: Int { startMinute ?? Int.max }
 }
 
+/// A per-week exception that keeps a recurring template from overwriting or
+/// regenerating a date the user changed or deleted on their own.
+public struct WeeklyTaskException: Codable, Equatable {
+    public enum Kind: String, Codable {
+        case modified
+        case deleted
+    }
+
+    public var templateId: UUID
+    public var date: LocalDate
+    public var kind: Kind
+
+    public init(templateId: UUID, date: LocalDate, kind: Kind) {
+        self.templateId = templateId
+        self.date = date
+        self.kind = kind
+    }
+}
+
 public struct WeeklyReview: Codable, Equatable {
     public var review: String
     public var nextWeekGoals: String
@@ -413,17 +433,35 @@ public struct WeeklyPlanWeek: Codable, Equatable {
     public var generatedAt: Date
     public var occurrences: [WeeklyTaskOccurrence]
     public var review: WeeklyReview?
+    /// Dates explicitly detached from their template by a single edit or a
+    /// single deletion. Older files without this key simply decode as empty.
+    public var exceptions: [WeeklyTaskException]
 
     public init(
         weekStart: LocalDate,
         generatedAt: Date = Date(),
         occurrences: [WeeklyTaskOccurrence] = [],
-        review: WeeklyReview? = nil
+        review: WeeklyReview? = nil,
+        exceptions: [WeeklyTaskException] = []
     ) {
         self.weekStart = weekStart
         self.generatedAt = generatedAt
         self.occurrences = occurrences
         self.review = review
+        self.exceptions = exceptions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case weekStart, generatedAt, occurrences, review, exceptions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        weekStart = try container.decode(LocalDate.self, forKey: .weekStart)
+        generatedAt = try container.decode(Date.self, forKey: .generatedAt)
+        occurrences = try container.decodeIfPresent([WeeklyTaskOccurrence].self, forKey: .occurrences) ?? []
+        review = try container.decodeIfPresent(WeeklyReview.self, forKey: .review)
+        exceptions = try container.decodeIfPresent([WeeklyTaskException].self, forKey: .exceptions) ?? []
     }
 }
 
@@ -668,10 +706,16 @@ public struct WeeklyPlanImport: Equatable {
             guard !title.isEmpty else {
                 throw WeeklyPlanImportError.invalidTemplate("\(label) 的 title 为空")
             }
-            let rawCategory = (entry["category"] as? String) ?? (entry["categoryName"] as? String) ?? ""
-            let categoryName = WeeklyPlanValidation.categoryName(rawCategory)
-            guard !categoryName.isEmpty else {
-                throw WeeklyPlanImportError.invalidTemplate("「\(title)」缺少 category")
+            let rawCategory = entry["category"] ?? entry["categoryName"]
+            let categoryName: String
+            if rawCategory == nil || rawCategory is NSNull {
+                categoryName = "其他"
+            } else {
+                guard let rawCategory = rawCategory as? String else {
+                    throw WeeklyPlanImportError.invalidTemplate("「\(title)」的 category 应为字符串")
+                }
+                let normalized = WeeklyPlanValidation.categoryName(rawCategory)
+                categoryName = normalized.isEmpty ? "其他" : normalized
             }
             var colorHex: String?
             if let rawColor = entry["color"] ?? entry["colorHex"] {
@@ -761,6 +805,7 @@ public enum WeeklyPlanImportError: Error, CustomStringConvertible, Equatable {
     case unsupportedVersion
     case invalidCategory(String)
     case invalidTemplate(String)
+    case saveFailed(String)
 
     public var description: String {
         switch self {
@@ -769,6 +814,7 @@ public enum WeeklyPlanImportError: Error, CustomStringConvertible, Equatable {
         case .unsupportedVersion: return "模板版本不受支持（仅支持 version 1）"
         case .invalidCategory(let reason): return "分类格式错误：\(reason)"
         case .invalidTemplate(let reason): return "周期任务格式错误：\(reason)"
+        case .saveFailed(let reason): return "保存周计划失败：\(reason)"
         }
     }
 

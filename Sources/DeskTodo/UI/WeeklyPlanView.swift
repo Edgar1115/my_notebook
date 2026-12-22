@@ -1093,6 +1093,10 @@ final class WeeklyPlanView: NSView {
     private(set) var selectedWeekStart: LocalDate
     private(set) var selectedDate: LocalDate
     private(set) var isWeekExpanded = false
+    /// True while the page is following the real "today". Picking another
+    /// date/week or browsing history turns this off so a later midnight or
+    /// wake notification preserves the user's chosen day.
+    private(set) var isFollowingToday = true
 
     private let navHeight: CGFloat = 30
     private let stripHeight: CGFloat = 42
@@ -1254,6 +1258,7 @@ final class WeeklyPlanView: NSView {
             selectedWeekStart = week
         }
         selectedDate = date
+        isFollowingToday = (selectedDate == store.today && selectedWeekStart == store.currentWeekStart)
         calendarUpdates()
         refreshDocument()
         needsDisplay = true
@@ -1265,6 +1270,7 @@ final class WeeklyPlanView: NSView {
         let offset = weekdayOffset(of: selectedDate)
         selectedWeekStart = start
         selectedDate = date ?? start.adding(days: offset, calendar: calendar)
+        isFollowingToday = (selectedDate == store.today && selectedWeekStart == store.currentWeekStart)
         reload()
     }
 
@@ -1274,6 +1280,7 @@ final class WeeklyPlanView: NSView {
         store.ensureWeek(startingAt: newStart)
         selectedWeekStart = newStart
         selectedDate = newStart.adding(days: offset, calendar: calendar)
+        isFollowingToday = (selectedDate == store.today && selectedWeekStart == store.currentWeekStart)
         reload()
     }
 
@@ -1283,6 +1290,21 @@ final class WeeklyPlanView: NSView {
         store.ensureWeek(startingAt: currentStart)
         selectedWeekStart = currentStart
         selectedDate = today
+        isFollowingToday = true
+        reload()
+    }
+
+    /// Called after a system date change or wake notification. The current
+    /// week is generated if needed; a view that was following today moves to
+    /// the new today, while a history/browsing selection is preserved.
+    func handleDayOrWakeChange(today override: LocalDate? = nil) {
+        let today = override ?? store.today
+        let currentStart = LocalDate.weekStart(for: today, calendar: calendar)
+        store.ensureWeek(startingAt: currentStart)
+        if isFollowingToday {
+            selectedWeekStart = currentStart
+            selectedDate = today
+        }
         reload()
     }
 
@@ -1390,8 +1412,13 @@ final class WeeklyPlanView: NSView {
     func debugSetSelected(date: LocalDate) {
         selectedDate = date
         selectedWeekStart = LocalDate.weekStart(for: date, calendar: calendar)
+        isFollowingToday = (selectedDate == store.today && selectedWeekStart == store.currentWeekStart)
         reload()
     }
+    func debugHandleDayOrWakeChange(today: LocalDate? = nil) {
+        handleDayOrWakeChange(today: today)
+    }
+    var debugIsFollowingToday: Bool { isFollowingToday }
     var debugSelectedDate: LocalDate { selectedDate }
     var debugSelectedWeekStart: LocalDate { selectedWeekStart }
     var debugScrollView: NSScrollView { scrollView }

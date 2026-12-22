@@ -123,16 +123,16 @@ final class WeeklyPlanStoreTests: XCTestCase {
         ))
         XCTAssertEqual(template.timeLabel, nil)
 
-        let current = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        let current = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         // Template was created on Wednesday, so Monday is not fabricated.
         XCTAssertEqual(current.occurrences.map(\.date), [LocalDate(year: 2026, month: 1, day: 7)])
 
         // Asking again never duplicates.
-        let again = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 7))
+        let again = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 7)))
         XCTAssertEqual(again.occurrences.count, 1)
 
         // Next week gets both days.
-        let next = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12))
+        let next = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12)))
         XCTAssertEqual(next.occurrences.map(\.date), [
             LocalDate(year: 2026, month: 1, day: 12),
             LocalDate(year: 2026, month: 1, day: 14)
@@ -140,7 +140,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertEqual(next.occurrences.map(\.title), ["晨间阅读", "晨间阅读"])
 
         // A week before the template existed stays empty instead of inventing history.
-        let past = store.ensureWeek(startingAt: LocalDate(year: 2025, month: 12, day: 29))
+        let past = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2025, month: 12, day: 29)))
         XCTAssertTrue(past.occurrences.isEmpty)
 
         let raw = try Data(contentsOf: storeURL)
@@ -154,7 +154,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         let reloaded = makeStore { self.date(2026, 1, 9) }
         XCTAssertNil(reloaded.lastLoadIssue)
         XCTAssertEqual(reloaded.templates.count, 1)
-        let reloadedNext = reloaded.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12))
+        let reloadedNext = try XCTUnwrap(reloaded.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12)))
         XCTAssertEqual(reloadedNext.occurrences.count, 2)
         XCTAssertEqual(reloaded.weeks.count, 3)
     }
@@ -173,7 +173,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
             appliedInWeekStarting: LocalDate(year: 2026, month: 1, day: 5),
             from: LocalDate(year: 2026, month: 1, day: 7)
         ))
-        let generated = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)).occurrences
+        let generated = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))).occurrences
         XCTAssertEqual(generated.map(\.date), [
             LocalDate(year: 2026, month: 1, day: 7),
             LocalDate(year: 2026, month: 1, day: 9)
@@ -293,7 +293,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertNil(template.timeLabel)
 
         // Monday created and selected: whole current week is materialized.
-        let week = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        let week = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         XCTAssertEqual(week.occurrences.filter { $0.templateId == template.id }.count, 3)
         XCTAssertEqual(week.occurrences.filter { $0.templateId != template.id }.count, 7)
 
@@ -312,7 +312,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         var tick = date(2026, 1, 7, hour: 9) // Wednesday
         let store = makeStore { tick }
         // Future week already materialized before the template exists.
-        let future = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12))
+        let future = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12)))
         XCTAssertTrue(future.occurrences.isEmpty)
 
         let template = try XCTUnwrap(store.addTemplate(
@@ -340,7 +340,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertEqual(futureAfter.count, 7)
         // A future week generated later also gets all seven days.
         tick = date(2026, 1, 8, hour: 9)
-        let later = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 19))
+        let later = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 19)))
         XCTAssertEqual(later.occurrences.filter { $0.templateId == template.id }.count, 7)
     }
 
@@ -413,7 +413,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
 
         // Weeks generated afterwards use the new template.
         tick = date(2026, 1, 19, hour: 9)
-        let later = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 19))
+        let later = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 19)))
         XCTAssertEqual(later.occurrences.filter { $0.templateId == template.id }.map(\.date), [
             LocalDate(year: 2026, month: 1, day: 19),
             LocalDate(year: 2026, month: 1, day: 23)
@@ -430,7 +430,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
             startMinute: 9 * 60,
             durationMinutes: 60
         ))
-        let oldWeek = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        let oldWeek = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         let done = try XCTUnwrap(oldWeek.occurrences.first)
         XCTAssertTrue(store.toggleOccurrence(id: done.id))
         let snapshot = store.occurrences(inWeekStarting: LocalDate(year: 2026, month: 1, day: 5))
@@ -482,7 +482,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertNil(future.first?.templateId)
         XCTAssertTrue(future.first?.isDone == true)
         // A brand new week gets nothing.
-        let later = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 19))
+        let later = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 19)))
         XCTAssertTrue(later.occurrences.isEmpty)
     }
 
@@ -498,7 +498,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
             startMinute: 11 * 60 + 15,
             durationMinutes: 30
         ))
-        let week = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        let week = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         let monday = try XCTUnwrap(week.occurrences.first(where: { $0.date == LocalDate(year: 2026, month: 1, day: 5) }))
         let wednesday = try XCTUnwrap(week.occurrences.first(where: { $0.date == LocalDate(year: 2026, month: 1, day: 7) }))
 
@@ -514,7 +514,14 @@ final class WeeklyPlanStoreTests: XCTestCase {
         ))
         let afterMonday = try XCTUnwrap(store.occurrence(id: monday.id))
         XCTAssertEqual(afterMonday.title, "英语听力（加练）")
-        XCTAssertNil(afterMonday.templateId)
+        // Single-occurrence edits keep the original template id/date link and
+        // are tracked by an exception instead of detaching the occurrence.
+        XCTAssertEqual(afterMonday.templateId, template.id)
+        XCTAssertTrue(store.week(startingAt: LocalDate(year: 2026, month: 1, day: 5))?.exceptions.contains {
+            $0.templateId == template.id
+                && $0.date == LocalDate(year: 2026, month: 1, day: 5)
+                && $0.kind == .modified
+        } == true)
         XCTAssertEqual(afterMonday.actualMinutes, 40)
         let afterWednesday = try XCTUnwrap(store.occurrence(id: wednesday.id))
         XCTAssertEqual(afterWednesday.title, "英语听力")
@@ -538,7 +545,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
             durationMinutes: 45
         ))
         // Current week stays unchanged either way; check a freshly generated future week.
-        let next = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12))
+        let next = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12)))
         XCTAssertEqual(next.occurrences.map(\.title), ["英语精读", "英语精读"])
         XCTAssertEqual(next.occurrences.map(\.startMinute), [480, 480])
     }
@@ -554,7 +561,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
             durationMinutes: 120
         ))
         // Current week gets Wednesday (creation day) and the later Friday.
-        let current = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        let current = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         XCTAssertEqual(current.occurrences.map(\.date), [
             LocalDate(year: 2026, month: 1, day: 7),
             LocalDate(year: 2026, month: 1, day: 9)
@@ -563,7 +570,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         let currentFriday = try XCTUnwrap(current.occurrences.first(where: { $0.date == LocalDate(year: 2026, month: 1, day: 9) }))
         // Pre-materialize next week with two occurrences.
         let nextStart = LocalDate(year: 2026, month: 1, day: 12)
-        let next = store.ensureWeek(startingAt: nextStart)
+        let next = try XCTUnwrap(store.ensureWeek(startingAt: nextStart))
         let nextWednesday = try XCTUnwrap(next.occurrences.first(where: { $0.date == LocalDate(year: 2026, month: 1, day: 14) }))
         let nextFriday = try XCTUnwrap(next.occurrences.first(where: { $0.date == LocalDate(year: 2026, month: 1, day: 16) }))
         XCTAssertTrue(store.toggleOccurrence(id: nextFriday.id))
@@ -633,7 +640,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
             startMinute: 9 * 60,
             durationMinutes: 120
         )
-        let week = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        let week = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         let recurrence = try XCTUnwrap(week.occurrences.first)
         let oneOff = try XCTUnwrap(store.addOneOff(
             date: LocalDate(year: 2026, month: 1, day: 5),
@@ -680,7 +687,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertFalse(store.deleteOccurrence(id: oneOff.id))
         XCTAssertEqual(store.occurrences(on: LocalDate(year: 2026, month: 1, day: 5)).map(\.id), [recurrence.id])
         XCTAssertEqual(store.templates.count, 1)
-        let next = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12))
+        let next = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 12)))
         XCTAssertEqual(next.occurrences.count, 1)
     }
 
@@ -702,7 +709,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
             startMinute: 18 * 60,
             durationMinutes: 45
         )
-        let week = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        let week = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         let mondayReading = try XCTUnwrap(week.occurrences.first(where: { $0.title == "阅读" && $0.date == LocalDate(year: 2026, month: 1, day: 5) }))
         let mondayRun = try XCTUnwrap(week.occurrences.first(where: { $0.title == "跑步" }))
         let tuesdayReading = try XCTUnwrap(week.occurrences.first(where: { $0.title == "阅读" && $0.date == LocalDate(year: 2026, month: 1, day: 6) }))
@@ -855,6 +862,16 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertThrowsError(try WeeklyPlanImport.parse(data: Data(badVersion.utf8)))
         let badColor = #"{"categories":[{"name":"x","color":"red"}],"templates":[]}"#
         XCTAssertThrowsError(try WeeklyPlanImport.parse(data: Data(badColor.utf8)))
+
+        // `category` is optional and defaults to 其他, matching the README.
+        let omittedCategory = #"{"version":1,"templates":[{"title":"整理","durationMinutes":10,"weekdays":[1]}]}"#
+        let parsedOmitted = try WeeklyPlanImport.parse(data: Data(omittedCategory.utf8))
+        XCTAssertEqual(parsedOmitted.templates.first?.categoryName, "其他")
+        let blankCategory = #"{"templates":[{"title":"整理","category":"   ","durationMinutes":10,"weekdays":[1]}]}"#
+        let parsedBlank = try WeeklyPlanImport.parse(data: Data(blankCategory.utf8))
+        XCTAssertEqual(parsedBlank.templates.first?.categoryName, "其他")
+        let badCategoryType = #"{"templates":[{"title":"整理","category":123,"durationMinutes":10,"weekdays":[1]}]}"#
+        XCTAssertThrowsError(try WeeklyPlanImport.parse(data: Data(badCategoryType.utf8)))
     }
 
     func testImportPlanIsIdempotentPreservesCompletedAndDoesNotTouchArchivedWeeks() throws {
@@ -870,7 +887,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
             durationMinutes: 20
         ))
         _ = oldTemplate
-        let archivedWeek = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        let archivedWeek = try XCTUnwrap(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         let archivedSnapshot = archivedWeek.occurrences
 
         tick = date(2026, 1, 12, hour: 8)
@@ -906,7 +923,7 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertEqual(second.currentWeekOccurrences, 14)
         let doneAfter = try XCTUnwrap(store.occurrence(id: doneCandidate.id))
         XCTAssertTrue(doneAfter.isDone)
-        XCTAssertNil(doneAfter.completedAt == nil ? nil : nil)
+        XCTAssertNotNil(doneAfter.completedAt)
         XCTAssertEqual(store.occurrences(inWeekStarting: LocalDate(year: 2026, month: 1, day: 12)).count, 14)
 
         // Updating the import (weekdays + duration) updates pending linked tasks
@@ -938,5 +955,465 @@ final class WeeklyPlanStoreTests: XCTestCase {
 
         // Archived week is identical to its snapshot.
         XCTAssertEqual(store.occurrences(inWeekStarting: LocalDate(year: 2026, month: 1, day: 5)), archivedSnapshot)
+    }
+
+    // MARK: - Regression tests
+
+    func testSingleEditThenTemplateUpdateDoesNotDuplicateAndSurvivesReload() throws {
+        var tick = date(2026, 1, 7, hour: 9) // Wednesday, current week Mon 2026-01-05
+        let store = makeStore { tick }
+        let template = try XCTUnwrap(store.addTemplate(
+            title: "复盘",
+            categoryId: TaskCategory.jobSearchID,
+            weekdays: [.monday, .wednesday],
+            startMinute: 13 * 60,
+            durationMinutes: 60,
+            appliedInWeekStarting: LocalDate(year: 2026, month: 1, day: 5),
+            from: LocalDate(year: 2026, month: 1, day: 7)
+        ))
+        let nextStart = LocalDate(year: 2026, month: 1, day: 12)
+        _ = store.ensureWeek(startingAt: nextStart)
+        let nextMonday = try XCTUnwrap(
+            store.occurrences(inWeekStarting: nextStart).first { $0.date == LocalDate(year: 2026, month: 1, day: 12) }
+        )
+
+        tick = date(2026, 1, 7, hour: 10)
+        XCTAssertTrue(store.updateOccurrence(
+            id: nextMonday.id,
+            title: "仅本次复盘",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 14 * 60,
+            durationMinutes: 30,
+            scope: .occurrenceOnly
+        ))
+        let edited = try XCTUnwrap(store.occurrence(id: nextMonday.id))
+        XCTAssertEqual(edited.templateId, template.id)
+        XCTAssertEqual(edited.title, "仅本次复盘")
+
+        // Reload proves the original template id and exception persisted.
+        let reloaded = makeStore { tick }
+        let reloadedEdited = try XCTUnwrap(reloaded.occurrence(id: nextMonday.id))
+        XCTAssertEqual(reloadedEdited.templateId, template.id)
+        XCTAssertEqual(reloadedEdited.date, LocalDate(year: 2026, month: 1, day: 12))
+        XCTAssertTrue(reloaded.week(startingAt: nextStart)?.exceptions.contains {
+            $0.templateId == template.id
+                && $0.date == LocalDate(year: 2026, month: 1, day: 12)
+                && $0.kind == .modified
+        } == true)
+
+        // Updating the template reconciles the future week: the single-edited
+        // occurrence stays, other pending occurrences update, no duplicate appears.
+        tick = date(2026, 1, 8, hour: 9)
+        XCTAssertTrue(reloaded.updateTemplate(
+            id: template.id,
+            title: "新复盘",
+            categoryId: TaskCategory.jobSearchID,
+            weekdays: [.monday, .wednesday],
+            startMinute: 15 * 60,
+            durationMinutes: 45
+        ))
+        let nextOccurrences = reloaded.occurrences(inWeekStarting: nextStart)
+        XCTAssertEqual(nextOccurrences.count, 2)
+        let stillEdited = try XCTUnwrap(
+            nextOccurrences.first { $0.date == LocalDate(year: 2026, month: 1, day: 12) }
+        )
+        XCTAssertEqual(stillEdited.id, nextMonday.id)
+        XCTAssertEqual(stillEdited.title, "仅本次复盘")
+        XCTAssertEqual(stillEdited.durationMinutes, 30)
+        XCTAssertEqual(stillEdited.templateId, template.id)
+        let wednesday = try XCTUnwrap(
+            nextOccurrences.first { $0.date == LocalDate(year: 2026, month: 1, day: 14) }
+        )
+        XCTAssertEqual(wednesday.title, "新复盘")
+        XCTAssertEqual(wednesday.durationMinutes, 45)
+        XCTAssertEqual(wednesday.templateId, template.id)
+
+        // Re-importing the updated template must not regenerate the edited date.
+        tick = date(2026, 1, 8, hour: 10)
+        let plan = WeeklyPlanImport(templates: [
+            .init(
+                title: "新复盘",
+                categoryName: "求职",
+                weekdays: [.monday, .wednesday],
+                startMinute: 15 * 60,
+                durationMinutes: 45
+            )
+        ])
+        _ = try reloaded.importPlan(plan)
+        let afterImport = reloaded.occurrences(inWeekStarting: nextStart)
+        XCTAssertEqual(afterImport.count, 2)
+        XCTAssertEqual(afterImport.filter { $0.date == LocalDate(year: 2026, month: 1, day: 12) }.count, 1)
+        XCTAssertEqual(
+            afterImport.first { $0.date == LocalDate(year: 2026, month: 1, day: 12) }?.title,
+            "仅本次复盘"
+        )
+    }
+
+    func testSingleDeleteThenReimportDoesNotRegenerate() throws {
+        var tick = date(2026, 1, 7, hour: 9) // Wednesday, current week Mon 2026-01-05
+        let store = makeStore { tick }
+        let template = try XCTUnwrap(store.addTemplate(
+            title: "晨练",
+            categoryId: TaskCategory.fitnessID,
+            weekdays: [.monday, .wednesday, .friday],
+            startMinute: 7 * 60,
+            durationMinutes: 30,
+            appliedInWeekStarting: LocalDate(year: 2026, month: 1, day: 5),
+            from: LocalDate(year: 2026, month: 1, day: 7)
+        ))
+        let currentWeekStart = LocalDate(year: 2026, month: 1, day: 5)
+        let nextStart = LocalDate(year: 2026, month: 1, day: 12)
+        _ = store.ensureWeek(startingAt: nextStart)
+        let currentWednesday = try XCTUnwrap(
+            store.occurrences(inWeekStarting: currentWeekStart).first {
+                $0.date == LocalDate(year: 2026, month: 1, day: 7)
+            }
+        )
+        let nextMonday = try XCTUnwrap(
+            store.occurrences(inWeekStarting: nextStart).first {
+                $0.date == LocalDate(year: 2026, month: 1, day: 12)
+            }
+        )
+
+        XCTAssertTrue(store.deleteOccurrence(id: currentWednesday.id))
+        XCTAssertTrue(store.deleteOccurrence(id: nextMonday.id))
+        XCTAssertTrue(store.week(startingAt: currentWeekStart)?.exceptions.contains {
+            $0.templateId == template.id
+                && $0.date == LocalDate(year: 2026, month: 1, day: 7)
+                && $0.kind == .deleted
+        } == true)
+        XCTAssertTrue(store.week(startingAt: nextStart)?.exceptions.contains {
+            $0.templateId == template.id
+                && $0.date == LocalDate(year: 2026, month: 1, day: 12)
+                && $0.kind == .deleted
+        } == true)
+
+        tick = date(2026, 1, 7, hour: 10)
+        let plan = WeeklyPlanImport(templates: [
+            .init(
+                title: "晨练",
+                categoryName: "健身",
+                weekdays: [.monday, .wednesday, .friday],
+                startMinute: 7 * 60,
+                durationMinutes: 30
+            )
+        ])
+        _ = try store.importPlan(plan)
+
+        // Current week: Wednesday stays deleted; Friday remains; Monday was
+        // before the template's creation day and is not fabricated.
+        let currentAfter = store.occurrences(inWeekStarting: currentWeekStart)
+        XCTAssertEqual(currentAfter.map(\.date), [LocalDate(year: 2026, month: 1, day: 9)])
+        // Future week: deleted Monday is not regenerated; Wednesday + Friday remain.
+        let futureAfter = store.occurrences(inWeekStarting: nextStart)
+        XCTAssertEqual(futureAfter.map(\.date), [
+            LocalDate(year: 2026, month: 1, day: 14),
+            LocalDate(year: 2026, month: 1, day: 16)
+        ])
+        XCTAssertFalse(futureAfter.contains { $0.date == LocalDate(year: 2026, month: 1, day: 12) })
+        XCTAssertEqual(store.templates.count, 1)
+    }
+
+    func testRecordedActualMinutesSurviveTemplateUpdateAndDeleteWithoutCheckmark() throws {
+        var tick = date(2026, 1, 7, hour: 9) // Wednesday, current week Mon 2026-01-05
+        let store = makeStore { tick }
+        let template = try XCTUnwrap(store.addTemplate(
+            title: "深度工作",
+            categoryId: TaskCategory.jobSearchID,
+            weekdays: Weekday.allCases,
+            startMinute: 9 * 60,
+            durationMinutes: 60,
+            appliedInWeekStarting: LocalDate(year: 2026, month: 1, day: 5),
+            from: LocalDate(year: 2026, month: 1, day: 7)
+        ))
+        let nextStart = LocalDate(year: 2026, month: 1, day: 12)
+        _ = store.ensureWeek(startingAt: nextStart)
+        let nextOccurrences = store.occurrences(inWeekStarting: nextStart)
+        let monday = try XCTUnwrap(
+            nextOccurrences.first { $0.date == LocalDate(year: 2026, month: 1, day: 12) }
+        )
+        let tuesday = try XCTUnwrap(
+            nextOccurrences.first { $0.date == LocalDate(year: 2026, month: 1, day: 13) }
+        )
+
+        // Recording actual time alone must not detach the recurrence.
+        XCTAssertTrue(store.setActualMinutes(id: monday.id, minutes: 40))
+        XCTAssertTrue(store.setActualMinutes(id: tuesday.id, minutes: 25))
+        let mondayAfterActual = try XCTUnwrap(store.occurrence(id: monday.id))
+        XCTAssertEqual(mondayAfterActual.templateId, template.id)
+        XCTAssertFalse(mondayAfterActual.isDone)
+        XCTAssertNil(mondayAfterActual.completedAt)
+        XCTAssertEqual(mondayAfterActual.actualMinutes, 40)
+        XCTAssertTrue(store.week(startingAt: nextStart)?.exceptions.isEmpty == true)
+
+        // Template update: Monday still follows the template and keeps actual
+        // time; Tuesday is no longer planned but keeps its recorded actual time.
+        tick = date(2026, 1, 8, hour: 9)
+        XCTAssertTrue(store.updateTemplate(
+            id: template.id,
+            title: "深度工作新版",
+            categoryId: TaskCategory.researchID,
+            weekdays: [.monday],
+            startMinute: 10 * 60,
+            durationMinutes: 45
+        ))
+        let updatedWeek = store.occurrences(inWeekStarting: nextStart)
+        XCTAssertEqual(updatedWeek.count, 2)
+        let mondayAfterUpdate = try XCTUnwrap(updatedWeek.first { $0.id == monday.id })
+        XCTAssertEqual(mondayAfterUpdate.title, "深度工作新版")
+        XCTAssertEqual(mondayAfterUpdate.durationMinutes, 45)
+        XCTAssertEqual(mondayAfterUpdate.actualMinutes, 40)
+        XCTAssertEqual(mondayAfterUpdate.templateId, template.id)
+        XCTAssertFalse(mondayAfterUpdate.isDone)
+        let tuesdayAfterUpdate = try XCTUnwrap(updatedWeek.first { $0.id == tuesday.id })
+        XCTAssertEqual(tuesdayAfterUpdate.actualMinutes, 25)
+        XCTAssertEqual(tuesdayAfterUpdate.templateId, template.id)
+        XCTAssertFalse(tuesdayAfterUpdate.isDone)
+
+        // Deleting the template must not lose either uncompleted actual record.
+        XCTAssertTrue(store.deleteTemplate(id: template.id))
+        let afterDelete = store.occurrences(inWeekStarting: nextStart)
+        XCTAssertEqual(afterDelete.count, 2)
+        let mondayAfterDelete = try XCTUnwrap(afterDelete.first { $0.id == monday.id })
+        XCTAssertEqual(mondayAfterDelete.actualMinutes, 40)
+        XCTAssertFalse(mondayAfterDelete.isDone)
+        XCTAssertNil(mondayAfterDelete.templateId)
+        let tuesdayAfterDelete = try XCTUnwrap(afterDelete.first { $0.id == tuesday.id })
+        XCTAssertEqual(tuesdayAfterDelete.actualMinutes, 25)
+        XCTAssertFalse(tuesdayAfterDelete.isDone)
+        XCTAssertNil(tuesdayAfterDelete.templateId)
+
+        let stats = store.weekStats(weekStarting: nextStart)
+        XCTAssertEqual(stats.actualMinutes, 65)
+        XCTAssertEqual(stats.actualRecordedCount, 2)
+        XCTAssertEqual(stats.completedCount, 0)
+        XCTAssertEqual(stats.completedPlannedMinutes, 0)
+    }
+
+    func testSaveFailureRollsBackMutationsAndImportThrows() throws {
+        let blocker = tempDirectory.appendingPathComponent("not-a-directory")
+        try Data("x".utf8).write(to: blocker)
+        let blockedURL = blocker.appendingPathComponent("weekly-plans.json")
+        let store = WeeklyPlanStore(fileURL: blockedURL, calendar: utc) { self.date(2026, 1, 5) }
+        var errors: [String] = []
+        var changes = 0
+        store.onError = { errors.append($0) }
+        store.onChange = { changes += 1 }
+        store.load()
+        XCTAssertNil(store.lastLoadIssue)
+
+        XCTAssertNil(store.addCategory(name: "写作", colorHex: "#123456"))
+        XCTAssertEqual(store.categories.count, 7)
+        XCTAssertNotNil(store.lastSaveError)
+        XCTAssertTrue(store.lastSaveError?.contains("保存周计划失败") == true)
+        XCTAssertEqual(errors.count, 1)
+
+        XCTAssertNil(store.addTemplate(
+            title: "晨读",
+            categoryId: TaskCategory.readingID,
+            weekdays: [.monday],
+            startMinute: 8 * 60,
+            durationMinutes: 30
+        ))
+        XCTAssertTrue(store.templates.isEmpty)
+        XCTAssertNil(store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
+        XCTAssertTrue(store.weeks.isEmpty)
+
+        let plan = WeeklyPlanImport(
+            categories: [.init(name: "学习", colorHex: "#123456")],
+            templates: [
+                .init(
+                    title: "晨读",
+                    categoryName: "学习",
+                    weekdays: Weekday.allCases,
+                    startMinute: 8 * 60,
+                    durationMinutes: 30
+                )
+            ]
+        )
+        XCTAssertThrowsError(try store.importPlan(plan)) { error in
+            guard case WeeklyPlanImportError.saveFailed(let reason) = error else {
+                XCTFail("导入保存失败应抛出 saveFailed，实际为 \(error)")
+                return
+            }
+            XCTAssertFalse(reason.isEmpty)
+        }
+        XCTAssertEqual(store.categories.count, 7)
+        XCTAssertTrue(store.templates.isEmpty)
+        XCTAssertTrue(store.weeks.isEmpty)
+        XCTAssertNotNil(store.lastSaveError)
+        XCTAssertEqual(errors.count, 4)
+        XCTAssertEqual(changes, 0)
+    }
+
+    func testCorruptFileBackupFailureBlocksAllWritesAndKeepsOriginal() throws {
+        let garbage = Data("{ broken".utf8)
+        try garbage.write(to: storeURL)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o500],
+            ofItemAtPath: tempDirectory.path
+        )
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: tempDirectory.path
+            )
+        }
+
+        var errors: [String] = []
+        let store = WeeklyPlanStore(fileURL: storeURL, calendar: utc) { self.date(2026, 1, 7) }
+        store.onError = { errors.append($0) }
+        store.load()
+        XCTAssertNotNil(store.lastLoadIssue)
+        XCTAssertTrue(store.lastLoadIssue?.contains("备份失败") == true)
+        XCTAssertEqual(errors.count, 1)
+
+        // Saving is refused, so the corrupt original is never overwritten.
+        XCTAssertNil(store.addCategory(name: "写作", colorHex: "#123456"))
+        XCTAssertNil(store.addTemplate(
+            title: "晨读",
+            categoryId: TaskCategory.readingID,
+            weekdays: [.monday],
+            startMinute: 8 * 60,
+            durationMinutes: 30
+        ))
+        XCTAssertTrue(store.templates.isEmpty)
+        XCTAssertNotNil(store.lastSaveError)
+        XCTAssertTrue(store.lastSaveError?.contains("禁止覆盖原文件") == true)
+        XCTAssertEqual(try Data(contentsOf: storeURL), garbage)
+        let files = try FileManager.default.contentsOfDirectory(atPath: tempDirectory.path)
+        XCTAssertFalse(files.contains { $0.contains(".corrupt-") })
+    }
+
+    func testImportCurrentWeekStartsOnImportDayAndDefaultsCategory() throws {
+        let json = #"{"version":1,"templates":[{"title":"晨读","weekdays":[1,2,3,4,5,6,7],"start":"08:00","durationMinutes":30}]}"#
+        let plan = try WeeklyPlanImport.parse(data: Data(json.utf8))
+        XCTAssertEqual(plan.templates.count, 1)
+        XCTAssertEqual(plan.templates[0].categoryName, "其他")
+
+        var tick = date(2026, 1, 14, hour: 10) // Wednesday, current week Mon 2026-01-12
+        let store = makeStore { tick }
+        let first = try store.importPlan(plan)
+        XCTAssertEqual(first.weekStart, LocalDate(year: 2026, month: 1, day: 12))
+        XCTAssertEqual(first.currentWeekOccurrences, 5)
+        let template = try XCTUnwrap(store.templates.first)
+        XCTAssertEqual(LocalDate(date: template.createdAt, calendar: utc), LocalDate(year: 2026, month: 1, day: 14))
+        XCTAssertEqual(template.categoryId, TaskCategory.otherID)
+
+        let currentDates = store.occurrences(inWeekStarting: LocalDate(year: 2026, month: 1, day: 12))
+            .filter { $0.title == "晨读" }
+            .map(\.date)
+        XCTAssertEqual(currentDates, [
+            LocalDate(year: 2026, month: 1, day: 14),
+            LocalDate(year: 2026, month: 1, day: 15),
+            LocalDate(year: 2026, month: 1, day: 16),
+            LocalDate(year: 2026, month: 1, day: 17),
+            LocalDate(year: 2026, month: 1, day: 18)
+        ])
+        let nextStart = LocalDate(year: 2026, month: 1, day: 19)
+        _ = store.ensureWeek(startingAt: nextStart)
+        XCTAssertEqual(
+            store.occurrences(inWeekStarting: nextStart).filter { $0.title == "晨读" }.count,
+            7
+        )
+
+        // Re-importing on Thursday updates from Thursday onward and leaves
+        // Wednesday's existing record untouched.
+        let wednesdayBefore = try XCTUnwrap(
+            store.occurrences(on: LocalDate(year: 2026, month: 1, day: 14)).first { $0.title == "晨读" }
+        )
+        tick = date(2026, 1, 15, hour: 9)
+        let revised = WeeklyPlanImport(templates: [
+            .init(
+                title: "晨读",
+                categoryName: "",
+                weekdays: Weekday.allCases,
+                startMinute: 8 * 60,
+                durationMinutes: 45
+            )
+        ])
+        let second = try store.importPlan(revised)
+        XCTAssertEqual(second.currentWeekOccurrences, 5)
+        let currentAfter = store.occurrences(inWeekStarting: LocalDate(year: 2026, month: 1, day: 12))
+            .filter { $0.title == "晨读" }
+        XCTAssertEqual(currentAfter.count, 5)
+        let wednesdayAfter = try XCTUnwrap(
+            currentAfter.first { $0.date == LocalDate(year: 2026, month: 1, day: 14) }
+        )
+        XCTAssertEqual(wednesdayAfter.id, wednesdayBefore.id)
+        XCTAssertEqual(wednesdayAfter.durationMinutes, 30)
+        XCTAssertEqual(
+            currentAfter.first { $0.date == LocalDate(year: 2026, month: 1, day: 15) }?.durationMinutes,
+            45
+        )
+        XCTAssertTrue(
+            store.occurrences(inWeekStarting: nextStart)
+                .filter { $0.title == "晨读" }
+                .allSatisfy { $0.durationMinutes == 45 }
+        )
+    }
+
+    func testEnsureCurrentWeekAdvancesWithoutRestartAcrossYearBoundary() throws {
+        var tick = date(2025, 12, 29, hour: 8) // Monday, week of 2025-12-29
+        let store = makeStore { tick }
+        let template = try XCTUnwrap(store.addTemplate(
+            title: "晨读",
+            categoryId: TaskCategory.readingID,
+            weekdays: [.monday, .friday],
+            startMinute: 8 * 60,
+            durationMinutes: 30
+        ))
+        let first = try XCTUnwrap(store.ensureCurrentWeek())
+        XCTAssertEqual(first.weekStart, LocalDate(year: 2025, month: 12, day: 29))
+        XCTAssertEqual(first.occurrences.map(\.date), [
+            LocalDate(year: 2025, month: 12, day: 29),
+            LocalDate(year: 2026, month: 1, day: 2)
+        ])
+        let firstSnapshot = first.occurrences
+
+        // Monday arrives while the same store instance stays alive.
+        tick = date(2026, 1, 5, hour: 8)
+        let second = try XCTUnwrap(store.ensureCurrentWeek())
+        XCTAssertEqual(second.weekStart, LocalDate(year: 2026, month: 1, day: 5))
+        XCTAssertEqual(second.occurrences.map(\.date), [
+            LocalDate(year: 2026, month: 1, day: 5),
+            LocalDate(year: 2026, month: 1, day: 9)
+        ])
+        XCTAssertEqual(second.occurrences.filter { $0.templateId == template.id }.count, 2)
+        XCTAssertEqual(
+            store.occurrences(inWeekStarting: LocalDate(year: 2025, month: 12, day: 29)),
+            firstSnapshot
+        )
+        XCTAssertEqual(store.weeks.map(\.weekStart), [
+            LocalDate(year: 2025, month: 12, day: 29),
+            LocalDate(year: 2026, month: 1, day: 5)
+        ])
+
+        let again = try XCTUnwrap(store.ensureCurrentWeek())
+        XCTAssertEqual(again.occurrences.count, 2)
+        XCTAssertEqual(store.weeks.count, 2)
+    }
+
+    func testLegacyWeekWithoutExceptionsDecodesAsEmpty() throws {
+        let json = """
+        {
+          "version": 1,
+          "categories": [],
+          "templates": [],
+          "weeks": [
+            {
+              "weekStart": "2026-01-05",
+              "generatedAt": "2026-01-05T08:00:00Z",
+              "occurrences": [],
+              "review": null
+            }
+          ]
+        }
+        """
+        try Data(json.utf8).write(to: storeURL)
+        let store = makeStore { self.date(2026, 1, 7) }
+        XCTAssertNil(store.lastLoadIssue)
+        let week = try XCTUnwrap(store.week(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
+        XCTAssertTrue(week.exceptions.isEmpty)
     }
 }
