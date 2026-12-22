@@ -15,6 +15,9 @@ final class PlanSheetWindow: NSPanel {
         )
         isReleasedWhenClosed = false
         level = .floating
+        // Sheets always use the fixed light paper palette, so native controls
+        // (popups, segmented controls, checkboxes) must not switch to dark mode.
+        appearance = NSAppearance(named: .aqua)
         backgroundColor = Palette.paper
         titlebarAppearsTransparent = true
         titleVisibility = .hidden
@@ -119,6 +122,38 @@ enum SheetStyle {
         return label
     }
 
+    static let defaultStartMinute = 9 * 60
+
+    static func configureTimePicker(_ picker: NSDatePicker, calendar: Calendar) {
+        picker.datePickerStyle = .textFieldAndStepper
+        picker.datePickerMode = .single
+        picker.datePickerElements = [.hourMinute]
+        picker.locale = Locale(identifier: "en_GB")
+        picker.calendar = calendar
+        picker.timeZone = calendar.timeZone
+        picker.font = NSFont.systemFont(ofSize: 13)
+        picker.appearance = NSAppearance(named: .aqua)
+        picker.toolTip = "点击时、分或用上下箭头选择开始时间（24 小时制）"
+        picker.dateValue = timeDate(minute: defaultStartMinute, calendar: calendar)
+    }
+
+    static func timeDate(minute: Int, calendar: Calendar) -> Date {
+        let clamped = min(max(minute, 0), 23 * 60 + 59)
+        var components = DateComponents()
+        components.year = 2001
+        components.month = 1
+        components.day = 1
+        components.hour = clamped / 60
+        components.minute = clamped % 60
+        components.second = 0
+        return calendar.date(from: components) ?? Date(timeIntervalSinceReferenceDate: 0)
+    }
+
+    static func minute(fromTime date: Date, calendar: Calendar) -> Int {
+        let components = calendar.dateComponents([.hour, .minute], from: date)
+        return (components.hour ?? 0) * 60 + (components.minute ?? 0)
+    }
+
     static func textField(initial: String = "", placeholder: String) -> InputTextField {
         let field = InputTextField(frame: .zero)
         field.stringValue = initial
@@ -213,7 +248,7 @@ final class TaskEditorSheet: NSObject {
     private let weekdayNote = SheetStyle.wrappingLabel("之后每周自动生成；本周从所选日期起排入。")
     private let startRowLabel = SheetStyle.label("开始时间")
     private let fixedCheckbox = NSButton(checkboxWithTitle: "固定时间", target: nil, action: nil)
-    private let timeField = SheetStyle.textField(placeholder: "09:00")
+    private let timePicker = NSDatePicker(frame: .zero)
     private let timeLabelField = SheetStyle.textField(placeholder: "如 睡前")
     private let durationRowLabel = SheetStyle.label("预计时长")
     private let durationField = SheetStyle.textField(placeholder: "30")
@@ -294,12 +329,16 @@ final class TaskEditorSheet: NSObject {
         return sheet.panel
     }
 
-    static func debugMakeEdit(store: WeeklyPlanStore, occurrence: WeeklyTaskOccurrence) -> PlanSheetWindow {
+    static func debugMakeEditSheet(store: WeeklyPlanStore, occurrence: WeeklyTaskOccurrence) -> TaskEditorSheet {
         let sheet = TaskEditorSheet(store: store, mode: .edit(occurrence: occurrence))
         sheet.configure()
         sheet.panel.contentView = sheet.form
         sheet.layoutContent(initial: true)
-        return sheet.panel
+        return sheet
+    }
+
+    static func debugMakeEdit(store: WeeklyPlanStore, occurrence: WeeklyTaskOccurrence) -> PlanSheetWindow {
+        debugMakeEditSheet(store: store, occurrence: occurrence).panel
     }
 
     // MARK: Configuration
@@ -308,7 +347,7 @@ final class TaskEditorSheet: NSObject {
         let views: [NSView] = [
             headingLabel, contextLabel, titleRowLabel, titleField, categoryRowLabel, categoryPopup,
             typeRowLabel, kindControl, scopeRowLabel, scopeControl, typeNote, weekdayLabel,
-            weekdayNote, startRowLabel, fixedCheckbox, timeField, timeLabelField,
+            weekdayNote, startRowLabel, fixedCheckbox, timePicker, timeLabelField,
             durationRowLabel, durationField, durationSuffix, actualRowLabel, actualField,
             actualSuffix, actualNote, errorLabel, cancelButton, saveButton
         ]
@@ -318,7 +357,6 @@ final class TaskEditorSheet: NSObject {
         }
         titleField.isEditable = true
         titleField.isSelectable = true
-        timeField.isEditable = true
         timeLabelField.isEditable = true
         durationField.isEditable = true
         actualField.isEditable = true
@@ -352,7 +390,7 @@ final class TaskEditorSheet: NSObject {
         fixedCheckbox.target = self
         fixedCheckbox.action = #selector(fixedTimeChanged)
         fixedCheckbox.font = NSFont.systemFont(ofSize: 12.5)
-        timeField.toolTip = "24 小时制，例如 09:00"
+        SheetStyle.configureTimePicker(timePicker, calendar: calendar)
         timeLabelField.toolTip = "不固定开始时间时可写 睡前、上午等；留空显示「随时」"
         timeLabelField.placeholderString = "如 睡前（留空=随时）"
         durationField.toolTip = "预计花费的分钟数，1–1440"
@@ -376,7 +414,7 @@ final class TaskEditorSheet: NSObject {
             categoryPopup.selectItem(at: 0)
             kindControl.selectedSegment = 0
             fixedCheckbox.state = .off
-            timeField.stringValue = ""
+            timePicker.dateValue = SheetStyle.timeDate(minute: SheetStyle.defaultStartMinute, calendar: calendar)
             timeLabelField.stringValue = ""
             durationField.stringValue = "30"
             let selectedDay = date.weekday(calendar: calendar).rawValue
@@ -395,11 +433,11 @@ final class TaskEditorSheet: NSObject {
             }
             if let start = occurrence.startMinute {
                 fixedCheckbox.state = .on
-                timeField.stringValue = PlanTime.format(minute: start)
+                timePicker.dateValue = SheetStyle.timeDate(minute: start, calendar: calendar)
                 timeLabelField.stringValue = ""
             } else {
                 fixedCheckbox.state = .off
-                timeField.stringValue = ""
+                timePicker.dateValue = SheetStyle.timeDate(minute: SheetStyle.defaultStartMinute, calendar: calendar)
                 timeLabelField.stringValue = occurrence.timeLabel ?? ""
             }
             durationField.stringValue = "\(occurrence.durationMinutes)"
@@ -443,12 +481,10 @@ final class TaskEditorSheet: NSObject {
 
     @objc private func fixedTimeChanged() {
         let fixed = fixedCheckbox.state == .on
-        timeField.isEnabled = fixed
+        timePicker.isEnabled = fixed
         timeLabelField.isEnabled = !fixed
         if fixed {
             timeLabelField.stringValue = ""
-        } else {
-            timeField.stringValue = ""
         }
     }
 
@@ -486,7 +522,7 @@ final class TaskEditorSheet: NSObject {
                 if scopeControl.selectedSegment == 1 {
                     typeNote.stringValue = "更新周期模板：本次与之后未完成的同类任务随之更新；已归档的周和已完成记录不变。重复星期可在「周期」中调整。"
                 } else {
-                    typeNote.stringValue = "仅修改本次：这一次与周期模板脱钩，其他日期仍按原模板生成。"
+                    typeNote.stringValue = "仅修改本次：只改这一次，之后更新模板或重新导入不会覆盖它（保留原模板关联）。其他日期仍按原模板生成。"
                 }
             } else {
                 scopeRowLabel.isHidden = true
@@ -564,12 +600,12 @@ final class TaskEditorSheet: NSObject {
 
         // Start time
         startRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-        fixedCheckbox.frame = NSRect(x: controlX, y: y + 2, width: 94, height: 22)
-        timeField.frame = NSRect(x: controlX + 96, y: y, width: 54, height: 26)
+        fixedCheckbox.frame = NSRect(x: controlX, y: y + 2, width: 82, height: 22)
+        timePicker.frame = NSRect(x: controlX + 84, y: y, width: 72, height: 26)
         timeLabelField.frame = NSRect(
-            x: controlX + 96 + 54 + 6,
+            x: controlX + 84 + 72 + 4,
             y: y,
-            width: controlWidth - 96 - 54 - 6,
+            width: controlWidth - 84 - 72 - 4,
             height: 26
         )
         y += 30 + 8
@@ -636,13 +672,9 @@ final class TaskEditorSheet: NSObject {
         NSSound.beep()
     }
 
-    private func parseTimeInput() -> (startMinute: Int?, timeLabel: String?)? {
+    private func parseTimeInput() -> (startMinute: Int?, timeLabel: String?) {
         if fixedCheckbox.state == .on {
-            guard let minute = PlanTime.parse(timeField.stringValue) else {
-                showError("开始时间格式应为 HH:mm，例如 09:00")
-                return nil
-            }
-            return (minute, nil)
+            return (SheetStyle.minute(fromTime: timePicker.dateValue, calendar: calendar), nil)
         }
         return (nil, timeLabelField.stringValue)
     }
@@ -659,7 +691,7 @@ final class TaskEditorSheet: NSObject {
             return
         }
         let categoryId = store.categories[categoryPopup.indexOfSelectedItem].id
-        guard let (startMinute, timeLabel) = parseTimeInput() else { return }
+        let (startMinute, timeLabel) = parseTimeInput()
         guard let duration = Int(durationField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
               (1...1440).contains(duration) else {
             showError("预计时长应为 1–1440 的整数分钟")
@@ -714,6 +746,26 @@ final class TaskEditorSheet: NSObject {
                 }
                 actual = value
             }
+            let normalizedTitle = WeeklyPlanValidation.title(title)
+            let normalizedTimeLabel = startMinute == nil
+                ? WeeklyPlanValidation.normalizedTimeLabel(timeLabel)
+                : nil
+            let planUnchanged = occurrence.title == normalizedTitle
+                && occurrence.categoryId == categoryId
+                && occurrence.startMinute == startMinute
+                && occurrence.timeLabel == normalizedTimeLabel
+                && occurrence.durationMinutes == duration
+            if planUnchanged {
+                // Recording/clearing actual time alone must go through the
+                // dedicated path: no modified exception, no template change.
+                guard actual == occurrence.actualMinutes
+                    || store.setActualMinutes(id: occurrence.id, minutes: actual) else {
+                    showError(store.lastSaveError ?? "无法保存实际时长，请检查输入")
+                    return
+                }
+                PlanSheet.finish(panel)
+                return
+            }
             let scope: RecurringEditScope
             if occurrenceTemplateExists && scopeControl.selectedSegment == 1 {
                 scope = .template
@@ -737,6 +789,15 @@ final class TaskEditorSheet: NSObject {
         }
         PlanSheet.finish(panel)
     }
+
+    // MARK: Debug hooks
+
+    var debugPanel: PlanSheetWindow { panel }
+    var debugActualField: InputTextField { actualField }
+    var debugTitleField: InputTextField { titleField }
+    var debugTimePicker: NSDatePicker { timePicker }
+    var debugSaveButton: NSButton { saveButton }
+    var debugErrorLabel: NSTextField { errorLabel }
 }
 
 // MARK: - Template editor (new / edit recurring rule)
@@ -760,7 +821,7 @@ final class TemplateEditorSheet: NSObject {
     private var weekdayButtons: [NSButton] = []
     private let startRowLabel = SheetStyle.label("开始时间")
     private let fixedCheckbox = NSButton(checkboxWithTitle: "固定时间", target: nil, action: nil)
-    private let timeField = SheetStyle.textField(placeholder: "09:00")
+    private let timePicker = NSDatePicker(frame: .zero)
     private let timeLabelField = SheetStyle.textField(placeholder: "如 睡前")
     private let durationRowLabel = SheetStyle.label("预计时长")
     private let durationField = SheetStyle.textField(placeholder: "30")
@@ -850,12 +911,11 @@ final class TemplateEditorSheet: NSObject {
     private func configure() {
         let views: [NSView] = [
             headingLabel, contextLabel, titleRowLabel, titleField, categoryRowLabel, categoryPopup,
-            weekdayLabel, startRowLabel, fixedCheckbox, timeField, timeLabelField,
+            weekdayLabel, startRowLabel, fixedCheckbox, timePicker, timeLabelField,
             durationRowLabel, durationField, durationSuffix, errorLabel, cancelButton, saveButton
         ]
         views.forEach { form.addSubview($0) }
         titleField.isEditable = true
-        timeField.isEditable = true
         timeLabelField.isEditable = true
         durationField.isEditable = true
 
@@ -879,7 +939,7 @@ final class TemplateEditorSheet: NSObject {
         fixedCheckbox.action = #selector(fixedTimeChanged)
         fixedCheckbox.font = NSFont.systemFont(ofSize: 12.5)
         timeLabelField.placeholderString = "如 睡前（留空=随时）"
-        timeField.toolTip = "24 小时制，例如 09:00"
+        SheetStyle.configureTimePicker(timePicker, calendar: calendar)
         timeLabelField.toolTip = "不固定开始时间时可写 睡前、上午等；留空显示「随时」"
 
         errorLabel.isHidden = true
@@ -905,11 +965,11 @@ final class TemplateEditorSheet: NSObject {
             }
             if let start = template.startMinute {
                 fixedCheckbox.state = .on
-                timeField.stringValue = PlanTime.format(minute: start)
+                timePicker.dateValue = SheetStyle.timeDate(minute: start, calendar: calendar)
                 timeLabelField.stringValue = ""
             } else {
                 fixedCheckbox.state = .off
-                timeField.stringValue = ""
+                timePicker.dateValue = SheetStyle.timeDate(minute: SheetStyle.defaultStartMinute, calendar: calendar)
                 timeLabelField.stringValue = template.timeLabel ?? ""
             }
             durationField.stringValue = "\(template.durationMinutes)"
@@ -923,7 +983,7 @@ final class TemplateEditorSheet: NSObject {
                 button.state = button.tag == defaultDay ? .on : .off
             }
             fixedCheckbox.state = .off
-            timeField.stringValue = ""
+            timePicker.dateValue = SheetStyle.timeDate(minute: SheetStyle.defaultStartMinute, calendar: calendar)
             timeLabelField.stringValue = ""
             durationField.stringValue = "30"
         }
@@ -934,12 +994,10 @@ final class TemplateEditorSheet: NSObject {
 
     @objc private func fixedTimeChanged() {
         let fixed = fixedCheckbox.state == .on
-        timeField.isEnabled = fixed
+        timePicker.isEnabled = fixed
         timeLabelField.isEnabled = !fixed
         if fixed {
             timeLabelField.stringValue = ""
-        } else {
-            timeField.stringValue = ""
         }
     }
 
@@ -979,12 +1037,12 @@ final class TemplateEditorSheet: NSObject {
         y += 26 + 10
 
         startRowLabel.frame = NSRect(x: padding, y: y + 7, width: 58, height: 16)
-        fixedCheckbox.frame = NSRect(x: controlX, y: y + 2, width: 94, height: 22)
-        timeField.frame = NSRect(x: controlX + 96, y: y, width: 54, height: 26)
+        fixedCheckbox.frame = NSRect(x: controlX, y: y + 2, width: 82, height: 22)
+        timePicker.frame = NSRect(x: controlX + 84, y: y, width: 72, height: 26)
         timeLabelField.frame = NSRect(
-            x: controlX + 96 + 54 + 6,
+            x: controlX + 84 + 72 + 4,
             y: y,
-            width: controlWidth - 96 - 54 - 6,
+            width: controlWidth - 84 - 72 - 4,
             height: 26
         )
         y += 30 + 8
@@ -1045,11 +1103,7 @@ final class TemplateEditorSheet: NSObject {
         let startMinute: Int?
         let timeLabel: String?
         if fixedCheckbox.state == .on {
-            guard let minute = PlanTime.parse(timeField.stringValue) else {
-                showError("开始时间格式应为 HH:mm，例如 09:00")
-                return
-            }
-            startMinute = minute
+            startMinute = SheetStyle.minute(fromTime: timePicker.dateValue, calendar: calendar)
             timeLabel = nil
         } else {
             startMinute = nil

@@ -100,6 +100,18 @@ final class ReviewTextView: NSView {
 /// of weeks that have tasks or notes. Returns the week to open when the user
 /// asks to jump from the review back to the plan.
 final class WeeklyReviewSheet: NSObject {
+    enum FailedSaveDecision {
+        case retry
+        case discard
+        case cancel
+    }
+
+    private enum SaveOutcome {
+        case saved
+        case unchanged
+        case failed
+    }
+
     private let store: WeeklyPlanStore
     private let calendar: Calendar
     private let width: CGFloat = 440
@@ -129,6 +141,9 @@ final class WeeklyReviewSheet: NSObject {
     private var currentWeekStart: LocalDate
     private var historyWeeks: [LocalDate] = []
     private var resultWeek: LocalDate?
+    private var didFinish = false
+    /// Test hook replacing the blocking confirmation alert.
+    var debugFailedSaveDecision: ((String) -> FailedSaveDecision)?
 
     private init(store: WeeklyPlanStore, weekStart: LocalDate) {
         self.store = store
@@ -179,6 +194,9 @@ final class WeeklyReviewSheet: NSObject {
         todayButton.toolTip = "回到本周"
 
         historyPopup.font = NSFont.systemFont(ofSize: 12.5)
+        // The card keeps its light paper palette even in system dark mode, so
+        // the native history popup must also render with dark readable text.
+        historyPopup.appearance = NSAppearance(named: .aqua)
         historyPopup.target = self
         historyPopup.action = #selector(historyChanged)
 
@@ -277,9 +295,11 @@ final class WeeklyReviewSheet: NSObject {
         } else if review == nil {
             statusLabel.stringValue = "尚未保存复盘"
             statusLabel.textColor = Palette.inkTertiary
+            statusLabel.toolTip = nil
         } else {
             statusLabel.stringValue = "已保存"
             statusLabel.textColor = Palette.inkTertiary
+            statusLabel.toolTip = nil
         }
         rebuildHistory(selecting: start)
     }
@@ -289,6 +309,7 @@ final class WeeklyReviewSheet: NSObject {
         guard let error = store.lastSaveError else { return false }
         statusLabel.stringValue = error
         statusLabel.textColor = Palette.danger
+        statusLabel.toolTip = error
         return true
     }
 
@@ -300,40 +321,112 @@ final class WeeklyReviewSheet: NSObject {
         }
         historyWeeks = weeks
         historyPopup.removeAllItems()
+        let titleAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5),
+            .foregroundColor: Palette.ink
+        ]
         for week in weeks {
             let hasReview = store.review(weekStarting: week) != nil
             let title = WeekFormat.compactRange(weekStart: week) + (hasReview ? " · 有复盘" : "")
             historyPopup.addItem(withTitle: title)
+            historyPopup.lastItem?.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: titleAttributes
+            )
             historyPopup.lastItem?.representedObject = week.iso
         }
         if let index = weeks.firstIndex(of: start) {
             historyPopup.selectItem(at: index)
         }
+        if let selected = historyPopup.selectedItem?.attributedTitle {
+            historyPopup.attributedTitle = selected
+        }
     }
 
     @discardableResult
-    private func saveCurrent(showStatus: Bool) -> Bool {
+    private func saveCurrent(showStatus: Bool) -> SaveOutcome {
         let changed = store.setReview(
             weekStarting: currentWeekStart,
             review: reviewTextView.string,
             nextWeekGoals: goalsTextView.string
         )
-        if showSaveErrorIfNeeded() {
-            rebuildHistory(selecting: currentWeekStart)
-            return false
-        }
-        if showStatus || changed {
-            statusLabel.stringValue = "已保存"
-            statusLabel.textColor = Palette.accent
+        let outcome: SaveOutcome
+        if store.lastSaveError != nil {
+            outcome = .failed
+            _ = showSaveErrorIfNeeded()
+            NSSound.beep()
+        } else if changed {
+            outcome = .saved
+            if showStatus {
+                statusLabel.stringValue = "已保存"
+                statusLabel.textColor = Palette.accent
+                statusLabel.toolTip = nil
+            }
+        } else {
+            outcome = .unchanged
+            if showStatus {
+                statusLabel.stringValue = "内容未更改"
+                statusLabel.textColor = Palette.inkTertiary
+                statusLabel.toolTip = nil
+            }
         }
         rebuildHistory(selecting: currentWeekStart)
-        return changed
+        return outcome
+    }
+
+    private func promptAfterSaveFailure(_ message: String) -> FailedSaveDecision {
+        if let resolver = debugFailedSaveDecision {
+            return resolver(message)
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "周复盘尚未保存"
+        alert.informativeText = "\(message)\n\n可以重试保存，或明确放弃这次未保存的草稿。"
+        alert.addButton(withTitle: "重试")
+        alert.addButton(withTitle: "放弃草稿")
+        alert.addButton(withTitle: "取消")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .retry
+        case .alertSecondButtonReturn:
+            return .discard
+        default:
+            return .cancel
+        }
+    }
+
+    /// Saves before switching weeks, closing, or opening the plan. A failed
+    /// save keeps the sheet and draft intact until the user retries or
+    /// explicitly confirms discarding the draft.
+    private func confirmSaveBeforeLeaving() -> Bool {
+        while true {
+            switch saveCurrent(showStatus: false) {
+            case .saved, .unchanged:
+                return true
+            case .failed:
+                let message = store.lastSaveError ?? "保存周计划失败"
+                switch promptAfterSaveFailure(message) {
+                case .retry:
+                    continue
+                case .discard:
+                    return true
+                case .cancel:
+                    return false
+                }
+            }
+        }
     }
 
     private func switchToWeek(_ rawStart: LocalDate) {
         let target = LocalDate.weekStart(for: rawStart, calendar: calendar)
-        guard target != currentWeekStart else { return }
-        saveCurrent(showStatus: false)
+        guard target != currentWeekStart else {
+            rebuildHistory(selecting: currentWeekStart)
+            return
+        }
+        guard confirmSaveBeforeLeaving() else {
+            rebuildHistory(selecting: currentWeekStart)
+            return
+        }
         loadWeek(target)
     }
 
@@ -363,16 +456,21 @@ final class WeeklyReviewSheet: NSObject {
         saveCurrent(showStatus: true)
     }
 
+    private func finishSheet(_ code: NSApplication.ModalResponse = .OK) {
+        didFinish = true
+        PlanSheet.finish(panel, code: code)
+    }
+
     @objc private func closePressed() {
-        saveCurrent(showStatus: false)
+        guard confirmSaveBeforeLeaving() else { return }
         resultWeek = nil
-        PlanSheet.finish(panel, code: .cancel)
+        finishSheet(.cancel)
     }
 
     @objc private func openPlanPressed() {
-        saveCurrent(showStatus: false)
+        guard confirmSaveBeforeLeaving() else { return }
         resultWeek = currentWeekStart
-        PlanSheet.finish(panel)
+        finishSheet()
     }
 
     // MARK: Debug hooks
@@ -385,4 +483,9 @@ final class WeeklyReviewSheet: NSObject {
     var debugSaveButton: NSButton { saveButton }
     var debugStatusLabel: NSTextField { statusLabel }
     var debugCurrentWeekStart: LocalDate { currentWeekStart }
+    var debugDidFinish: Bool { didFinish }
+    var debugResultWeek: LocalDate? { resultWeek }
+    func debugAttemptSwitch(to week: LocalDate) { switchToWeek(week) }
+    func debugAttemptClose() { closePressed() }
+    func debugAttemptOpenPlan() { openPlanPressed() }
 }

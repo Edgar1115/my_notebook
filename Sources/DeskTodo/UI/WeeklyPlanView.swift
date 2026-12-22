@@ -1071,14 +1071,56 @@ final class WeeklyPlanDocumentView: NSView {
 
 // MARK: - Weekly plan page
 
+/// Compact inline error strip for failed task actions or week generation.
+final class WeeklyErrorBannerView: NSView {
+    var message: String = "" {
+        didSet {
+            toolTip = message.isEmpty ? nil : message
+            needsDisplay = true
+        }
+    }
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !message.isEmpty else { return }
+        Palette.danger.withAlphaComponent(0.09).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let textRect = NSRect(
+            x: 8,
+            y: (bounds.height - 14) / 2,
+            width: max(0, bounds.width - 16),
+            height: 14
+        )
+        (message as NSString).draw(
+            in: textRect,
+            withAttributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                .foregroundColor: Palette.danger,
+                .paragraphStyle: style
+            ]
+        )
+    }
+}
+
 /// The whole weekly tab: week navigation, day strip and the scrolling document.
 /// Editors and review sheets are opened on demand, keeping the resting view light.
 final class WeeklyPlanView: NSView {
+    private enum FeedbackSource {
+        case operation
+        case generation
+    }
+
     private let store: WeeklyPlanStore
     private let calendar: Calendar
     let navBar = WeekNavBarView()
     let dayStrip = WeekDayStripView()
     private let scrollView = TodoScrollView()
+    private let errorBanner = WeeklyErrorBannerView()
+    private var errorSource: FeedbackSource?
     let documentView: WeeklyPlanDocumentView
 
     private let addButton = PillButton(title: "添加", prominent: true)
@@ -1148,6 +1190,9 @@ final class WeeklyPlanView: NSView {
         categoriesButton.toolTip = "管理任务分类与颜色"
         addSubview(categoriesButton)
 
+        errorBanner.isHidden = true
+        addSubview(errorBanner)
+
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
@@ -1161,17 +1206,63 @@ final class WeeklyPlanView: NSView {
         addSubview(scrollView)
 
         documentView.onToggleOccurrence = { [weak self] id in
-            guard let self else { return }
-            self.store.toggleOccurrence(id: id)
-            self.reload()
+            self?.toggleOccurrence(id: id)
         }
         documentView.onEditOccurrence = { [weak self] id in self?.openEditEditor(id: id) }
         documentView.onDeleteOccurrence = { [weak self] id in
-            guard let self else { return }
-            self.store.deleteOccurrence(id: id)
-            self.reload()
+            self?.deleteOccurrence(id: id)
         }
         documentView.onSelectDate = { [weak self] date in self?.selectDate(date) }
+    }
+
+    private func toggleOccurrence(id: UUID) {
+        if store.toggleOccurrence(id: id) {
+            clearError()
+        } else if let message = store.lastSaveError {
+            showError(message, source: .operation)
+        }
+        reload()
+    }
+
+    private func deleteOccurrence(id: UUID) {
+        if store.deleteOccurrence(id: id) {
+            clearError()
+        } else if let message = store.lastSaveError {
+            showError(message, source: .operation)
+        }
+        reload()
+    }
+
+    private func showError(_ message: String, source: FeedbackSource) {
+        errorSource = source
+        errorBanner.message = message
+        errorBanner.isHidden = false
+        needsLayout = true
+    }
+
+    private func clearError() {
+        guard !errorBanner.message.isEmpty || errorSource != nil else { return }
+        errorSource = nil
+        errorBanner.message = ""
+        errorBanner.isHidden = true
+        needsLayout = true
+    }
+
+    /// Generates the selected week if needed and surfaces any persistence
+    /// failure in the inline error strip instead of only logging it.
+    @discardableResult
+    private func ensureWeek(_ start: LocalDate) -> Bool {
+        if store.ensureWeek(startingAt: start) != nil {
+            if errorSource == .generation {
+                clearError()
+            }
+            return true
+        }
+        showError(
+            store.lastSaveError ?? "无法生成周计划，请检查数据目录权限",
+            source: .generation
+        )
+        return false
     }
 
     override func layout() {
@@ -1200,7 +1291,21 @@ final class WeeklyPlanView: NSView {
             x += buttonWidth + 6
         }
 
-        let scrollTop = actionTop + actionRowHeight
+        let actionBottom = actionTop + actionRowHeight
+        let hasError = !errorBanner.message.isEmpty
+        if hasError {
+            errorBanner.isHidden = false
+            errorBanner.frame = NSRect(
+                x: sideInset,
+                y: actionBottom + 2,
+                width: max(0, width - sideInset * 2),
+                height: 20
+            )
+        } else {
+            errorBanner.isHidden = true
+            errorBanner.frame = .zero
+        }
+        let scrollTop = actionBottom + (hasError ? 24 : 0)
         scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: max(0, height - scrollTop))
         refreshDocument()
     }
@@ -1219,7 +1324,7 @@ final class WeeklyPlanView: NSView {
     private func syncState() {
         // Keep the selected week materialized. Generation happens once; an
         // existing week is never regenerated or duplicated.
-        store.ensureWeek(startingAt: selectedWeekStart)
+        ensureWeek(selectedWeekStart)
         let start = LocalDate.weekStart(for: selectedWeekStart, calendar: calendar)
         if start != selectedWeekStart { selectedWeekStart = start }
         if selectedDate < selectedWeekStart || selectedDate > selectedWeekStart.adding(days: 6, calendar: calendar) {
@@ -1252,21 +1357,25 @@ final class WeeklyPlanView: NSView {
     // MARK: Navigation
 
     func selectDate(_ date: LocalDate) {
+        clearError()
         let week = LocalDate.weekStart(for: date, calendar: calendar)
         if week != selectedWeekStart {
-            store.ensureWeek(startingAt: week)
+            ensureWeek(week)
             selectedWeekStart = week
         }
         selectedDate = date
         isFollowingToday = (selectedDate == store.today && selectedWeekStart == store.currentWeekStart)
         calendarUpdates()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
         refreshDocument()
         needsDisplay = true
     }
 
     func selectWeek(startingAt rawStart: LocalDate, selecting date: LocalDate? = nil) {
+        clearError()
         let start = LocalDate.weekStart(for: rawStart, calendar: calendar)
-        store.ensureWeek(startingAt: start)
+        ensureWeek(start)
         let offset = weekdayOffset(of: selectedDate)
         selectedWeekStart = start
         selectedDate = date ?? start.adding(days: offset, calendar: calendar)
@@ -1275,9 +1384,10 @@ final class WeeklyPlanView: NSView {
     }
 
     func stepWeek(_ delta: Int) {
+        clearError()
         let offset = weekdayOffset(of: selectedDate)
         let newStart = selectedWeekStart.adding(days: delta * 7, calendar: calendar)
-        store.ensureWeek(startingAt: newStart)
+        ensureWeek(newStart)
         selectedWeekStart = newStart
         selectedDate = newStart.adding(days: offset, calendar: calendar)
         isFollowingToday = (selectedDate == store.today && selectedWeekStart == store.currentWeekStart)
@@ -1285,9 +1395,10 @@ final class WeeklyPlanView: NSView {
     }
 
     func goToCurrentWeek() {
+        clearError()
         let today = store.today
         let currentStart = LocalDate.weekStart(for: today, calendar: calendar)
-        store.ensureWeek(startingAt: currentStart)
+        ensureWeek(currentStart)
         selectedWeekStart = currentStart
         selectedDate = today
         isFollowingToday = true
@@ -1298,9 +1409,10 @@ final class WeeklyPlanView: NSView {
     /// week is generated if needed; a view that was following today moves to
     /// the new today, while a history/browsing selection is preserved.
     func handleDayOrWakeChange(today override: LocalDate? = nil) {
+        clearError()
         let today = override ?? store.today
         let currentStart = LocalDate.weekStart(for: today, calendar: calendar)
-        store.ensureWeek(startingAt: currentStart)
+        ensureWeek(currentStart)
         if isFollowingToday {
             selectedWeekStart = currentStart
             selectedDate = today
@@ -1418,6 +1530,12 @@ final class WeeklyPlanView: NSView {
     func debugHandleDayOrWakeChange(today: LocalDate? = nil) {
         handleDayOrWakeChange(today: today)
     }
+    func debugToggleOccurrence(id: UUID) { toggleOccurrence(id: id) }
+    func debugDeleteOccurrence(id: UUID) { deleteOccurrence(id: id) }
+    var debugErrorMessage: String? {
+        errorBanner.message.isEmpty ? nil : errorBanner.message
+    }
+    var debugErrorBanner: WeeklyErrorBannerView { errorBanner }
     var debugIsFollowingToday: Bool { isFollowingToday }
     var debugSelectedDate: LocalDate { selectedDate }
     var debugSelectedWeekStart: LocalDate { selectedWeekStart }

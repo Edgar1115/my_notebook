@@ -57,6 +57,10 @@ final class SelfTestRunner {
         checkEditorSheetsLayout()
         checkImportCommandLockBehavior()
         checkWeeklySaveFailureUI()
+        checkWeeklyEditorActualOnlyEdit()
+        checkWeeklyReviewSaveStates()
+        checkWeeklyReviewFailureNavigation()
+        checkWeeklyErrorFeedback()
 
         print("")
         if failures.isEmpty {
@@ -862,6 +866,273 @@ final class SelfTestRunner {
         expect(sheet.debugStatusLabel.stringValue != "已保存", "保存失败时复盘面板不会显示已保存")
     }
 
+    private func checkWeeklyEditorActualOnlyEdit() {
+        let directory = dataDirectory.appendingPathComponent(
+            "editor-actual-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let store = WeeklyPlanStore(fileURL: directory.appendingPathComponent("weekly-plans.json"))
+        store.load()
+        let today = store.today
+        guard let template = store.addTemplate(
+            title: "实际时长编辑自检",
+            categoryId: TaskCategory.readingID,
+            weekdays: Weekday.allCases,
+            startMinute: 9 * 60,
+            durationMinutes: 30,
+            appliedInWeekStarting: store.currentWeekStart,
+            from: today
+        ),
+        let occurrence = store.occurrences(on: today).first(where: { $0.templateId == template.id }) else {
+            expect(false, "无法准备实际时长编辑自检数据")
+            return
+        }
+
+        let sheet = TaskEditorSheet.debugMakeEditSheet(store: store, occurrence: occurrence)
+        sheet.debugActualField.stringValue = "42"
+        sheet.debugSaveButton.performClick(nil)
+        let afterActual = store.occurrence(id: occurrence.id)
+        expect(afterActual?.actualMinutes == 42, "任务编辑面板仅改实际时长可保存")
+        expect(afterActual?.templateId == template.id, "仅改实际时长不脱离周期模板")
+        expect(
+            store.week(startingAt: store.currentWeekStart)?.exceptions.isEmpty == true,
+            "仅改实际时长不创建 modified 例外"
+        )
+        expect(
+            store.templates.first?.title == template.title
+                && store.templates.first?.durationMinutes == template.durationMinutes,
+            "仅改实际时长不修改周期模板"
+        )
+
+        guard let updated = afterActual else { return }
+        let clearSheet = TaskEditorSheet.debugMakeEditSheet(store: store, occurrence: updated)
+        clearSheet.debugActualField.stringValue = ""
+        clearSheet.debugSaveButton.performClick(nil)
+        let afterClear = store.occurrence(id: occurrence.id)
+        expect(afterClear?.actualMinutes == nil, "任务编辑面板可清空实际时长")
+        expect(afterClear?.templateId == template.id, "清空实际时长不脱离周期模板")
+        expect(
+            store.week(startingAt: store.currentWeekStart)?.exceptions.isEmpty == true,
+            "清空实际时长不创建例外"
+        )
+
+        guard let cleared = afterClear else { return }
+        let timeSheet = TaskEditorSheet.debugMakeEditSheet(store: store, occurrence: cleared)
+        let pickedMinute = 7 * 60 + 15
+        timeSheet.debugTimePicker.dateValue = SheetStyle.timeDate(minute: pickedMinute, calendar: store.calendar)
+        timeSheet.debugSaveButton.performClick(nil)
+        let afterTime = store.occurrence(id: occurrence.id)
+        expect(afterTime?.startMinute == pickedMinute, "任务编辑时间选择器可保存所选开始时间")
+        expect(afterTime?.templateId == template.id, "仅修改开始时间仍保留周期模板关联")
+    }
+
+    private func checkWeeklyReviewSaveStates() {
+        let directory = dataDirectory.appendingPathComponent(
+            "review-ok-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let store = WeeklyPlanStore(fileURL: directory.appendingPathComponent("weekly-plans.json"))
+        store.load()
+        let start = store.currentWeekStart
+        let sheet = WeeklyReviewSheet.debugMakeSheet(store: store, weekStart: start)
+        sheet.debugReviewTextView.string = "复盘内容"
+        sheet.debugGoalsTextView.string = "下周目标"
+        sheet.debugSaveButton.performClick(nil)
+        expect(store.review(weekStarting: start)?.review == "复盘内容", "复盘面板可保存草稿")
+        expect(sheet.debugStatusLabel.stringValue == "已保存", "复盘保存成功显示已保存")
+        sheet.debugSaveButton.performClick(nil)
+        expect(sheet.debugStatusLabel.stringValue == "内容未更改", "复盘内容未改动显示内容未更改")
+        expect(store.review(weekStarting: start)?.review == "复盘内容", "未改动保存不改变已存内容")
+    }
+
+    private func checkWeeklyReviewFailureNavigation() {
+        let blocker = dataDirectory.appendingPathComponent("review-blocker-\(UUID().uuidString)")
+        do {
+            try Data("x".utf8).write(to: blocker)
+        } catch {
+            expect(false, "无法创建复盘保存失败占位文件")
+            return
+        }
+        let blockedURL = blocker.appendingPathComponent("weekly-plans.json")
+        let store = WeeklyPlanStore(fileURL: blockedURL)
+        store.load()
+        let sheet = WeeklyReviewSheet.debugMakeSheet(store: store, weekStart: store.currentWeekStart)
+        let originalStart = sheet.debugCurrentWeekStart
+        let nextStart = originalStart.adding(days: 7, calendar: store.calendar)
+        var decisions: [WeeklyReviewSheet.FailedSaveDecision] = []
+        sheet.debugFailedSaveDecision = { _ in decisions.removeFirst() }
+        sheet.debugReviewTextView.string = "需要保留的复盘草稿"
+        sheet.debugGoalsTextView.string = "需要保留的下周目标"
+
+        decisions = [.cancel]
+        sheet.debugAttemptSwitch(to: nextStart)
+        expect(sheet.debugCurrentWeekStart == originalStart, "复盘保存失败并取消时不切换周")
+        expect(
+            sheet.debugReviewTextView.string == "需要保留的复盘草稿"
+                && sheet.debugGoalsTextView.string == "需要保留的下周目标",
+            "复盘保存失败后保留草稿与目标"
+        )
+        expect(sheet.debugStatusLabel.stringValue.contains("失败"), "复盘保存失败显示错误状态")
+
+        decisions = [.cancel]
+        sheet.debugAttemptOpenPlan()
+        expect(!sheet.debugDidFinish && sheet.debugResultWeek == nil, "复盘保存失败并取消时不打开周计划")
+        expect(sheet.debugReviewTextView.string == "需要保留的复盘草稿", "取消打开周计划后草稿保留")
+
+        decisions = [.cancel]
+        sheet.debugAttemptClose()
+        expect(!sheet.debugDidFinish, "复盘保存失败并取消时不关闭面板")
+        expect(sheet.debugReviewTextView.string == "需要保留的复盘草稿", "取消关闭后草稿保留")
+
+        let discardSheet = WeeklyReviewSheet.debugMakeSheet(store: store, weekStart: originalStart)
+        discardSheet.debugReviewTextView.string = "要放弃的草稿"
+        discardSheet.debugFailedSaveDecision = { _ in .discard }
+        discardSheet.debugAttemptClose()
+        expect(discardSheet.debugDidFinish, "明确确认放弃草稿后允许关闭复盘面板")
+        expect(store.review(weekStarting: originalStart) == nil, "放弃草稿不会写入失败内容")
+
+        let switchSheet = WeeklyReviewSheet.debugMakeSheet(store: store, weekStart: originalStart)
+        switchSheet.debugReviewTextView.string = "放弃并切换"
+        switchSheet.debugFailedSaveDecision = { _ in .discard }
+        switchSheet.debugAttemptSwitch(to: nextStart)
+        expect(switchSheet.debugCurrentWeekStart == nextStart, "明确确认放弃草稿后允许切换周")
+        expect(
+            switchSheet.debugReviewTextView.string.isEmpty && switchSheet.debugGoalsTextView.string.isEmpty,
+            "放弃并切换后加载目标周内容"
+        )
+
+        // Retry succeeds once the underlying write failure is resolved.
+        let retryBlocker = dataDirectory.appendingPathComponent("review-retry-\(UUID().uuidString)")
+        do {
+            try Data("x".utf8).write(to: retryBlocker)
+        } catch {
+            expect(false, "无法创建重试自检占位文件")
+            return
+        }
+        let retryStore = WeeklyPlanStore(fileURL: retryBlocker.appendingPathComponent("weekly-plans.json"))
+        retryStore.load()
+        let retrySheet = WeeklyReviewSheet.debugMakeSheet(store: retryStore, weekStart: retryStore.currentWeekStart)
+        let retryStart = retrySheet.debugCurrentWeekStart
+        let retryNext = retryStart.adding(days: 7, calendar: retryStore.calendar)
+        var retryPrompts = 0
+        retrySheet.debugFailedSaveDecision = { _ in
+            retryPrompts += 1
+            if retryPrompts == 1 {
+                try? FileManager.default.removeItem(at: retryBlocker)
+                try? FileManager.default.createDirectory(
+                    at: retryBlocker,
+                    withIntermediateDirectories: true
+                )
+                return .retry
+            }
+            return .cancel
+        }
+        retrySheet.debugReviewTextView.string = "重试后保存的草稿"
+        retrySheet.debugAttemptSwitch(to: retryNext)
+        expect(retryPrompts == 1, "复盘保存失败后提示重试")
+        expect(
+            retryStore.review(weekStarting: retryStart)?.review == "重试后保存的草稿",
+            "选择重试后成功保存草稿"
+        )
+        expect(retrySheet.debugCurrentWeekStart == retryNext, "重试保存成功后继续切换周")
+    }
+
+    private func checkWeeklyErrorFeedback() {
+        let root = dataDirectory.appendingPathComponent(
+            "weekly-error-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        do {
+            try FileManager.default.createDirectory(
+                at: root,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            expect(false, "无法创建错误反馈自检目录")
+            return
+        }
+        let store = WeeklyPlanStore(fileURL: root.appendingPathComponent("weekly-plans.json"))
+        store.load()
+        let today = store.today
+        guard let template = store.addTemplate(
+            title: "错误反馈自检",
+            categoryId: TaskCategory.readingID,
+            weekdays: Weekday.allCases,
+            startMinute: 9 * 60,
+            durationMinutes: 30,
+            appliedInWeekStarting: store.currentWeekStart,
+            from: today
+        ),
+        let occurrence = store.occurrences(on: today).first(where: { $0.templateId == template.id }) else {
+            expect(false, "无法准备错误反馈自检数据")
+            return
+        }
+
+        let view = WeeklyPlanView(frame: NSRect(x: 0, y: 0, width: 376, height: 620), store: store)
+        view.reload()
+        expect(
+            view.debugErrorMessage == nil && view.debugErrorBanner.isHidden,
+            "正常周计划界面不显示错误条"
+        )
+
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+        } catch {
+            expect(false, "无法模拟周计划写入失败")
+            return
+        }
+        view.debugToggleOccurrence(id: occurrence.id)
+        expect(
+            store.occurrence(id: occurrence.id)?.isDone == false,
+            "勾选保存失败时任务状态回滚"
+        )
+        expect(
+            view.debugErrorMessage?.contains("失败") == true,
+            "勾选保存失败时界面显示错误提示"
+        )
+        expect(!view.debugErrorBanner.isHidden, "勾选保存失败显示错误条")
+
+        view.debugDeleteOccurrence(id: occurrence.id)
+        expect(store.occurrence(id: occurrence.id) != nil, "删除保存失败时任务未丢失")
+        expect(
+            view.debugErrorMessage?.contains("失败") == true,
+            "删除保存失败时界面显示错误提示"
+        )
+
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        view.debugToggleOccurrence(id: occurrence.id)
+        expect(store.occurrence(id: occurrence.id)?.isDone == true, "恢复写入后勾选成功")
+        expect(
+            view.debugErrorMessage == nil && view.debugErrorBanner.isHidden,
+            "后续成功操作清除错误提示"
+        )
+
+        // Week generation failure also surfaces an inline error at min width.
+        let blocker = dataDirectory.appendingPathComponent("weekly-gen-blocker-\(UUID().uuidString)")
+        do {
+            try Data("x".utf8).write(to: blocker)
+        } catch {
+            expect(false, "无法创建周计划生成失败占位文件")
+            return
+        }
+        let failingStore = WeeklyPlanStore(fileURL: blocker.appendingPathComponent("weekly-plans.json"))
+        failingStore.load()
+        let failingView = WeeklyPlanView(frame: NSRect(x: 0, y: 0, width: 320, height: 196), store: failingStore)
+        failingView.reload()
+        failingView.layoutSubtreeIfNeeded()
+        expect(
+            failingView.debugErrorMessage?.contains("失败") == true,
+            "周计划生成失败时界面显示错误提示"
+        )
+        expect(!failingView.debugErrorBanner.isHidden, "周计划生成失败显示错误条")
+        expect(
+            failingView.debugErrorBanner.frame.maxX <= failingView.bounds.width + 0.5,
+            "生成失败错误条不超出最小宽度"
+        )
+        expect(failingView.debugScrollView.frame.height >= 60, "显示错误条时最小尺寸仍保留滚动区域")
+    }
+
     private func checkEditorSheetsLayout() {
         let today = weeklyToday
         let addSingle = TaskEditorSheet.debugMakeAdd(store: weeklyStore, date: today, recurring: false)
@@ -872,9 +1143,27 @@ final class SelfTestRunner {
         expect(addRecurring.frame.height > addSingle.frame.height, "周期任务面板为重复星期留出空间")
 
         if let occurrence = weeklyStore.occurrences(on: today).first(where: { $0.isRecurring }) {
-            let editRecurring = TaskEditorSheet.debugMakeEdit(store: weeklyStore, occurrence: occurrence)
+            let editSheet = TaskEditorSheet.debugMakeEditSheet(store: weeklyStore, occurrence: occurrence)
+            let editRecurring = editSheet.debugPanel
             expectSubviewsInside(editRecurring, "编辑周期任务面板")
             expect(editRecurring.frame.height > addSingle.frame.height, "编辑周期任务面板容纳范围与实际时长")
+            let picker = editSheet.debugTimePicker
+            let loadedMinute = SheetStyle.minute(fromTime: picker.dateValue, calendar: weeklyStore.calendar)
+            let loadedCorrectly = occurrence.startMinute.map { loadedMinute == $0 } ?? true
+            picker.dateValue = SheetStyle.timeDate(minute: 13 * 60 + 45, calendar: weeklyStore.calendar)
+            let selectedMinute = SheetStyle.minute(fromTime: picker.dateValue, calendar: weeklyStore.calendar)
+            expect(
+                picker.datePickerStyle == .textFieldAndStepper
+                    && picker.datePickerElements == [.hourMinute]
+                    && picker.locale?.identifier == "en_GB"
+                    && loadedCorrectly
+                    && selectedMinute == 13 * 60 + 45,
+                "任务编辑使用可选时分的 24 小时时间选择器"
+            )
+            expect(
+                picker.frame.width >= picker.intrinsicContentSize.width + 4,
+                "时间选择器宽度足以完整显示"
+            )
         } else {
             expect(false, "自检找不到可编辑的周期任务")
         }
