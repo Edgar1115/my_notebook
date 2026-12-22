@@ -35,6 +35,16 @@ final class WeeklyPlanStoreTests: XCTestCase {
         return store
     }
 
+    private func dateTime(
+        _ year: Int, _ month: Int, _ day: Int,
+        _ hour: Int, _ minute: Int, _ second: Int = 0
+    ) -> Date {
+        utc.date(from: DateComponents(
+            year: year, month: month, day: day,
+            hour: hour, minute: minute, second: second
+        ))!
+    }
+
     private func weekday(_ year: Int, _ month: Int, _ day: Int) -> Weekday {
         LocalDate(year: year, month: month, day: day).weekday(calendar: utc)
     }
@@ -1415,5 +1425,514 @@ final class WeeklyPlanStoreTests: XCTestCase {
         XCTAssertNil(store.lastLoadIssue)
         let week = try XCTUnwrap(store.week(startingAt: LocalDate(year: 2026, month: 1, day: 5)))
         XCTAssertTrue(week.exceptions.isEmpty)
+    }
+
+    // MARK: - Task timer / pomodoro
+
+    func testTaskTimerManualStartAndOvertimeStatusWithoutAutoStart() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "番茄计时",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60,
+            durationMinutes: 120
+        ))
+
+        // Reaching planned time or generating weeks never starts a timer.
+        tick = date(2026, 1, 7, hour: 11)
+        _ = store.ensureCurrentWeek()
+        XCTAssertNil(store.occurrence(id: occurrence.id)?.timer)
+        XCTAssertNil(store.activeTimerOccurrence())
+
+        let startedAt = dateTime(2026, 1, 7, 9, 0)
+        XCTAssertTrue(store.startTimer(id: occurrence.id, at: startedAt))
+        let started = try XCTUnwrap(store.occurrence(id: occurrence.id))
+        let timer = try XCTUnwrap(started.timer)
+        XCTAssertEqual(timer.state, .running)
+        XCTAssertEqual(timer.startedAt, startedAt)
+        XCTAssertEqual(timer.plannedStartMinute, 9 * 60)
+        XCTAssertEqual(timer.plannedDurationMinutes, 120)
+        XCTAssertEqual(started.startMinute, 9 * 60)
+        XCTAssertFalse(started.isDone)
+        XCTAssertNil(started.execution)
+        XCTAssertNil(started.actualMinutes)
+
+        let running = try XCTUnwrap(store.activeTimerStatus(at: dateTime(2026, 1, 7, 10, 30)))
+        XCTAssertEqual(running.occurrence.id, occurrence.id)
+        XCTAssertEqual(running.status.phase, .running)
+        XCTAssertEqual(running.status.remainingSeconds, 1800, accuracy: 0.001)
+        XCTAssertFalse(running.status.isOvertime)
+
+        let boundary = try XCTUnwrap(store.timerStatus(
+            forOccurrenceId: occurrence.id,
+            at: dateTime(2026, 1, 7, 11, 0)
+        ))
+        XCTAssertEqual(boundary.phase, .overtime)
+        XCTAssertEqual(boundary.overtimeSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(boundary.remainingSeconds, 0, accuracy: 0.001)
+
+        let overtimeAt = dateTime(2026, 1, 7, 11, 15, 32)
+        let overtime = try XCTUnwrap(store.timerStatus(forOccurrenceId: occurrence.id, at: overtimeAt))
+        XCTAssertEqual(overtime.phase, .overtime)
+        XCTAssertEqual(overtime.overtimeSeconds, 15 * 60 + 32, accuracy: 0.001)
+        // Countdown reaching zero never stops or completes the task.
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.timer?.state, .running)
+        XCTAssertFalse(try XCTUnwrap(store.occurrence(id: occurrence.id)).isDone)
+        XCTAssertNil(store.occurrence(id: occurrence.id)?.completedAt)
+    }
+
+    func testTaskTimerEarlyOnTimeAndOvertimeCompletionRecords() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+
+        func makeTask(_ title: String) throws -> UUID {
+            try XCTUnwrap(store.addOneOff(
+                date: today,
+                title: title,
+                categoryId: TaskCategory.readingID,
+                startMinute: 9 * 60,
+                durationMinutes: 60
+            )).id
+        }
+
+        // Early completion: 45 of 60 minutes.
+        let earlyId = try makeTask("提前")
+        XCTAssertTrue(store.startTimer(id: earlyId, at: dateTime(2026, 1, 7, 9, 0)))
+        XCTAssertTrue(store.completeTimedTask(id: earlyId, at: dateTime(2026, 1, 7, 9, 45)))
+        let early = try XCTUnwrap(store.occurrence(id: earlyId))
+        let earlyRecord = try XCTUnwrap(early.execution)
+        XCTAssertTrue(early.isDone)
+        XCTAssertEqual(early.completedAt, dateTime(2026, 1, 7, 9, 45))
+        XCTAssertEqual(early.actualMinutes, 45)
+        XCTAssertNil(early.timer)
+        XCTAssertEqual(earlyRecord.actualStartedAt, dateTime(2026, 1, 7, 9, 0))
+        XCTAssertEqual(earlyRecord.actualCompletedAt, dateTime(2026, 1, 7, 9, 45))
+        XCTAssertEqual(earlyRecord.effectiveSeconds, 2700, accuracy: 0.001)
+        XCTAssertEqual(earlyRecord.pausedSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(earlyRecord.differenceMinutes, -15)
+        XCTAssertEqual(earlyRecord.timing, .early)
+        XCTAssertEqual(earlyRecord.plannedStartMinute, 9 * 60)
+        XCTAssertEqual(earlyRecord.plannedDurationMinutes, 60)
+
+        // On-time completion: exactly 60 minutes.
+        let onTimeId = try makeTask("准时")
+        XCTAssertTrue(store.startTimer(id: onTimeId, at: dateTime(2026, 1, 7, 10, 0)))
+        XCTAssertTrue(store.completeTimedTask(id: onTimeId, at: dateTime(2026, 1, 7, 11, 0)))
+        let onTimeRecord = try XCTUnwrap(store.occurrence(id: onTimeId)?.execution)
+        XCTAssertEqual(onTimeRecord.effectiveMinutes, 60)
+        XCTAssertEqual(onTimeRecord.differenceMinutes, 0)
+        XCTAssertEqual(onTimeRecord.timing, .onTime)
+        XCTAssertEqual(store.occurrence(id: onTimeId)?.actualMinutes, 60)
+
+        // Overtime completion after countdown reached zero, continuing manually.
+        let overtimeId = try makeTask("超时")
+        XCTAssertTrue(store.startTimer(id: overtimeId, at: dateTime(2026, 1, 7, 11, 0)))
+        XCTAssertTrue(store.completeTimedTask(id: overtimeId, at: dateTime(2026, 1, 7, 12, 17)))
+        let overtimeRecord = try XCTUnwrap(store.occurrence(id: overtimeId)?.execution)
+        XCTAssertEqual(overtimeRecord.effectiveSeconds, 77 * 60, accuracy: 0.001)
+        XCTAssertEqual(overtimeRecord.effectiveMinutes, 77)
+        XCTAssertEqual(overtimeRecord.differenceMinutes, 17)
+        XCTAssertEqual(overtimeRecord.timing, .overtime)
+        XCTAssertEqual(store.occurrence(id: overtimeId)?.actualMinutes, 77)
+        XCTAssertEqual(store.occurrence(id: overtimeId)?.isDone, true)
+    }
+
+    func testTaskTimerRejectsDuplicatesAndOnlyAllowsOneActiveTimer() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+        let first = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "任务一",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60,
+            durationMinutes: 30
+        ))
+        let second = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "任务二",
+            categoryId: TaskCategory.readingID,
+            startMinute: 10 * 60,
+            durationMinutes: 30
+        ))
+
+        XCTAssertTrue(store.startTimer(id: first.id, at: dateTime(2026, 1, 7, 9, 0)))
+        // Repeated start is a no-op and does not reset the first start timestamp.
+        XCTAssertFalse(store.startTimer(id: first.id, at: dateTime(2026, 1, 7, 9, 5)))
+        XCTAssertNil(store.lastTimerError)
+        XCTAssertEqual(store.occurrence(id: first.id)?.timer?.startedAt, dateTime(2026, 1, 7, 9, 0))
+
+        // A second task cannot start while the first session exists.
+        XCTAssertFalse(store.startTimer(id: second.id, at: dateTime(2026, 1, 7, 9, 6)))
+        XCTAssertTrue(store.lastTimerError?.contains("已有任务") == true)
+        XCTAssertNil(store.occurrence(id: second.id)?.timer)
+
+        XCTAssertTrue(store.pauseTimer(id: first.id, at: dateTime(2026, 1, 7, 9, 10)))
+        XCTAssertFalse(store.pauseTimer(id: first.id, at: dateTime(2026, 1, 7, 9, 11)))
+        XCTAssertEqual(store.occurrence(id: first.id)?.timer?.accumulatedSeconds ?? -1, 600, accuracy: 0.001)
+        XCTAssertFalse(store.startTimer(id: second.id, at: dateTime(2026, 1, 7, 9, 12)))
+        XCTAssertNil(store.occurrence(id: second.id)?.timer)
+
+        XCTAssertTrue(store.resumeTimer(id: first.id, at: dateTime(2026, 1, 7, 9, 20)))
+        XCTAssertFalse(store.resumeTimer(id: first.id, at: dateTime(2026, 1, 7, 9, 21)))
+        XCTAssertEqual(store.occurrence(id: first.id)?.timer?.startedAt, dateTime(2026, 1, 7, 9, 0))
+        XCTAssertTrue(store.completeTimedTask(id: first.id, at: dateTime(2026, 1, 7, 9, 30)))
+        let record = try XCTUnwrap(store.occurrence(id: first.id)?.execution)
+        XCTAssertEqual(record.effectiveSeconds, 1200, accuracy: 0.001)
+        XCTAssertEqual(record.effectiveMinutes, 20)
+        XCTAssertEqual(store.occurrence(id: first.id)?.actualMinutes, 20)
+
+        // Repeated complete after success cannot add the time twice.
+        XCTAssertFalse(store.completeTimedTask(id: first.id, at: dateTime(2026, 1, 7, 9, 31)))
+        XCTAssertEqual(store.occurrence(id: first.id)?.actualMinutes, 20)
+        XCTAssertEqual(store.occurrence(id: first.id)?.execution?.effectiveSeconds ?? -1, 1200, accuracy: 0.001)
+
+        // Once the first timer is resolved, the second task can start.
+        XCTAssertTrue(store.startTimer(id: second.id, at: dateTime(2026, 1, 7, 10, 0)))
+        XCTAssertEqual(store.occurrence(id: second.id)?.timer?.state, .running)
+    }
+
+    func testTaskTimerCrossesMidnightAndAccumulatesMultiplePauses() throws {
+        var tick = date(2026, 1, 7, hour: 23)
+        let store = makeStore { tick }
+        let day = LocalDate(year: 2026, month: 1, day: 7)
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: day,
+            title: "跨午夜",
+            categoryId: TaskCategory.researchID,
+            startMinute: 23 * 60 + 30,
+            durationMinutes: 120
+        ))
+        let startedAt = dateTime(2026, 1, 7, 23, 30)
+        XCTAssertTrue(store.startTimer(id: occurrence.id, at: startedAt))
+        XCTAssertTrue(store.pauseTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 23, 50)))
+        XCTAssertTrue(store.resumeTimer(id: occurrence.id, at: dateTime(2026, 1, 8, 0, 0)))
+        XCTAssertTrue(store.pauseTimer(id: occurrence.id, at: dateTime(2026, 1, 8, 0, 20)))
+        XCTAssertTrue(store.resumeTimer(id: occurrence.id, at: dateTime(2026, 1, 8, 0, 30)))
+        let completedAt = dateTime(2026, 1, 8, 1, 15)
+        XCTAssertTrue(store.completeTimedTask(id: occurrence.id, at: completedAt))
+
+        let saved = try XCTUnwrap(store.occurrence(id: occurrence.id))
+        let record = try XCTUnwrap(saved.execution)
+        XCTAssertEqual(record.actualStartedAt, startedAt)
+        XCTAssertEqual(record.actualCompletedAt, completedAt)
+        XCTAssertEqual(record.effectiveSeconds, 85 * 60, accuracy: 0.001)
+        XCTAssertEqual(record.pausedSeconds, 20 * 60, accuracy: 0.001)
+        // Pausing/resuming never resets the original start timestamp.
+        XCTAssertEqual(saved.completedAt, completedAt)
+        XCTAssertEqual(saved.actualMinutes, 85)
+        XCTAssertTrue(saved.isDone)
+        XCTAssertEqual(
+            WeeklyTimerFormat.actualRange(
+                startedAt: record.actualStartedAt,
+                completedAt: record.actualCompletedAt,
+                calendar: utc
+            ),
+            "01/07 23:30–01/08 01:15"
+        )
+    }
+
+    func testTaskTimerPreservesManualRecordsAndSurvivesTemplateChanges() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let template = try XCTUnwrap(store.addTemplate(
+            title: "模板计时",
+            categoryId: TaskCategory.readingID,
+            weekdays: Weekday.allCases,
+            startMinute: 9 * 60,
+            durationMinutes: 60,
+            appliedInWeekStarting: LocalDate(year: 2026, month: 1, day: 5),
+            from: LocalDate(year: 2026, month: 1, day: 7)
+        ))
+        let nextStart = LocalDate(year: 2026, month: 1, day: 12)
+        _ = store.ensureWeek(startingAt: nextStart)
+        let future = try XCTUnwrap(
+            store.occurrences(inWeekStarting: nextStart).first { $0.date == LocalDate(year: 2026, month: 1, day: 12) }
+        )
+
+        // Manual actual time already on the occurrence is kept as a baseline.
+        XCTAssertTrue(store.setActualMinutes(id: future.id, minutes: 20))
+        XCTAssertTrue(store.startTimer(id: future.id, at: dateTime(2026, 1, 12, 9, 0)))
+
+        // Editing the template while timing must not change the active timer's
+        // captured countdown or the occurrence's timing state.
+        tick = date(2026, 1, 8, hour: 9)
+        XCTAssertTrue(store.updateTemplate(
+            id: template.id,
+            title: "模板计时改",
+            categoryId: TaskCategory.researchID,
+            weekdays: [.monday],
+            startMinute: 10 * 60,
+            durationMinutes: 30
+        ))
+        let during = try XCTUnwrap(store.occurrence(id: future.id))
+        XCTAssertEqual(during.timer?.plannedDurationMinutes, 60)
+        XCTAssertEqual(during.timer?.plannedStartMinute, 9 * 60)
+        XCTAssertEqual(during.templateId, template.id)
+
+        XCTAssertTrue(store.completeTimedTask(id: future.id, at: dateTime(2026, 1, 12, 9, 30)))
+        let completed = try XCTUnwrap(store.occurrence(id: future.id))
+        let record = try XCTUnwrap(completed.execution)
+        XCTAssertEqual(record.plannedDurationMinutes, 60)
+        XCTAssertEqual(record.plannedStartMinute, 9 * 60)
+        XCTAssertEqual(record.effectiveMinutes, 30)
+        // Existing manual actual minutes are preserved and timer adds once.
+        XCTAssertEqual(completed.actualMinutes, 50)
+
+        // Further template edits and deletion never touch the saved record.
+        XCTAssertTrue(store.updateTemplate(
+            id: template.id,
+            title: "再改",
+            categoryId: TaskCategory.jobSearchID,
+            weekdays: [.monday, .friday],
+            startMinute: 8 * 60,
+            durationMinutes: 45
+        ))
+        XCTAssertEqual(store.occurrence(id: future.id)?.execution, record)
+        XCTAssertEqual(store.occurrence(id: future.id)?.actualMinutes, 50)
+        XCTAssertTrue(store.deleteTemplate(id: template.id))
+        let afterDelete = try XCTUnwrap(store.occurrence(id: future.id))
+        XCTAssertEqual(afterDelete.execution, record)
+        XCTAssertEqual(afterDelete.actualMinutes, 50)
+        XCTAssertTrue(afterDelete.isDone)
+        XCTAssertNil(afterDelete.templateId)
+    }
+
+    func testTaskTimerDeleteToggleAndCancelRules() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let today = LocalDate(year: 2026, month: 1, day: 7)
+        let manual = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "手动记录",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60,
+            durationMinutes: 30
+        ))
+        XCTAssertTrue(store.setActualMinutes(id: manual.id, minutes: 15))
+        XCTAssertTrue(store.startTimer(id: manual.id, at: dateTime(2026, 1, 7, 9, 0)))
+
+        XCTAssertFalse(store.toggleOccurrence(id: manual.id))
+        XCTAssertTrue(store.lastTimerError?.contains("计时") == true)
+        XCTAssertFalse(store.deleteOccurrence(id: manual.id))
+        XCTAssertTrue(store.occurrence(id: manual.id) != nil)
+        XCTAssertTrue(store.lastTimerError?.contains("计时") == true)
+
+        XCTAssertTrue(store.cancelTimer(id: manual.id))
+        let afterCancel = try XCTUnwrap(store.occurrence(id: manual.id))
+        XCTAssertNil(afterCancel.timer)
+        XCTAssertNil(afterCancel.execution)
+        XCTAssertFalse(afterCancel.isDone)
+        XCTAssertEqual(afterCancel.actualMinutes, 15)
+        XCTAssertTrue(store.deleteOccurrence(id: manual.id))
+
+        // Cancel never removes a previously valid execution record.
+        let timed = try XCTUnwrap(store.addOneOff(
+            date: today,
+            title: "已有记录",
+            categoryId: TaskCategory.readingID,
+            startMinute: 10 * 60,
+            durationMinutes: 30
+        ))
+        XCTAssertTrue(store.startTimer(id: timed.id, at: dateTime(2026, 1, 7, 10, 0)))
+        XCTAssertTrue(store.completeTimedTask(id: timed.id, at: dateTime(2026, 1, 7, 10, 20)))
+        let firstRecord = try XCTUnwrap(store.occurrence(id: timed.id)?.execution)
+        XCTAssertEqual(store.occurrence(id: timed.id)?.actualMinutes, 20)
+        XCTAssertTrue(store.toggleOccurrence(id: timed.id))
+        XCTAssertTrue(store.startTimer(id: timed.id, at: dateTime(2026, 1, 7, 11, 0)))
+        XCTAssertTrue(store.cancelTimer(id: timed.id))
+        let preserved = try XCTUnwrap(store.occurrence(id: timed.id))
+        XCTAssertEqual(preserved.execution, firstRecord)
+        XCTAssertEqual(preserved.actualMinutes, 20)
+        XCTAssertFalse(preserved.isDone)
+    }
+
+    func testTaskTimerSaveFailureKeepsPendingStateAndRetryPersists() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: LocalDate(year: 2026, month: 1, day: 7),
+            title: "保存失败计时",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60,
+            durationMinutes: 30
+        ))
+        let snapshotBefore = try Data(contentsOf: storeURL)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o500],
+            ofItemAtPath: tempDirectory.path
+        )
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: tempDirectory.path
+            )
+        }
+
+        let started = store.startTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 9, 0))
+        XCTAssertTrue(started)
+        XCTAssertTrue(store.hasPendingTimerSave)
+        XCTAssertNotNil(store.lastSaveError)
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.timer?.state, .running)
+        XCTAssertEqual(try Data(contentsOf: storeURL), snapshotBefore)
+
+        // Reloading the existing week must not clear the pending error.
+        _ = store.ensureWeek(startingAt: LocalDate(year: 2026, month: 1, day: 5))
+        XCTAssertNotNil(store.lastSaveError)
+
+        XCTAssertTrue(store.pauseTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 9, 10)))
+        XCTAssertTrue(store.hasPendingTimerSave)
+        XCTAssertEqual(store.occurrence(id: occurrence.id)?.timer?.state, .paused)
+        XCTAssertEqual(
+            store.occurrence(id: occurrence.id)?.timer?.accumulatedSeconds ?? -1,
+            10 * 60,
+            accuracy: 0.001
+        )
+        XCTAssertFalse(store.retryPendingSave())
+        XCTAssertTrue(store.hasPendingTimerSave)
+
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: tempDirectory.path
+        )
+        XCTAssertTrue(store.retryPendingSave())
+        XCTAssertFalse(store.hasPendingTimerSave)
+        XCTAssertNil(store.lastSaveError)
+
+        let reloaded = makeStore { self.dateTime(2026, 1, 7, 10, 0) }
+        let saved = try XCTUnwrap(reloaded.occurrence(id: occurrence.id))
+        XCTAssertEqual(saved.timer?.state, .paused)
+        XCTAssertEqual(saved.timer?.accumulatedSeconds ?? -1, 10 * 60, accuracy: 0.001)
+        XCTAssertNil(reloaded.timerRecoveryNotice)
+    }
+
+    func testTaskTimerLifecyclePausePersistsAndDoesNotAutoResumeOnLoad() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: LocalDate(year: 2026, month: 1, day: 7),
+            title: "休眠暂停",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60,
+            durationMinutes: 40
+        ))
+        XCTAssertTrue(store.startTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 9, 0)))
+        // Normal termination / sleep pauses and writes confirmed progress.
+        XCTAssertTrue(store.pauseActiveTimerForLifecycle(at: dateTime(2026, 1, 7, 9, 25)))
+        let paused = try XCTUnwrap(store.occurrence(id: occurrence.id)?.timer)
+        XCTAssertEqual(paused.state, .paused)
+        XCTAssertEqual(paused.accumulatedSeconds, 25 * 60, accuracy: 0.001)
+        XCTAssertEqual(paused.startedAt, dateTime(2026, 1, 7, 9, 0))
+
+        // Restart restores paused state for manual resume, never auto-running.
+        let restarted = makeStore { self.dateTime(2026, 1, 7, 10, 0) }
+        XCTAssertNil(restarted.timerRecoveryNotice)
+        let restored = try XCTUnwrap(restarted.occurrence(id: occurrence.id)?.timer)
+        XCTAssertEqual(restored.state, .paused)
+        XCTAssertEqual(restored.accumulatedSeconds, 25 * 60, accuracy: 0.001)
+        let status = try XCTUnwrap(restarted.timerStatus(
+            forOccurrenceId: occurrence.id,
+            at: dateTime(2026, 1, 7, 10, 30)
+        ))
+        XCTAssertEqual(status.phase, .paused)
+        XCTAssertEqual(status.activeSeconds, 25 * 60, accuracy: 0.001)
+
+        XCTAssertTrue(restarted.resumeTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 10, 30)))
+        XCTAssertTrue(restarted.completeTimedTask(id: occurrence.id, at: dateTime(2026, 1, 7, 10, 45)))
+        let record = try XCTUnwrap(restarted.occurrence(id: occurrence.id)?.execution)
+        XCTAssertEqual(record.actualStartedAt, dateTime(2026, 1, 7, 9, 0))
+        XCTAssertEqual(record.effectiveSeconds, 40 * 60, accuracy: 0.001)
+        // 09:25–10:30 was paused (65 minutes) before the user resumed manually.
+        XCTAssertEqual(record.pausedSeconds, 65 * 60, accuracy: 0.001)
+    }
+
+    func testTaskTimerUnexpectedExitRequiresRecoveryAndDropsOfflineTime() throws {
+        var tick = date(2026, 1, 7, hour: 9)
+        let store = makeStore { tick }
+        let occurrence = try XCTUnwrap(store.addOneOff(
+            date: LocalDate(year: 2026, month: 1, day: 7),
+            title: "异常退出",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 9 * 60,
+            durationMinutes: 60
+        ))
+        XCTAssertTrue(store.startTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 9, 0)))
+        XCTAssertTrue(store.pauseTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 9, 10)))
+        XCTAssertTrue(store.resumeTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 9, 20)))
+        // Simulate a crash: the file still says running with segmentStartedAt 09:20.
+
+        let recovered = makeStore { self.dateTime(2026, 1, 7, 11, 0) }
+        let notice = try XCTUnwrap(recovered.timerRecoveryNotice)
+        XCTAssertEqual(notice.occurrenceId, occurrence.id)
+        XCTAssertEqual(notice.title, "异常退出")
+        XCTAssertEqual(notice.confirmedSeconds, 10 * 60, accuracy: 0.001)
+        let recoveredOccurrence = try XCTUnwrap(recovered.occurrence(id: occurrence.id))
+        let timer = try XCTUnwrap(recoveredOccurrence.timer)
+        XCTAssertEqual(timer.state, .paused)
+        XCTAssertNil(timer.segmentStartedAt)
+        XCTAssertTrue(timer.needsRecoveryConfirmation)
+        // Only the confirmed 10 minutes remain; the offline 09:20–11:00 segment is dropped.
+        XCTAssertEqual(timer.accumulatedSeconds, 10 * 60, accuracy: 0.001)
+        XCTAssertFalse(recoveredOccurrence.isDone)
+
+        XCTAssertFalse(recovered.resumeTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 11, 5)))
+        XCTAssertTrue(recovered.lastTimerError?.contains("恢复") == true)
+        XCTAssertFalse(recovered.completeTimedTask(id: occurrence.id, at: dateTime(2026, 1, 7, 11, 5)))
+        XCTAssertNil(recovered.occurrence(id: occurrence.id)?.execution)
+        XCTAssertEqual(recovered.occurrence(id: occurrence.id)?.timer?.accumulatedSeconds ?? -1, 600, accuracy: 0.001)
+
+        XCTAssertTrue(recovered.confirmTimerRecovery())
+        XCTAssertNil(recovered.timerRecoveryNotice)
+        XCTAssertEqual(recovered.occurrence(id: occurrence.id)?.timer?.needsRecoveryConfirmation, false)
+        XCTAssertTrue(recovered.resumeTimer(id: occurrence.id, at: dateTime(2026, 1, 7, 11, 5)))
+        XCTAssertTrue(recovered.completeTimedTask(id: occurrence.id, at: dateTime(2026, 1, 7, 11, 20)))
+        let record = try XCTUnwrap(recovered.occurrence(id: occurrence.id)?.execution)
+        XCTAssertEqual(record.effectiveSeconds, 25 * 60, accuracy: 0.001)
+        XCTAssertEqual(record.actualStartedAt, dateTime(2026, 1, 7, 9, 0))
+
+        let finalLoad = makeStore { self.dateTime(2026, 1, 7, 12, 0) }
+        XCTAssertNil(finalLoad.timerRecoveryNotice)
+        XCTAssertFalse(finalLoad.occurrence(id: occurrence.id)?.isDone == false)
+    }
+
+    func testLegacyOccurrenceWithoutTimerFieldsStillLoads() throws {
+        let json = """
+        {
+          "version": 1,
+          "categories": [{"id":"00000000-0000-4000-8000-000000000007","name":"其他","colorHex":"#6B7280"}],
+          "templates": [],
+          "weeks": [
+            {
+              "weekStart": "2026-01-05",
+              "generatedAt": "2026-01-05T08:00:00Z",
+              "occurrences": [
+                {
+                  "id": "11111111-1111-4111-8111-111111111111",
+                  "date": "2026-01-07",
+                  "title": "旧版任务",
+                  "categoryId": "00000000-0000-4000-8000-000000000007",
+                  "durationMinutes": 30,
+                  "isDone": false,
+                  "createdAt": "2026-01-05T08:00:00Z"
+                }
+              ],
+              "review": null
+            }
+          ]
+        }
+        """
+        try Data(json.utf8).write(to: storeURL)
+        let store = makeStore { self.date(2026, 1, 7) }
+        XCTAssertNil(store.lastLoadIssue)
+        let occurrence = try XCTUnwrap(store.occurrences(on: LocalDate(year: 2026, month: 1, day: 7)).first)
+        XCTAssertEqual(occurrence.title, "旧版任务")
+        XCTAssertNil(occurrence.timer)
+        XCTAssertNil(occurrence.execution)
+        XCTAssertNil(store.activeTimerOccurrence())
+        XCTAssertNil(store.timerRecoveryNotice)
     }
 }

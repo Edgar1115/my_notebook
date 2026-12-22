@@ -360,6 +360,12 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
     /// Actual time the user spent, recorded separately from the plan. Marking
     /// a task done never fills this in automatically.
     public var actualMinutes: Int?
+    /// Active timing session bound to this occurrence, if one exists. Exactly
+    /// one occurrence may carry a timer at a time (running or paused).
+    public var timer: WeeklyTaskTimer?
+    /// Completed timer execution record. Kept separately from the mutable plan
+    /// fields so later template or plan edits never rewrite what happened.
+    public var execution: WeeklyTaskExecution?
     public let createdAt: Date
 
     public init(
@@ -374,6 +380,8 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
         isDone: Bool = false,
         completedAt: Date? = nil,
         actualMinutes: Int? = nil,
+        timer: WeeklyTaskTimer? = nil,
+        execution: WeeklyTaskExecution? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -387,6 +395,8 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
         self.isDone = isDone
         self.completedAt = completedAt
         self.actualMinutes = actualMinutes
+        self.timer = timer
+        self.execution = execution
         self.createdAt = createdAt
     }
 
@@ -395,6 +405,256 @@ public struct WeeklyTaskOccurrence: Codable, Equatable, Identifiable {
     /// Sort key for planned time: fixed clock times first (earliest first),
     /// then tasks without a fixed start time.
     public var timeSortKey: Int { startMinute ?? Int.max }
+}
+
+// MARK: - Task timing
+
+/// Persisted timer session for one occurrence. Elapsed effective time is
+/// always computed from timestamps (`accumulatedSeconds` plus the current
+/// running segment) rather than by decrementing a counter, so ticks, pauses,
+/// sleep and restarts never accumulate rounding drift.
+public struct WeeklyTaskTimer: Codable, Equatable {
+    public enum State: String, Codable {
+        case running
+        case paused
+    }
+
+    public var state: State
+    /// First manual start timestamp. Never reset by pause/resume.
+    public var startedAt: Date
+    /// Start of the currently running segment; nil while paused.
+    public var segmentStartedAt: Date?
+    /// Effective seconds from all completed running segments.
+    public var accumulatedSeconds: TimeInterval
+    /// Timestamp when the timer was last paused, if paused.
+    public var pausedAt: Date?
+    /// Plan values captured when timing began, so template edits during the
+    /// session cannot change its countdown or its eventual record.
+    public var plannedStartMinute: Int?
+    public var plannedDurationMinutes: Int
+    /// Set when an interrupted running timer was detected on load and the user
+    /// still needs to acknowledge that unconfirmed offline time is discarded.
+    public var needsRecoveryConfirmation: Bool
+
+    public init(
+        state: State,
+        startedAt: Date,
+        segmentStartedAt: Date? = nil,
+        accumulatedSeconds: TimeInterval = 0,
+        pausedAt: Date? = nil,
+        plannedStartMinute: Int? = nil,
+        plannedDurationMinutes: Int,
+        needsRecoveryConfirmation: Bool = false
+    ) {
+        self.state = state
+        self.startedAt = startedAt
+        self.segmentStartedAt = segmentStartedAt
+        self.accumulatedSeconds = max(0, accumulatedSeconds)
+        self.pausedAt = pausedAt
+        self.plannedStartMinute = plannedStartMinute
+        self.plannedDurationMinutes = max(1, plannedDurationMinutes)
+        self.needsRecoveryConfirmation = needsRecoveryConfirmation
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, startedAt, segmentStartedAt, accumulatedSeconds, pausedAt
+        case plannedStartMinute, plannedDurationMinutes, needsRecoveryConfirmation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        state = try container.decode(State.self, forKey: .state)
+        startedAt = try container.decode(Date.self, forKey: .startedAt)
+        segmentStartedAt = try container.decodeIfPresent(Date.self, forKey: .segmentStartedAt)
+        accumulatedSeconds = max(0, try container.decodeIfPresent(TimeInterval.self, forKey: .accumulatedSeconds) ?? 0)
+        pausedAt = try container.decodeIfPresent(Date.self, forKey: .pausedAt)
+        plannedStartMinute = try container.decodeIfPresent(Int.self, forKey: .plannedStartMinute)
+        plannedDurationMinutes = max(1, try container.decodeIfPresent(Int.self, forKey: .plannedDurationMinutes) ?? 1)
+        needsRecoveryConfirmation = try container.decodeIfPresent(Bool.self, forKey: .needsRecoveryConfirmation) ?? false
+    }
+
+    /// Effective active seconds at `date`, excluding pauses. Never negative
+    /// even if the system clock moves backwards.
+    public func activeSeconds(at date: Date) -> TimeInterval {
+        let base = max(0, accumulatedSeconds)
+        guard state == .running else { return base }
+        let segmentStart = segmentStartedAt ?? startedAt
+        return base + max(0, date.timeIntervalSince(segmentStart))
+    }
+
+    public func status(at date: Date) -> WeeklyTaskTimerStatus {
+        let active = activeSeconds(at: date)
+        let planned = TimeInterval(max(1, plannedDurationMinutes) * 60)
+        let wall = max(0, date.timeIntervalSince(startedAt))
+        return WeeklyTaskTimerStatus(
+            state: state,
+            startedAt: startedAt,
+            activeSeconds: active,
+            plannedSeconds: planned,
+            remainingSeconds: max(0, planned - active),
+            overtimeSeconds: max(0, active - planned),
+            pausedSeconds: max(0, wall - active),
+            isOvertime: active >= planned,
+            needsRecoveryConfirmation: needsRecoveryConfirmation
+        )
+    }
+}
+
+public struct WeeklyTaskTimerStatus: Equatable {
+    public let state: WeeklyTaskTimer.State
+    public let startedAt: Date
+    public let activeSeconds: TimeInterval
+    public let plannedSeconds: TimeInterval
+    public let remainingSeconds: TimeInterval
+    public let overtimeSeconds: TimeInterval
+    /// Wall time not counted as effective, including any current pause.
+    public let pausedSeconds: TimeInterval
+    public let isOvertime: Bool
+    public let needsRecoveryConfirmation: Bool
+
+    public var phase: WeeklyTimerPhase {
+        if state == .paused { return .paused }
+        return isOvertime ? .overtime : .running
+    }
+
+    public var effectiveSeconds: TimeInterval { activeSeconds }
+}
+
+public enum WeeklyTimerPhase: String, Equatable {
+    case running
+    case paused
+    case overtime
+}
+
+public enum TaskCompletionTiming: String, Equatable {
+    case early
+    case onTime
+    case overtime
+}
+
+/// Immutable completed execution record. All timestamps are full dates, so
+/// sessions crossing midnight remain ordered and measurable.
+public struct WeeklyTaskExecution: Codable, Equatable {
+    public var plannedStartMinute: Int?
+    public var plannedDurationMinutes: Int
+    public var actualStartedAt: Date
+    public var actualCompletedAt: Date
+    public var pausedSeconds: TimeInterval
+    public var effectiveSeconds: TimeInterval
+
+    public init(
+        plannedStartMinute: Int?,
+        plannedDurationMinutes: Int,
+        actualStartedAt: Date,
+        actualCompletedAt: Date,
+        pausedSeconds: TimeInterval,
+        effectiveSeconds: TimeInterval
+    ) {
+        self.plannedStartMinute = plannedStartMinute
+        self.plannedDurationMinutes = max(1, plannedDurationMinutes)
+        self.actualStartedAt = actualStartedAt
+        self.actualCompletedAt = actualCompletedAt
+        self.pausedSeconds = max(0, pausedSeconds)
+        self.effectiveSeconds = max(0, effectiveSeconds)
+    }
+
+    public var plannedSeconds: TimeInterval {
+        TimeInterval(max(1, plannedDurationMinutes) * 60)
+    }
+
+    public var differenceSeconds: TimeInterval {
+        effectiveSeconds - plannedSeconds
+    }
+
+    public var effectiveMinutes: Int {
+        WeeklyTimerFormat.roundedMinutes(effectiveSeconds)
+    }
+
+    public var differenceMinutes: Int {
+        Int((differenceSeconds / 60).rounded())
+    }
+
+    public var timing: TaskCompletionTiming {
+        let delta = differenceMinutes
+        if delta < 0 { return .early }
+        if delta > 0 { return .overtime }
+        return .onTime
+    }
+}
+
+public enum WeeklyTimerFormat {
+    public static func clock(seconds: TimeInterval) -> String {
+        let total = Int(max(0, seconds).rounded(.down))
+        return String(format: "%02d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+    }
+
+    public static func clock(minutes: Int) -> String {
+        clock(seconds: TimeInterval(max(0, minutes) * 60))
+    }
+
+    public static func roundedMinutes(_ seconds: TimeInterval) -> Int {
+        max(0, Int((max(0, seconds) / 60).rounded()))
+    }
+
+    public static func durationText(seconds: TimeInterval) -> String {
+        let total = Int(max(0, seconds).rounded())
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let remainder = total % 60
+        var parts: [String] = []
+        if hours > 0 { parts.append("\(hours) 小时") }
+        if minutes > 0 { parts.append("\(minutes) 分钟") }
+        if remainder > 0 || parts.isEmpty { parts.append("\(remainder) 秒") }
+        return parts.joined(separator: " ")
+    }
+
+    public static func durationText(minutes: Int) -> String {
+        durationText(seconds: TimeInterval(max(0, minutes) * 60))
+    }
+
+    public static func fullTimestamp(_ date: Date, calendar: Calendar) -> String {
+        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        return String(
+            format: "%04d-%02d-%02d %02d:%02d:%02d",
+            c.year ?? 0, c.month ?? 0, c.day ?? 0,
+            c.hour ?? 0, c.minute ?? 0, c.second ?? 0
+        )
+    }
+
+    public static func clockTime(_ date: Date, calendar: Calendar) -> String {
+        let c = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
+    }
+
+    public static func actualRange(
+        startedAt: Date,
+        completedAt: Date,
+        calendar: Calendar
+    ) -> String {
+        let start = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: startedAt)
+        let end = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: completedAt)
+        let sameDay = start.year == end.year && start.month == end.month && start.day == end.day
+        if sameDay {
+            return "\(clockTime(startedAt, calendar: calendar))–\(clockTime(completedAt, calendar: calendar))"
+        }
+        return String(
+            format: "%02d/%02d %02d:%02d–%02d/%02d %02d:%02d",
+            start.month ?? 0, start.day ?? 0, start.hour ?? 0, start.minute ?? 0,
+            end.month ?? 0, end.day ?? 0, end.hour ?? 0, end.minute ?? 0
+        )
+    }
+
+    public static func timingText(_ execution: WeeklyTaskExecution) -> String {
+        let delta = execution.differenceMinutes
+        switch execution.timing {
+        case .early:
+            return "提前 \(abs(delta)) 分钟"
+        case .onTime:
+            return "准时完成"
+        case .overtime:
+            return "超时 \(delta) 分钟"
+        }
+    }
 }
 
 /// A per-week exception that keeps a recurring template from overwriting or

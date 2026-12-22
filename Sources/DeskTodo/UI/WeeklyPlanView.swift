@@ -261,21 +261,33 @@ final class WeeklyTaskRowView: NSView {
     static let textLeading: CGFloat = 44
     private static let contentInset: CGFloat = 8
     private static let iconSide: CGFloat = 24
-    private static let iconGap: CGFloat = 2
-    private static let actionArea: CGFloat = 58
+    private static let actionGap: CGFloat = 4
+    private static let actionHeight: CGFloat = 24
     private static let topPadding: CGFloat = 8
     private static let bottomPadding: CGFloat = 8
 
     let occurrence: WeeklyTaskOccurrence
     let category: TaskCategory
+    let calendar: Calendar
+    private var now: Date
 
     var onToggle: ((UUID) -> Void)?
     var onEdit: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
+    var onStartTimer: ((UUID) -> Void)?
+    var onPauseTimer: ((UUID) -> Void)?
+    var onResumeTimer: ((UUID) -> Void)?
+    var onCompleteTimer: ((UUID) -> Void)?
+    var onCancelTimer: ((UUID) -> Void)?
+    var onShowRecord: ((UUID) -> Void)?
 
     private let checkButton = CheckButton(frame: .zero)
     private let editButton: IconButton
     private let deleteButton: IconButton
+    private let startButton = PillButton(title: "开始")
+    private let timerToggleButton = PillButton(title: "暂停")
+    private let completeButton = PillButton(title: "完成", prominent: true)
+    private let recordButton: IconButton
     private var titleRect: NSRect = .zero
     private var metaRect: NSRect = .zero
     private var isHovered = false
@@ -286,9 +298,16 @@ final class WeeklyTaskRowView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    init(occurrence: WeeklyTaskOccurrence, category: TaskCategory) {
+    init(
+        occurrence: WeeklyTaskOccurrence,
+        category: TaskCategory,
+        calendar: Calendar = .weeklyPlan(),
+        now: Date = Date()
+    ) {
         self.occurrence = occurrence
         self.category = category
+        self.calendar = calendar
+        self.now = now
         self.editButton = IconButton(
             symbol: "pencil",
             symbolSize: 10.5,
@@ -309,6 +328,16 @@ final class WeeklyTaskRowView: NSView {
             pressedBackground: Palette.danger.withAlphaComponent(0.16),
             label: "删除：\(occurrence.title)"
         )
+        self.recordButton = IconButton(
+            symbol: "doc.text",
+            symbolSize: 10.5,
+            symbolWeight: .medium,
+            normalTint: Palette.inkTertiary,
+            hoverTint: Palette.accent,
+            hoverBackground: Palette.accent.withAlphaComponent(0.10),
+            pressedBackground: Palette.accent.withAlphaComponent(0.16),
+            label: "查看执行记录：\(occurrence.title)"
+        )
         super.init(frame: .zero)
         checkButton.isChecked = occurrence.isDone
         checkButton.taskTitle = occurrence.title
@@ -325,51 +354,171 @@ final class WeeklyTaskRowView: NSView {
         deleteButton.action = #selector(deletePressed)
         deleteButton.toolTip = occurrence.isRecurring ? "删除本次（周期模板保留）" : "删除任务"
         addSubview(deleteButton)
+
+        startButton.target = self
+        startButton.action = #selector(startPressed)
+        startButton.toolTip = "手动开始任务计时"
+        startButton.setAccessibilityLabel("开始计时：\(occurrence.title)")
+        addSubview(startButton)
+
+        timerToggleButton.target = self
+        timerToggleButton.action = #selector(timerTogglePressed)
+        addSubview(timerToggleButton)
+
+        completeButton.target = self
+        completeButton.action = #selector(completePressed)
+        completeButton.toolTip = "完成任务并保存实际执行记录"
+        completeButton.setAccessibilityLabel("完成计时任务：\(occurrence.title)")
+        addSubview(completeButton)
+
+        recordButton.target = self
+        recordButton.action = #selector(recordPressed)
+        recordButton.toolTip = "查看完整执行记录"
+        addSubview(recordButton)
+
+        configureActionVisibility()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private func configureActionVisibility() {
+        let timing = occurrence.timer != nil
+        startButton.isHidden = occurrence.isDone || timing
+        timerToggleButton.isHidden = !timing
+        completeButton.isHidden = !timing
+        recordButton.isHidden = occurrence.execution == nil || timing
+        editButton.isHidden = timing
+        deleteButton.isHidden = timing
+        if let timer = occurrence.timer {
+            let paused = timer.state == .paused
+            timerToggleButton.titleText = paused ? "继续" : "暂停"
+            timerToggleButton.toolTip = paused ? "继续计时" : "暂停计时"
+            timerToggleButton.setAccessibilityLabel(paused ? "继续计时：\(occurrence.title)" : "暂停计时：\(occurrence.title)")
+        }
+    }
+
+    func updateTimerDisplay(now: Date) {
+        guard self.now != now else { return }
+        self.now = now
+        needsDisplay = true
+    }
+
     // MARK: Metrics
 
-    static func titleWidth(forRowWidth width: CGFloat) -> CGFloat {
-        max(50, width - textLeading - actionArea)
+    private static func pillWidth(_ title: String, prominent: Bool = false) -> CGFloat {
+        ceil(Draw.textSize(title, font: Typography.pill).width + (prominent ? 24 : 20))
+    }
+
+    static func actionArea(for occurrence: WeeklyTaskOccurrence) -> CGFloat {
+        var widths: [CGFloat] = []
+        if let timer = occurrence.timer {
+            widths.append(pillWidth(timer.state == .paused ? "继续" : "暂停"))
+            widths.append(pillWidth("完成", prominent: true))
+        } else {
+            if !occurrence.isDone { widths.append(pillWidth("开始")) }
+            if occurrence.execution != nil { widths.append(iconSide) }
+            widths.append(iconSide)
+            widths.append(iconSide)
+        }
+        guard !widths.isEmpty else { return 0 }
+        return widths.reduce(0, +) + actionGap * CGFloat(widths.count - 1)
+    }
+
+    static func titleWidth(forRowWidth width: CGFloat, occurrence: WeeklyTaskOccurrence) -> CGFloat {
+        max(50, width - textLeading - actionArea(for: occurrence))
     }
 
     static func metaWidth(forRowWidth width: CGFloat) -> CGFloat {
         max(50, width - textLeading - 10)
     }
 
-    static func metaText(for occurrence: WeeklyTaskOccurrence, categoryName: String) -> String {
+    static func metaText(
+        for occurrence: WeeklyTaskOccurrence,
+        categoryName: String,
+        now: Date = Date(),
+        calendar: Calendar = .weeklyPlan()
+    ) -> String {
+        WeeklyTimerPresentation.metaText(
+            for: occurrence,
+            categoryName: categoryName,
+            now: now,
+            calendar: calendar
+        )
+    }
+
+    private static func worstCaseMetaText(
+        for occurrence: WeeklyTaskOccurrence,
+        categoryName: String,
+        now: Date,
+        calendar: Calendar
+    ) -> String {
+        guard occurrence.timer != nil else {
+            return metaText(for: occurrence, categoryName: categoryName, now: now, calendar: calendar)
+        }
         let time = PlanTime.rangeOrLabel(
             startMinute: occurrence.startMinute,
             timeLabel: occurrence.timeLabel,
             durationMinutes: occurrence.durationMinutes
         )
-        var parts = [categoryName, time, "\(occurrence.durationMinutes) 分钟"]
-        if let actual = occurrence.actualMinutes {
-            parts.append("实际 \(actual) 分钟")
+        var parts = [categoryName, time, "\(occurrence.durationMinutes) 分钟", "已暂停 · 已超时 00:00:00"]
+        if let execution = occurrence.execution {
+            let range = WeeklyTimerFormat.actualRange(
+                startedAt: execution.actualStartedAt,
+                completedAt: execution.actualCompletedAt,
+                calendar: calendar
+            )
+            parts.append("实际 \(range)")
+            parts.append("有效 \(execution.effectiveMinutes) 分钟")
+            parts.append(WeeklyTimerFormat.timingText(execution))
         }
         return parts.joined(separator: " · ")
     }
 
-    static func metaHeight(for occurrence: WeeklyTaskOccurrence, categoryName: String, rowWidth: CGFloat) -> CGFloat {
-        wrappedTextHeight(
-            metaText(for: occurrence, categoryName: categoryName),
+    static func metaHeight(
+        for occurrence: WeeklyTaskOccurrence,
+        categoryName: String,
+        rowWidth: CGFloat,
+        now: Date = Date(),
+        calendar: Calendar = .weeklyPlan()
+    ) -> CGFloat {
+        let width = metaWidth(forRowWidth: rowWidth)
+        let current = wrappedTextHeight(
+            metaText(for: occurrence, categoryName: categoryName, now: now, calendar: calendar),
             font: Typography.rowMeta,
-            width: metaWidth(forRowWidth: rowWidth),
+            width: width,
             lineSpacing: 1.5
         )
+        guard occurrence.timer != nil else { return current }
+        let worst = wrappedTextHeight(
+            worstCaseMetaText(for: occurrence, categoryName: categoryName, now: now, calendar: calendar),
+            font: Typography.rowMeta,
+            width: width,
+            lineSpacing: 1.5
+        )
+        return max(current, worst)
     }
 
-    static func height(for occurrence: WeeklyTaskOccurrence, categoryName: String, rowWidth: CGFloat) -> CGFloat {
+    static func height(
+        for occurrence: WeeklyTaskOccurrence,
+        categoryName: String,
+        rowWidth: CGFloat,
+        now: Date = Date(),
+        calendar: Calendar = .weeklyPlan()
+    ) -> CGFloat {
         let textHeight = Draw.titleHeight(
             occurrence.title,
             isDone: occurrence.isDone,
-            width: titleWidth(forRowWidth: rowWidth)
+            width: titleWidth(forRowWidth: rowWidth, occurrence: occurrence)
         )
-        let metaHeight = metaHeight(for: occurrence, categoryName: categoryName, rowWidth: rowWidth)
+        let metaHeight = metaHeight(
+            for: occurrence,
+            categoryName: categoryName,
+            rowWidth: rowWidth,
+            now: now,
+            calendar: calendar
+        )
         return max(50, topPadding + ceil(textHeight) + 2 + ceil(metaHeight) + bottomPadding)
     }
 
@@ -395,7 +544,7 @@ final class WeeklyTaskRowView: NSView {
     override func layout() {
         super.layout()
         let rowWidth = bounds.width
-        let textWidth = Self.titleWidth(forRowWidth: rowWidth)
+        let textWidth = Self.titleWidth(forRowWidth: rowWidth, occurrence: occurrence)
         let textHeight = Draw.titleHeight(occurrence.title, isDone: occurrence.isDone, width: textWidth)
         titleRect = NSRect(
             x: Self.textLeading,
@@ -403,7 +552,13 @@ final class WeeklyTaskRowView: NSView {
             width: textWidth,
             height: textHeight + 1
         )
-        let metaH = Self.metaHeight(for: occurrence, categoryName: category.name, rowWidth: rowWidth)
+        let metaH = Self.metaHeight(
+            for: occurrence,
+            categoryName: category.name,
+            rowWidth: rowWidth,
+            now: now,
+            calendar: calendar
+        )
         metaRect = NSRect(
             x: Self.textLeading,
             y: Self.topPadding + ceil(textHeight) + 2,
@@ -414,19 +569,23 @@ final class WeeklyTaskRowView: NSView {
         let firstLineHeight = ceil(max(Typography.row.ascender - Typography.row.descender + Typography.row.leading, 0))
         let centerY = Self.topPadding + min(ceil(textHeight), firstLineHeight) / 2
         checkButton.frame = NSRect(x: 7, y: (centerY - 14).rounded(), width: 28, height: 28)
-        let iconY = (Self.topPadding - 2).rounded()
-        deleteButton.frame = NSRect(
-            x: rowWidth - Self.contentInset - Self.iconSide,
-            y: iconY,
-            width: Self.iconSide,
-            height: Self.iconSide
-        )
-        editButton.frame = NSRect(
-            x: deleteButton.frame.minX - Self.iconGap - Self.iconSide,
-            y: iconY,
-            width: Self.iconSide,
-            height: Self.iconSide
-        )
+
+        let actionY = (Self.topPadding - 2).rounded()
+        var right = rowWidth - Self.contentInset
+        func place(_ view: NSView, width: CGFloat) {
+            view.frame = NSRect(x: right - width, y: actionY, width: width, height: Self.actionHeight)
+            right = view.frame.minX - Self.actionGap
+        }
+        if let timer = occurrence.timer {
+            place(completeButton, width: Self.pillWidth("完成", prominent: true))
+            let toggleTitle = timer.state == .paused ? "继续" : "暂停"
+            place(timerToggleButton, width: Self.pillWidth(toggleTitle))
+        } else {
+            place(deleteButton, width: Self.iconSide)
+            place(editButton, width: Self.iconSide)
+            if !recordButton.isHidden { place(recordButton, width: Self.iconSide) }
+            if !startButton.isHidden { place(startButton, width: Self.pillWidth("开始")) }
+        }
     }
 
     override func updateTrackingAreas() {
@@ -478,9 +637,15 @@ final class WeeklyTaskRowView: NSView {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 1.5
         style.lineBreakMode = .byWordWrapping
+        let metaColor: NSColor
+        if let timer = occurrence.timer, timer.status(at: now).isOvertime {
+            metaColor = Palette.danger
+        } else {
+            metaColor = occurrence.isDone ? Palette.inkTertiary : Palette.inkSecondary
+        }
         let metaAttributes: [NSAttributedString.Key: Any] = [
             .font: Typography.rowMeta,
-            .foregroundColor: occurrence.isDone ? Palette.inkTertiary : Palette.inkSecondary,
+            .foregroundColor: metaColor,
             .paragraphStyle: style
         ]
         let textRect = NSRect(
@@ -489,7 +654,12 @@ final class WeeklyTaskRowView: NSView {
             width: metaRect.width - 10,
             height: metaRect.height + 1
         )
-        (Self.metaText(for: occurrence, categoryName: category.name) as NSString).draw(
+        (Self.metaText(
+            for: occurrence,
+            categoryName: category.name,
+            now: now,
+            calendar: calendar
+        ) as NSString).draw(
             with: textRect,
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: metaAttributes
@@ -509,37 +679,82 @@ final class WeeklyTaskRowView: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
-        let editItem = NSMenuItem(title: "编辑…", action: #selector(editFromMenu), keyEquivalent: "")
-        editItem.target = self
-        menu.addItem(editItem)
-        let toggleItem = NSMenuItem(
-            title: occurrence.isDone ? "标记为未完成" : "标记为已完成",
-            action: #selector(toggleFromMenu),
-            keyEquivalent: ""
+        func add(_ title: String, _ action: Selector) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+
+        if let timer = occurrence.timer {
+            add(timer.state == .running ? "暂停计时" : "继续计时", #selector(timerToggleFromMenu))
+            add("完成任务", #selector(completeFromMenu))
+            add("取消计时…", #selector(cancelTimerFromMenu))
+            if occurrence.execution != nil {
+                add("查看执行记录…", #selector(recordFromMenu))
+            }
+            return menu
+        }
+
+        if !occurrence.isDone {
+            add("开始计时", #selector(startTimerFromMenu))
+        }
+        if occurrence.execution != nil {
+            add("查看执行记录…", #selector(recordFromMenu))
+        }
+        add("编辑…", #selector(editFromMenu))
+        add(
+            occurrence.isDone ? "标记为未完成" : "标记为已完成",
+            #selector(toggleFromMenu)
         )
-        toggleItem.target = self
-        menu.addItem(toggleItem)
         menu.addItem(.separator())
-        let deleteTitle = occurrence.isRecurring ? "删除本次（周期模板保留）" : "删除"
-        let deleteItem = NSMenuItem(title: deleteTitle, action: #selector(deleteFromMenu), keyEquivalent: "")
-        deleteItem.target = self
-        menu.addItem(deleteItem)
+        add(
+            occurrence.isRecurring ? "删除本次（周期模板保留）" : "删除",
+            #selector(deleteFromMenu)
+        )
         return menu
     }
 
     @objc private func checkPressed() { onToggle?(occurrence.id) }
     @objc private func editPressed() { onEdit?(occurrence.id) }
     @objc private func deletePressed() { onDelete?(occurrence.id) }
+    @objc private func startPressed() { onStartTimer?(occurrence.id) }
+    @objc private func timerTogglePressed() {
+        if occurrence.timer?.state == .paused {
+            onResumeTimer?(occurrence.id)
+        } else {
+            onPauseTimer?(occurrence.id)
+        }
+    }
+    @objc private func completePressed() { onCompleteTimer?(occurrence.id) }
+    @objc private func recordPressed() { onShowRecord?(occurrence.id) }
     @objc private func editFromMenu() { onEdit?(occurrence.id) }
     @objc private func toggleFromMenu() { onToggle?(occurrence.id) }
     @objc private func deleteFromMenu() { onDelete?(occurrence.id) }
+    @objc private func startTimerFromMenu() { onStartTimer?(occurrence.id) }
+    @objc private func timerToggleFromMenu() { timerTogglePressed() }
+    @objc private func completeFromMenu() { onCompleteTimer?(occurrence.id) }
+    @objc private func cancelTimerFromMenu() { onCancelTimer?(occurrence.id) }
+    @objc private func recordFromMenu() { onShowRecord?(occurrence.id) }
 
     // MARK: Debug hooks
 
     var debugCheckButton: NSButton { checkButton }
     var debugEditButton: NSButton { editButton }
     var debugDeleteButton: NSButton { deleteButton }
+    var debugStartButton: NSButton { startButton }
+    var debugTimerToggleButton: NSButton { timerToggleButton }
+    var debugCompleteButton: NSButton { completeButton }
+    var debugRecordButton: NSButton { recordButton }
     var debugTitleRect: NSRect { titleRect }
+    var debugMetaRect: NSRect { metaRect }
+    func debugMetaText(at date: Date) -> String {
+        Self.metaText(
+            for: occurrence,
+            categoryName: category.name,
+            now: date,
+            calendar: calendar
+        )
+    }
 }
 
 // MARK: - Scrollable weekly document
@@ -572,11 +787,18 @@ final class WeeklyPlanDocumentView: NSView {
     var weekStart = LocalDate(year: 2000, month: 1, day: 1)
     var isWeekExpanded = false
     var today = LocalDate(year: 2000, month: 1, day: 1)
+    private var now = Date()
 
     var onToggleOccurrence: ((UUID) -> Void)?
     var onEditOccurrence: ((UUID) -> Void)?
     var onDeleteOccurrence: ((UUID) -> Void)?
     var onSelectDate: ((LocalDate) -> Void)?
+    var onStartTimer: ((UUID) -> Void)?
+    var onPauseTimer: ((UUID) -> Void)?
+    var onResumeTimer: ((UUID) -> Void)?
+    var onCompleteTimer: ((UUID) -> Void)?
+    var onCancelTimer: ((UUID) -> Void)?
+    var onShowRecord: ((UUID) -> Void)?
 
     private var rowViews: [WeeklyTaskRowView] = []
     private var statCardRect: NSRect = .zero
@@ -607,7 +829,8 @@ final class WeeklyPlanDocumentView: NSView {
     // MARK: Reload & layout
 
     @discardableResult
-    func reload(width: CGFloat, viewportHeight: CGFloat) -> CGFloat {
+    func reload(width: CGFloat, viewportHeight: CGFloat, now: Date = Date()) -> CGFloat {
+        self.now = now
         rowViews.forEach { $0.removeFromSuperview() }
         rowViews.removeAll()
         weekHeaderRects.removeAll()
@@ -725,15 +948,39 @@ final class WeeklyPlanDocumentView: NSView {
         return max(y, viewportHeight)
     }
 
+    func updateTimerDisplay(at date: Date) {
+        now = date
+        for row in rowViews {
+            row.updateTimerDisplay(now: date)
+        }
+    }
+
     private func appendRow(for occurrence: WeeklyTaskOccurrence, x: CGFloat, y: CGFloat, rowWidth: CGFloat) -> CGFloat {
         let category = store.category(id: occurrence.categoryId)
             ?? TaskCategory(id: occurrence.categoryId, name: "未分类", colorHex: "#6B7280")
-        let height = WeeklyTaskRowView.height(for: occurrence, categoryName: category.name, rowWidth: rowWidth)
-        let row = WeeklyTaskRowView(occurrence: occurrence, category: category)
+        let height = WeeklyTaskRowView.height(
+            for: occurrence,
+            categoryName: category.name,
+            rowWidth: rowWidth,
+            now: now,
+            calendar: calendar
+        )
+        let row = WeeklyTaskRowView(
+            occurrence: occurrence,
+            category: category,
+            calendar: calendar,
+            now: now
+        )
         row.frame = NSRect(x: x, y: y, width: rowWidth, height: height)
         row.onToggle = { [weak self] id in self?.onToggleOccurrence?(id) }
         row.onEdit = { [weak self] id in self?.onEditOccurrence?(id) }
         row.onDelete = { [weak self] id in self?.onDeleteOccurrence?(id) }
+        row.onStartTimer = { [weak self] id in self?.onStartTimer?(id) }
+        row.onPauseTimer = { [weak self] id in self?.onPauseTimer?(id) }
+        row.onResumeTimer = { [weak self] id in self?.onResumeTimer?(id) }
+        row.onCompleteTimer = { [weak self] id in self?.onCompleteTimer?(id) }
+        row.onCancelTimer = { [weak self] id in self?.onCancelTimer?(id) }
+        row.onShowRecord = { [weak self] id in self?.onShowRecord?(id) }
         addSubview(row)
         row.needsLayout = true
         row.layoutSubtreeIfNeeded()
@@ -1213,12 +1460,18 @@ final class WeeklyPlanView: NSView {
             self?.deleteOccurrence(id: id)
         }
         documentView.onSelectDate = { [weak self] date in self?.selectDate(date) }
+        documentView.onStartTimer = { [weak self] id in self?.startTimer(id: id) }
+        documentView.onPauseTimer = { [weak self] id in self?.pauseTimer(id: id) }
+        documentView.onResumeTimer = { [weak self] id in self?.resumeTimer(id: id) }
+        documentView.onCompleteTimer = { [weak self] id in self?.completeTimer(id: id) }
+        documentView.onCancelTimer = { [weak self] id in self?.confirmCancelTimer(id: id) }
+        documentView.onShowRecord = { [weak self] id in self?.openExecutionRecord(id: id) }
     }
 
     private func toggleOccurrence(id: UUID) {
         if store.toggleOccurrence(id: id) {
             clearError()
-        } else if let message = store.lastSaveError {
+        } else if let message = store.lastTimerError ?? store.lastSaveError {
             showError(message, source: .operation)
         }
         reload()
@@ -1227,6 +1480,66 @@ final class WeeklyPlanView: NSView {
     private func deleteOccurrence(id: UUID) {
         if store.deleteOccurrence(id: id) {
             clearError()
+        } else if let message = store.lastTimerError ?? store.lastSaveError {
+            showError(message, source: .operation)
+        }
+        reload()
+    }
+
+    private func startTimer(id: UUID) {
+        finishTimerAction(store.startTimer(id: id, at: Date()))
+    }
+
+    private func pauseTimer(id: UUID) {
+        finishTimerAction(store.pauseTimer(id: id, at: Date()))
+    }
+
+    private func resumeTimer(id: UUID) {
+        finishTimerAction(store.resumeTimer(id: id, at: Date()))
+    }
+
+    private func completeTimer(id: UUID) {
+        finishTimerAction(store.completeTimedTask(id: id, at: Date()))
+    }
+
+    private func finishTimerAction(_ succeeded: Bool) {
+        if succeeded {
+            if store.hasPendingTimerSave {
+                let message = store.lastSaveError ?? "计时记录保存失败"
+                showError("\(message)（已保留在本次运行中，可在底栏重试保存）", source: .operation)
+            } else {
+                clearError()
+            }
+        } else if let message = store.lastTimerError {
+            showError(message, source: .operation)
+        }
+        reload()
+    }
+
+    private func confirmCancelTimer(id: UUID) {
+        guard let occurrence = store.occurrence(id: id), occurrence.timer != nil else { return }
+        guard WeeklyTimerDialogs.confirmCancelTimer(title: occurrence.title) else { return }
+        finishTimerAction(store.cancelTimer(id: id))
+    }
+
+    private func openExecutionRecord(id: UUID) {
+        guard let window,
+              let occurrence = store.occurrence(id: id),
+              occurrence.execution != nil else { return }
+        TaskExecutionDetailSheet.present(
+            occurrence: occurrence,
+            calendar: calendar,
+            parentWindow: window
+        )
+    }
+
+    func showTimerExternalError(_ message: String) {
+        showError(message, source: .operation)
+    }
+
+    func timerSaveRetried(success: Bool) {
+        if success, !store.hasPendingTimerSave {
+            if errorSource == .operation { clearError() }
         } else if let message = store.lastSaveError {
             showError(message, source: .operation)
         }
@@ -1350,8 +1663,16 @@ final class WeeklyPlanView: NSView {
         documentView.weekStart = selectedWeekStart
         documentView.isWeekExpanded = isWeekExpanded
         documentView.today = store.today
-        let height = documentView.reload(width: width, viewportHeight: viewport)
+        let height = documentView.reload(
+            width: width,
+            viewportHeight: viewport,
+            now: Date()
+        )
         documentView.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    }
+
+    func refreshTimerDisplay(at date: Date) {
+        documentView.updateTimerDisplay(at: date)
     }
 
     // MARK: Navigation
@@ -1532,6 +1853,12 @@ final class WeeklyPlanView: NSView {
     }
     func debugToggleOccurrence(id: UUID) { toggleOccurrence(id: id) }
     func debugDeleteOccurrence(id: UUID) { deleteOccurrence(id: id) }
+    func debugStartTimer(id: UUID) { startTimer(id: id) }
+    func debugPauseTimer(id: UUID) { pauseTimer(id: id) }
+    func debugResumeTimer(id: UUID) { resumeTimer(id: id) }
+    func debugCompleteTimer(id: UUID) { completeTimer(id: id) }
+    func debugCancelTimer(id: UUID) { confirmCancelTimer(id: id) }
+    func debugRefreshTimerDisplay(at date: Date) { refreshTimerDisplay(at: date) }
     var debugErrorMessage: String? {
         errorBanner.message.isEmpty ? nil : errorBanner.message
     }

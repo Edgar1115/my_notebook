@@ -51,6 +51,10 @@ final class RootView: NSView, NSTextFieldDelegate {
     private let listView = ListView()
     /// Created lazily the first time the weekly tab is opened.
     private(set) var weeklyView: WeeklyPlanView?
+    private let timerBar = GlobalTimerBarView()
+    private var timerTicker: Timer?
+    private var overtimeAlertKey: String?
+    private var overtimeAlertCount = 0
 
     private var lastListWidth: CGFloat = -1
     private var lastListViewportHeight: CGFloat = -1
@@ -92,6 +96,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     }
 
     deinit {
+        timerTicker?.invalidate()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -148,6 +153,12 @@ final class RootView: NSView, NSTextFieldDelegate {
         listView.onCommitEdit = { [weak self] id, title in self?.store.updateTitle(id: id, title: title) }
         listView.onClearCompleted = { [weak self] in self?.store.clearCompleted() }
 
+        timerBar.onTogglePause = { [weak self] in self?.toggleActiveTimer() }
+        timerBar.onComplete = { [weak self] in self?.completeActiveTimer() }
+        timerBar.onCancel = { [weak self] in self?.cancelActiveTimer() }
+        timerBar.onRetry = { [weak self] in self?.retryPendingTimerSave() }
+        addSubview(timerBar)
+
         updatePinButton()
 
         NotificationCenter.default.addObserver(
@@ -168,6 +179,12 @@ final class RootView: NSView, NSTextFieldDelegate {
             name: NSWorkspace.didWakeNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemWillSleep(_:)),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -183,6 +200,13 @@ final class RootView: NSView, NSTextFieldDelegate {
     var debugActiveTab: CardTab { activeTab }
     var debugInputHidden: Bool { inputContainer.isHidden }
     var debugTodoListHidden: Bool { scrollView.isHidden }
+    var debugTimerBar: GlobalTimerBarView { timerBar }
+    var debugTimerTickerActive: Bool { timerTicker != nil }
+    var debugOvertimeAlertCount: Int { overtimeAlertCount }
+    func debugRefreshTimerBar(at date: Date) {
+        refreshTimerBar(now: date)
+        weeklyView?.refreshTimerDisplay(at: date)
+    }
 
     func debugHoverFirstRow() {
         listView.debugSetFirstRowHovered()
@@ -215,6 +239,12 @@ final class RootView: NSView, NSTextFieldDelegate {
 
         let scrollTop = Metrics.inputTop + Metrics.inputHeight + Metrics.inputToScroll
         let footerTop = height - Metrics.footerHeight
+        timerBar.frame = NSRect(
+            x: 12,
+            y: footerTop + 4,
+            width: max(0, width - 24),
+            height: 34
+        )
         scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: max(0, footerTop - scrollTop))
         let weeklyTop = Metrics.headerHeight + 6
         weeklyView?.frame = NSRect(
@@ -231,6 +261,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     /// Rebuilds the visible views for the current data. Called after every store
     /// mutation and after the window changes size.
     func reloadAll() {
+        refreshTimerBar()
         needsLayout = true
         layoutSubtreeIfNeeded()
         refreshListIfNeeded(force: true)
@@ -327,6 +358,122 @@ final class RootView: NSView, NSTextFieldDelegate {
         // weekly view update (following today or preserving a history view).
         weeklyStore.ensureCurrentWeek()
         weeklyView?.handleDayOrWakeChange()
+    }
+
+    @objc private func systemWillSleep(_ notification: Notification) {
+        guard weeklyStore.activeTimerOccurrence()?.timer?.state == .running else { return }
+        _ = weeklyStore.pauseActiveTimerForLifecycle(at: Date())
+        refreshTimerBar()
+    }
+
+    // MARK: - Global timer bar
+
+    private func refreshTimerBar(now: Date = Date()) {
+        let pending = weeklyStore.hasPendingTimerSave
+        let saveError = pending ? (weeklyStore.lastSaveError ?? "计时记录保存失败") : nil
+        let wasHidden = timerBar.isHidden
+        if let active = weeklyStore.activeTimerStatus(at: now) {
+            timerBar.showTimer(
+                occurrence: active.occurrence,
+                status: active.status,
+                saveError: saveError
+            )
+            updateTimerTicker(running: active.status.state == .running)
+            handleOvertimeAlert(occurrence: active.occurrence, status: active.status)
+        } else if pending {
+            timerBar.showSaveError(saveError ?? "计时记录保存失败，请重试")
+            updateTimerTicker(running: false)
+            overtimeAlertKey = nil
+        } else {
+            timerBar.hide()
+            updateTimerTicker(running: false)
+            overtimeAlertKey = nil
+        }
+        if wasHidden != timerBar.isHidden {
+            needsDisplay = true
+        }
+    }
+
+    private func handleOvertimeAlert(
+        occurrence: WeeklyTaskOccurrence,
+        status: WeeklyTaskTimerStatus
+    ) {
+        let key = "\(occurrence.id.uuidString)|\(occurrence.timer?.startedAt.timeIntervalSinceReferenceDate ?? 0)"
+        if status.state == .running && status.isOvertime {
+            guard overtimeAlertKey != key else { return }
+            overtimeAlertKey = key
+            overtimeAlertCount += 1
+            if let sound = NSSound(named: NSSound.Name("Glass")) {
+                sound.play()
+            } else {
+                NSSound.beep()
+            }
+        } else if status.state == .running && !status.isOvertime {
+            overtimeAlertKey = nil
+        }
+    }
+
+    private func updateTimerTicker(running: Bool) {
+        if running {
+            guard timerTicker == nil else { return }
+            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                self?.timerTicked()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            timerTicker = timer
+        } else {
+            timerTicker?.invalidate()
+            timerTicker = nil
+        }
+    }
+
+    private func timerTicked() {
+        let now = Date()
+        refreshTimerBar(now: now)
+        weeklyView?.refreshTimerDisplay(at: now)
+    }
+
+    private func toggleActiveTimer() {
+        guard let active = weeklyStore.activeTimerOccurrence() else { return }
+        let now = Date()
+        let succeeded: Bool
+        if active.timer?.state == .running {
+            succeeded = weeklyStore.pauseTimer(id: active.id, at: now)
+        } else {
+            succeeded = weeklyStore.resumeTimer(id: active.id, at: now)
+        }
+        if !succeeded, let message = weeklyStore.lastTimerError {
+            weeklyView?.showTimerExternalError(message)
+        }
+        refreshTimerBar(now: now)
+        weeklyView?.refreshTimerDisplay(at: now)
+    }
+
+    private func completeActiveTimer() {
+        guard let active = weeklyStore.activeTimerOccurrence() else { return }
+        let now = Date()
+        let succeeded = weeklyStore.completeTimedTask(id: active.id, at: now)
+        if !succeeded, let message = weeklyStore.lastTimerError {
+            weeklyView?.showTimerExternalError(message)
+        }
+        refreshTimerBar(now: now)
+        weeklyView?.refreshTimerDisplay(at: now)
+    }
+
+    private func cancelActiveTimer() {
+        guard let active = weeklyStore.activeTimerOccurrence() else { return }
+        guard WeeklyTimerDialogs.confirmCancelTimer(title: active.title) else { return }
+        let succeeded = weeklyStore.cancelTimer(id: active.id)
+        if !succeeded, let message = weeklyStore.lastTimerError {
+            weeklyView?.showTimerExternalError(message)
+        }
+        refreshTimerBar()
+    }
+
+    private func retryPendingTimerSave() {
+        let succeeded = weeklyStore.retryPendingSave()
+        refreshTimerBar()
+        weeklyView?.timerSaveRetried(success: succeeded)
     }
 
     private func updatePinButton() {
@@ -590,6 +737,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     }
 
     private func drawFooter() {
+        guard timerBar.isHidden else { return }
         let footerTop = bounds.height - Metrics.footerHeight
         let midY = footerTop + Metrics.footerHeight / 2
         let summary: String

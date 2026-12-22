@@ -1,5 +1,26 @@
 import Foundation
 
+public struct TimerRecoveryNotice: Equatable {
+    public let occurrenceId: UUID
+    public let title: String
+    public let weekStart: LocalDate
+    /// Effective seconds confirmed before the unexpected stop. The offline
+    /// segment is deliberately excluded until the user acknowledges recovery.
+    public let confirmedSeconds: TimeInterval
+
+    public init(
+        occurrenceId: UUID,
+        title: String,
+        weekStart: LocalDate,
+        confirmedSeconds: TimeInterval
+    ) {
+        self.occurrenceId = occurrenceId
+        self.title = title
+        self.weekStart = weekStart
+        self.confirmedSeconds = max(0, confirmedSeconds)
+    }
+}
+
 /// JSON-backed weekly plan storage. All access is expected on the main thread.
 ///
 /// The file keeps three independent sections: categories, recurring templates
@@ -41,6 +62,17 @@ public final class WeeklyPlanStore {
     public private(set) var weeks: [WeeklyPlanWeek] = []
     public private(set) var lastLoadIssue: String?
     public private(set) var lastSaveError: String?
+    /// User-facing blocker for timer operations (another active timer, pending
+    /// recovery confirmation, deletion while timing, …). Save failures remain
+    /// in `lastSaveError`.
+    public private(set) var lastTimerError: String?
+    /// True when a timer mutation was kept in memory but could not be written
+    /// to disk yet. `retryPendingSave()` retries without losing time.
+    public private(set) var hasPendingTimerSave = false
+    /// Set when loading finds a timer that was running when the app stopped
+    /// unexpectedly. Unconfirmed offline time is discarded until the user
+    /// acknowledges this notice.
+    public private(set) var timerRecoveryNotice: TimerRecoveryNotice?
 
     /// Called after every successful mutation. A failed save rolls the state
     /// back and reports through `onError`/`lastSaveError` instead, so listeners
@@ -134,6 +166,9 @@ public final class WeeklyPlanStore {
     public func load() {
         lastLoadIssue = nil
         lastSaveError = nil
+        lastTimerError = nil
+        hasPendingTimerSave = false
+        timerRecoveryNotice = nil
         writesBlocked = false
         guard fileManager.fileExists(atPath: fileURL.path) else {
             categories = TaskCategory.defaultCategories
@@ -156,6 +191,7 @@ public final class WeeklyPlanStore {
     }
 
     private func applyLoaded(_ envelope: FileEnvelope) {
+        timerRecoveryNotice = nil
         // Categories: normalize names and colors; fall back to defaults if none survive.
         var cleanedCategories: [TaskCategory] = []
         var seenNames = Set<String>()
@@ -229,6 +265,47 @@ public final class WeeklyPlanStore {
                 } else {
                     occurrence.completedAt = nil
                 }
+                if let timer = occurrence.timer {
+                    var normalized = timer
+                    normalized.accumulatedSeconds = normalized.accumulatedSeconds.isFinite
+                        ? max(0, normalized.accumulatedSeconds)
+                        : 0
+                    normalized.plannedDurationMinutes = min(
+                        1440,
+                        max(1, normalized.plannedDurationMinutes)
+                    )
+                    if normalized.plannedStartMinute == nil
+                        || !WeeklyPlanValidation.validStartMinute(normalized.plannedStartMinute) {
+                        normalized.plannedStartMinute = occurrence.startMinute
+                    }
+                    if normalized.state == .running || normalized.segmentStartedAt != nil && normalized.state == .paused {
+                        // A persisted running timer means the previous process
+                        // did not pause cleanly. Freeze only confirmed progress;
+                        // the offline segment is unconfirmed and discarded.
+                        normalized.state = .paused
+                        normalized.segmentStartedAt = nil
+                        normalized.pausedAt = normalized.pausedAt ?? now()
+                        normalized.needsRecoveryConfirmation = true
+                    } else if normalized.needsRecoveryConfirmation {
+                        normalized.segmentStartedAt = nil
+                        normalized.pausedAt = normalized.pausedAt ?? now()
+                    }
+                    occurrence.timer = normalized
+                }
+                if let execution = occurrence.execution {
+                    var normalized = execution
+                    normalized.plannedDurationMinutes = min(
+                        1440,
+                        max(1, normalized.plannedDurationMinutes)
+                    )
+                    normalized.pausedSeconds = normalized.pausedSeconds.isFinite
+                        ? max(0, normalized.pausedSeconds)
+                        : 0
+                    normalized.effectiveSeconds = normalized.effectiveSeconds.isFinite
+                        ? max(0, normalized.effectiveSeconds)
+                        : 0
+                    occurrence.execution = normalized
+                }
                 cleanedOccurrences.append(occurrence)
             }
             var cleanedExceptions: [WeeklyTaskException] = []
@@ -251,6 +328,20 @@ public final class WeeklyPlanStore {
             order.append(start)
         }
         weeks = order.sorted().compactMap { byStart[$0] }
+
+        for week in weeks {
+            if let occurrence = week.occurrences.first(where: {
+                $0.timer?.needsRecoveryConfirmation == true
+            }) {
+                timerRecoveryNotice = TimerRecoveryNotice(
+                    occurrenceId: occurrence.id,
+                    title: occurrence.title,
+                    weekStart: week.weekStart,
+                    confirmedSeconds: occurrence.timer?.accumulatedSeconds ?? 0
+                )
+                break
+            }
+        }
     }
 
     private func recoverFromCorruptFile(reason: String) {
@@ -268,6 +359,7 @@ public final class WeeklyPlanStore {
         categories = TaskCategory.defaultCategories
         templates = []
         weeks = []
+        timerRecoveryNotice = nil
         if let issue = lastLoadIssue {
             onError?(issue)
         }
@@ -406,6 +498,7 @@ public final class WeeklyPlanStore {
         do {
             try persist()
             lastSaveError = nil
+            hasPendingTimerSave = false
             onChange?()
             return true
         } catch {
@@ -421,6 +514,7 @@ public final class WeeklyPlanStore {
         do {
             try persist()
             lastSaveError = nil
+            hasPendingTimerSave = false
             onChange?()
         } catch {
             restore(snapshot)
@@ -439,12 +533,17 @@ public final class WeeklyPlanStore {
     /// a newly generated week could not be saved.
     @discardableResult
     public func ensureWeek(startingAt rawStart: LocalDate) -> WeeklyPlanWeek? {
+        let start = normalizedWeekStart(rawStart)
+        // Existing weeks are read-only here; do not clear an unrelated pending
+        // timer save error just because the UI reloaded.
+        if let existing = weeks.first(where: { $0.weekStart == start }) {
+            return existing
+        }
         lastSaveError = nil
         let snapshot = takeSnapshot()
         let (index, created) = ensureWeekRecord(rawStart)
         if created {
             guard commitOrRollback(snapshot) else { return nil }
-            let start = normalizedWeekStart(rawStart)
             return weeks.first(where: { $0.weekStart == start })
         }
         return weeks[index]
@@ -725,6 +824,8 @@ public final class WeeklyPlanStore {
                     guard occurrence.templateId == id else { return occurrence }
                     let keep = occurrence.isDone
                         || occurrence.actualMinutes != nil
+                        || occurrence.timer != nil
+                        || occurrence.execution != nil
                         || modifiedDates.contains(occurrence.date)
                     guard keep else { return nil }
                     var copy = occurrence
@@ -763,6 +864,13 @@ public final class WeeklyPlanStore {
         for var occurrence in weeks[weekIndex].occurrences {
             guard occurrence.templateId == template.id else {
                 kept.append(occurrence)
+                continue
+            }
+            if occurrence.timer != nil || occurrence.execution != nil {
+                // Timing data is bound to the occurrence; template changes
+                // never alter or remove an active or recorded execution.
+                kept.append(occurrence)
+                covered.insert(occurrence.date)
                 continue
             }
             if let preservingBefore, occurrence.date < preservingBefore {
@@ -873,6 +981,11 @@ public final class WeeklyPlanStore {
               let occurrenceIndex = weeks[weekIndex].occurrences.firstIndex(where: { $0.id == id }) else {
             return false
         }
+        guard weeks[weekIndex].occurrences[occurrenceIndex].timer == nil else {
+            lastTimerError = "任务正在计时，请使用「完成」或先取消计时"
+            return false
+        }
+        lastTimerError = nil
         let snapshot = takeSnapshot()
         weeks[weekIndex].occurrences[occurrenceIndex].isDone.toggle()
         weeks[weekIndex].occurrences[occurrenceIndex].completedAt =
@@ -986,6 +1099,8 @@ public final class WeeklyPlanStore {
                     let other = weeks[index].occurrences[otherIndex]
                     guard other.templateId == templateId,
                           !other.isDone,
+                          other.timer == nil,
+                          other.execution == nil,
                           other.date > originalDate,
                           !hasException(templateId: templateId, date: other.date, inWeek: index) else {
                         continue
@@ -1010,6 +1125,11 @@ public final class WeeklyPlanStore {
               let occurrenceIndex = weeks[weekIndex].occurrences.firstIndex(where: { $0.id == id }) else {
             return false
         }
+        guard weeks[weekIndex].occurrences[occurrenceIndex].timer == nil else {
+            lastTimerError = "任务正在计时，请先完成或取消计时后再删除"
+            return false
+        }
+        lastTimerError = nil
         let snapshot = takeSnapshot()
         let original = weeks[weekIndex].occurrences[occurrenceIndex]
         if let templateId = original.templateId {
@@ -1020,6 +1140,305 @@ public final class WeeklyPlanStore {
         }
         weeks[weekIndex].occurrences.remove(at: occurrenceIndex)
         return commitOrRollback(snapshot)
+    }
+
+    // MARK: - Task timing
+
+    private func occurrenceLocation(id: UUID) -> (weekIndex: Int, occurrenceIndex: Int)? {
+        for weekIndex in weeks.indices {
+            if let occurrenceIndex = weeks[weekIndex].occurrences.firstIndex(where: { $0.id == id }) {
+                return (weekIndex, occurrenceIndex)
+            }
+        }
+        return nil
+    }
+
+    private func activeTimerLocation() -> (weekIndex: Int, occurrenceIndex: Int)? {
+        for weekIndex in weeks.indices {
+            for occurrenceIndex in weeks[weekIndex].occurrences.indices
+            where weeks[weekIndex].occurrences[occurrenceIndex].timer != nil {
+                return (weekIndex, occurrenceIndex)
+            }
+        }
+        return nil
+    }
+
+    public func activeTimerOccurrence() -> WeeklyTaskOccurrence? {
+        guard let location = activeTimerLocation() else { return nil }
+        return weeks[location.weekIndex].occurrences[location.occurrenceIndex]
+    }
+
+    public func activeTimerStatus(
+        at date: Date = Date()
+    ) -> (occurrence: WeeklyTaskOccurrence, status: WeeklyTaskTimerStatus)? {
+        guard let occurrence = activeTimerOccurrence(), let timer = occurrence.timer else { return nil }
+        return (occurrence, timer.status(at: date))
+    }
+
+    public func timerStatus(
+        for occurrence: WeeklyTaskOccurrence,
+        at date: Date = Date()
+    ) -> WeeklyTaskTimerStatus? {
+        occurrence.timer?.status(at: date)
+    }
+
+    public func timerStatus(
+        forOccurrenceId id: UUID,
+        at date: Date = Date()
+    ) -> WeeklyTaskTimerStatus? {
+        occurrence(id: id)?.timer?.status(at: date)
+    }
+
+    /// Keeps the in-memory timer mutation alive even when the disk write fails
+    /// and marks `hasPendingTimerSave` so the UI can expose a retry action.
+    @discardableResult
+    private func persistTimerMutation() -> Bool {
+        do {
+            try persist()
+            lastSaveError = nil
+            hasPendingTimerSave = false
+            onChange?()
+            return true
+        } catch {
+            let message = failureMessage(for: error)
+            lastSaveError = message
+            hasPendingTimerSave = true
+            onError?(message)
+            // The UI still needs to show the new in-memory timer state and the
+            // unsaved indicator; `ensureWeek` no longer clears this error on
+            // ordinary reloads.
+            onChange?()
+            return true
+        }
+    }
+
+    @discardableResult
+    public func retryPendingSave() -> Bool {
+        guard hasPendingTimerSave else {
+            lastSaveError = nil
+            return true
+        }
+        do {
+            try persist()
+            lastSaveError = nil
+            hasPendingTimerSave = false
+            onChange?()
+            return true
+        } catch {
+            let message = failureMessage(for: error)
+            lastSaveError = message
+            onError?(message)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func startTimer(id: UUID, at date: Date? = nil) -> Bool {
+        lastSaveError = nil
+        lastTimerError = nil
+        guard let location = occurrenceLocation(id: id) else {
+            lastTimerError = "找不到要开始计时的任务"
+            return false
+        }
+        let occurrence = weeks[location.weekIndex].occurrences[location.occurrenceIndex]
+        if occurrence.timer != nil {
+            if occurrence.timer?.state == .paused {
+                lastTimerError = "该任务已有暂停中的计时，请继续、完成或取消"
+            }
+            // A repeated click while already running is a harmless no-op.
+            return false
+        }
+        guard !occurrence.isDone else {
+            lastTimerError = "已完成的任务不能重新开始计时"
+            return false
+        }
+        if let notice = timerRecoveryNotice {
+            lastTimerError = "请先确认「\(notice.title)」的异常退出恢复提示"
+            return false
+        }
+        if let active = activeTimerOccurrence() {
+            lastTimerError = "已有任务「\(active.title)」正在计时，请先完成或取消当前计时"
+            return false
+        }
+        let timestamp = date ?? now()
+        let timer = WeeklyTaskTimer(
+            state: .running,
+            startedAt: timestamp,
+            segmentStartedAt: timestamp,
+            accumulatedSeconds: 0,
+            pausedAt: nil,
+            plannedStartMinute: occurrence.startMinute,
+            plannedDurationMinutes: occurrence.durationMinutes
+        )
+        weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = timer
+        return persistTimerMutation()
+    }
+
+    @discardableResult
+    public func pauseTimer(id: UUID, at date: Date? = nil) -> Bool {
+        lastSaveError = nil
+        lastTimerError = nil
+        guard let location = occurrenceLocation(id: id) else {
+            lastTimerError = "找不到要暂停的计时任务"
+            return false
+        }
+        guard let timer = weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer else {
+            if let active = activeTimerOccurrence(), active.id != id {
+                lastTimerError = "当前计时任务是「\(active.title)」"
+            }
+            return false
+        }
+        guard timer.state == .running else {
+            // Duplicate pause click: already paused, no extra save.
+            return false
+        }
+        let timestamp = date ?? now()
+        var updated = timer
+        let segmentStart = timer.segmentStartedAt ?? timer.startedAt
+        updated.accumulatedSeconds = max(0, timer.accumulatedSeconds)
+            + max(0, timestamp.timeIntervalSince(segmentStart))
+        updated.state = .paused
+        updated.segmentStartedAt = nil
+        updated.pausedAt = timestamp
+        weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = updated
+        return persistTimerMutation()
+    }
+
+    @discardableResult
+    public func resumeTimer(id: UUID, at date: Date? = nil) -> Bool {
+        lastSaveError = nil
+        lastTimerError = nil
+        guard let location = occurrenceLocation(id: id) else {
+            lastTimerError = "找不到要继续的计时任务"
+            return false
+        }
+        guard let timer = weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer else {
+            if let active = activeTimerOccurrence(), active.id != id {
+                lastTimerError = "当前计时任务是「\(active.title)」"
+            }
+            return false
+        }
+        guard timer.state == .paused else {
+            // Duplicate resume click: already running.
+            return false
+        }
+        if timer.needsRecoveryConfirmation || timerRecoveryNotice != nil {
+            lastTimerError = "请先确认异常退出恢复提示，再手动继续计时"
+            return false
+        }
+        if let active = activeTimerOccurrence(), active.id != id {
+            lastTimerError = "已有任务「\(active.title)」正在计时，请先完成或取消"
+            return false
+        }
+        let timestamp = date ?? now()
+        var updated = timer
+        updated.state = .running
+        updated.segmentStartedAt = timestamp
+        updated.pausedAt = nil
+        weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = updated
+        return persistTimerMutation()
+    }
+
+    @discardableResult
+    public func completeTimedTask(id: UUID, at date: Date? = nil) -> Bool {
+        lastSaveError = nil
+        lastTimerError = nil
+        guard let location = occurrenceLocation(id: id) else {
+            lastTimerError = "找不到要完成的计时任务"
+            return false
+        }
+        guard let timer = weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer else {
+            // Duplicate complete click after the record was saved is a no-op;
+            // it must never add the same effective time twice.
+            return false
+        }
+        if timer.needsRecoveryConfirmation || timerRecoveryNotice != nil {
+            lastTimerError = "请先确认异常退出恢复提示，再完成或继续计时"
+            return false
+        }
+        let timestamp = date ?? now()
+        let effective = max(0, timer.activeSeconds(at: timestamp))
+        let paused = max(0, timestamp.timeIntervalSince(timer.startedAt) - effective)
+        let plannedStart = timer.plannedStartMinute
+        let plannedDuration = timer.plannedDurationMinutes
+        let execution = WeeklyTaskExecution(
+            plannedStartMinute: plannedStart,
+            plannedDurationMinutes: plannedDuration,
+            actualStartedAt: timer.startedAt,
+            actualCompletedAt: timestamp,
+            pausedSeconds: paused,
+            effectiveSeconds: effective
+        )
+        var occurrence = weeks[location.weekIndex].occurrences[location.occurrenceIndex]
+        let baseMinutes = occurrence.actualMinutes ?? 0
+        occurrence.actualMinutes = min(
+            1440,
+            baseMinutes + WeeklyTimerFormat.roundedMinutes(effective)
+        )
+        occurrence.execution = execution
+        occurrence.timer = nil
+        occurrence.isDone = true
+        occurrence.completedAt = timestamp
+        weeks[location.weekIndex].occurrences[location.occurrenceIndex] = occurrence
+        return persistTimerMutation()
+    }
+
+    /// Cancels the active timer session only. Existing manual actual minutes
+    /// and previously completed execution records are left untouched.
+    @discardableResult
+    public func cancelTimer(id: UUID) -> Bool {
+        lastSaveError = nil
+        lastTimerError = nil
+        guard let location = occurrenceLocation(id: id),
+              weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer != nil else {
+            return false
+        }
+        weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = nil
+        if timerRecoveryNotice?.occurrenceId == id {
+            timerRecoveryNotice = nil
+        }
+        return persistTimerMutation()
+    }
+
+    @discardableResult
+    public func confirmTimerRecovery() -> Bool {
+        lastSaveError = nil
+        lastTimerError = nil
+        guard let notice = timerRecoveryNotice else { return true }
+        timerRecoveryNotice = nil
+        guard let location = occurrenceLocation(id: notice.occurrenceId),
+              var timer = weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer else {
+            return true
+        }
+        timer.needsRecoveryConfirmation = false
+        weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = timer
+        return persistTimerMutation()
+    }
+
+    /// Called on normal termination and system sleep: pauses a running timer
+    /// and persists all confirmed progress. After wake the user must
+    /// explicitly press 「继续」; no automatic resume happens.
+    @discardableResult
+    public func pauseActiveTimerForLifecycle(at date: Date = Date()) -> Bool {
+        lastSaveError = nil
+        if let location = activeTimerLocation() {
+            let occurrence = weeks[location.weekIndex].occurrences[location.occurrenceIndex]
+            if var timer = occurrence.timer, timer.state == .running, !timer.needsRecoveryConfirmation {
+                lastTimerError = nil
+                let segmentStart = timer.segmentStartedAt ?? timer.startedAt
+                timer.accumulatedSeconds = max(0, timer.accumulatedSeconds)
+                    + max(0, date.timeIntervalSince(segmentStart))
+                timer.state = .paused
+                timer.segmentStartedAt = nil
+                timer.pausedAt = date
+                weeks[location.weekIndex].occurrences[location.occurrenceIndex].timer = timer
+                return persistTimerMutation()
+            }
+        }
+        if hasPendingTimerSave {
+            return retryPendingSave()
+        }
+        return true
     }
 
     // MARK: - Weekly review

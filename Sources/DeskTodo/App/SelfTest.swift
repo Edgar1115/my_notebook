@@ -61,6 +61,7 @@ final class SelfTestRunner {
         checkWeeklyReviewSaveStates()
         checkWeeklyReviewFailureNavigation()
         checkWeeklyErrorFeedback()
+        checkTaskTimerAndGlobalBar()
 
         print("")
         if failures.isEmpty {
@@ -1131,6 +1132,264 @@ final class SelfTestRunner {
             "生成失败错误条不超出最小宽度"
         )
         expect(failingView.debugScrollView.frame.height >= 60, "显示错误条时最小尺寸仍保留滚动区域")
+    }
+
+    private func checkTaskTimerAndGlobalBar() {
+        WeeklyTimerDialogs.cancelConfirmationOverride = nil
+        rootView.debugWeeklyTabButton.performClick(nil)
+        guard let weekly = rootView.weeklyView else {
+            expect(false, "任务计时自检找不到周计划视图")
+            return
+        }
+        weekly.debugGoToCurrentWeek()
+        weekly.reload()
+        rootView.layoutSubtreeIfNeeded()
+
+        guard let taskA = weeklyStore.addOneOff(
+            date: weeklyToday,
+            title: "计时自检A",
+            categoryId: TaskCategory.jobSearchID,
+            startMinute: 11 * 60,
+            durationMinutes: 30
+        ),
+        let taskB = weeklyStore.addOneOff(
+            date: weeklyToday,
+            title: "计时自检B",
+            categoryId: TaskCategory.readingID,
+            startMinute: 12 * 60,
+            durationMinutes: 1
+        ) else {
+            expect(false, "无法准备任务计时自检数据")
+            return
+        }
+        _ = reloadWeekly()
+        weekly.layoutSubtreeIfNeeded()
+
+        guard let rowA = weekly.documentView.debugRows.first(where: { $0.occurrence.id == taskA.id }) else {
+            expect(false, "找不到计时自检任务A")
+            return
+        }
+        expect(!rowA.debugStartButton.isHidden, "未开始任务显示开始按钮")
+        expect(rowA.debugStartButton.frame.maxX <= rowA.bounds.width + 0.5, "任务行开始按钮不超出行宽")
+        rowA.debugStartButton.performClick(nil)
+
+        expect(weeklyStore.occurrence(id: taskA.id)?.timer?.state == .running, "点击开始按钮手动启动任务计时")
+        expect(weeklyStore.occurrence(id: taskA.id)?.isDone == false, "开始计时不会自动完成任务")
+        expect(
+            weeklyStore.occurrences(on: weeklyToday).filter { $0.timer != nil }.count == 1,
+            "同一时间仅允许一个任务处于计时状态"
+        )
+        expect(!rootView.debugTimerBar.isHidden, "活动计时显示全局计时状态栏")
+        expect(rootView.debugTimerBar.titleText == "计时自检A", "全局计时栏显示当前任务名称")
+        expect(rootView.debugTimerBar.statusText.contains("剩余"), "全局计时栏显示剩余时间")
+        expect(rootView.debugTimerTickerActive, "活动计时启动界面刷新计时器")
+        expect(weeklyJSONContains("\"timer\""), "计时状态写入周计划文件")
+
+        guard let runningRowA = rootView.weeklyView?.documentView.debugRows.first(where: { $0.occurrence.id == taskA.id }) else {
+            expect(false, "计时启动后找不到任务A行")
+            return
+        }
+        expect(!runningRowA.debugTimerToggleButton.isHidden && !runningRowA.debugCompleteButton.isHidden, "进行中任务显示暂停和完成按钮")
+        expect(runningRowA.debugStartButton.isHidden && runningRowA.debugDeleteButton.isHidden, "计时中任务隐藏开始和删除按钮")
+        expect(runningRowA.debugMetaText(at: Date()).contains("剩余"), "任务行显示倒计时")
+
+        guard let rowB = rootView.weeklyView?.documentView.debugRows.first(where: { $0.occurrence.id == taskB.id }) else {
+            expect(false, "找不到计时自检任务B")
+            return
+        }
+        rowB.debugStartButton.performClick(nil)
+        expect(weeklyStore.occurrence(id: taskB.id)?.timer == nil, "已有计时任务时不能启动第二个任务")
+        expect(rootView.weeklyView?.debugErrorMessage?.contains("已有任务") == true, "切换计时任务前提示先处理当前计时")
+        // The rejected click stays in the UI error strip; successful actions clear it.
+        // Switching tabs, changing dates and hiding the window must keep timing.
+
+        rootView.debugTodoTabButton.performClick(nil)
+        expect(rootView.debugActiveTab == .todo, "计时中可切换到待办标签")
+        expect(!rootView.debugTimerBar.isHidden && rootView.debugTimerTickerActive, "切换标签不终止计时")
+        rootView.debugWeeklyTabButton.performClick(nil)
+        expect(weeklyStore.occurrence(id: taskA.id)?.timer?.state == .running, "切回周计划后计时继续")
+
+        guard let weeklyAfterTabs = rootView.weeklyView else { return }
+        let nextDay = weeklyToday.adding(days: 1, calendar: weeklyStore.calendar)
+        weeklyAfterTabs.debugSelectDate(nextDay)
+        expect(weeklyStore.occurrence(id: taskA.id)?.timer?.state == .running, "切换日期不终止计时")
+        expect(!rootView.debugTimerBar.isHidden, "切换日期后全局计时栏仍显示")
+        weeklyAfterTabs.debugSelectDate(weeklyToday)
+
+        panel.orderOut(nil)
+        expect(
+            weeklyStore.occurrence(id: taskA.id)?.timer?.state == .running && rootView.debugTimerTickerActive,
+            "隐藏窗口后计时继续运行"
+        )
+        panel.orderFrontRegardless()
+
+        rootView.debugTimerBar.debugToggleButton.performClick(nil)
+        expect(weeklyStore.occurrence(id: taskA.id)?.timer?.state == .paused, "全局计时栏可暂停任务")
+        expect(!rootView.debugTimerTickerActive, "暂停后停止界面刷新计时器")
+        expect(rootView.debugTimerBar.statusText.contains("已暂停"), "暂停状态显示在全局计时栏")
+        guard let pausedRowA = rootView.weeklyView?.documentView.debugRows.first(where: { $0.occurrence.id == taskA.id }) else {
+            expect(false, "暂停后找不到任务A行")
+            return
+        }
+        expect((pausedRowA.debugTimerToggleButton as? PillButton)?.titleText == "继续", "暂停任务显示继续按钮")
+        expect(pausedRowA.debugMetaText(at: Date()).contains("已暂停"), "任务行显示暂停状态")
+
+        pausedRowA.debugTimerToggleButton.performClick(nil)
+        expect(weeklyStore.occurrence(id: taskA.id)?.timer?.state == .running, "点击继续恢复计时")
+        expect(rootView.debugTimerTickerActive, "恢复计时后重新启动界面刷新")
+
+        rootView.debugTimerBar.debugCompleteButton.performClick(nil)
+        let doneA = weeklyStore.occurrence(id: taskA.id)
+        expect(doneA?.isDone == true, "全局计时栏可手动完成任务")
+        expect(doneA?.timer == nil && doneA?.execution != nil, "完成任务保存执行记录并停止计时")
+        expect(doneA?.actualMinutes != nil, "完成任务记录实际有效时长")
+        expect(
+            doneA?.completedAt == doneA?.execution?.actualCompletedAt,
+            "任务完成时间与执行记录一致"
+        )
+        expect(rootView.debugTimerBar.isHidden, "完成后隐藏全局计时栏")
+        expect(!rootView.debugTimerTickerActive, "完成后停止界面刷新计时器")
+
+        let actualBeforeDuplicate = doneA?.actualMinutes
+        expect(!weeklyStore.completeTimedTask(id: taskA.id), "重复完成不会再次触发完成")
+        expect(
+            weeklyStore.occurrence(id: taskA.id)?.actualMinutes == actualBeforeDuplicate,
+            "重复完成不会重复累计实际时长"
+        )
+
+        guard let doneRowA = reloadWeekly()?.documentView.debugRows.first(where: { $0.occurrence.id == taskA.id }) else {
+            expect(false, "完成后找不到任务A行")
+            return
+        }
+        expect(!doneRowA.debugRecordButton.isHidden, "已完成计时任务提供执行记录按钮")
+        expect(doneRowA.debugStartButton.isHidden, "已完成任务不显示开始按钮")
+        let doneMeta = doneRowA.debugMetaText(at: Date())
+        expect(doneMeta.contains("实际 ") && doneMeta.contains("有效 "), "完成任务行显示实际开始结束时间与有效时长")
+        expect(
+            doneMeta.contains("提前") || doneMeta.contains("准时") || doneMeta.contains("超时"),
+            "完成任务行显示与预计时长的差值"
+        )
+        if let doneOccurrence = weeklyStore.occurrence(id: taskA.id),
+           let detailPanel = TaskExecutionDetailSheet.debugMakePanel(
+               occurrence: doneOccurrence,
+               calendar: weeklyStore.calendar
+           ) {
+            expectSubviewsInside(detailPanel, "执行记录面板")
+        } else {
+            expect(false, "无法生成执行记录面板")
+        }
+
+        // Overtime uses a controlled clock: task B is planned for 1 minute and
+        // started 2m15s ago, so it is 1m15s past zero and still running.
+        let fixedNow = Date()
+        expect(
+            weeklyStore.startTimer(id: taskB.id, at: fixedNow.addingTimeInterval(-135)),
+            "可启动超时自检任务"
+        )
+        rootView.debugRefreshTimerBar(at: fixedNow)
+        expect(rootView.debugTimerBar.statusText.contains("已超时 00:01:15"), "全局计时栏显示正向超时计时")
+        expect(
+            weeklyStore.occurrence(id: taskB.id)?.timer?.state == .running
+                && weeklyStore.occurrence(id: taskB.id)?.isDone == false,
+            "倒计时归零后继续计时且不自动完成"
+        )
+        let alertsAfterCrossing = rootView.debugOvertimeAlertCount
+        expect(alertsAfterCrossing >= 1, "倒计时归零时发出提醒")
+        rootView.debugRefreshTimerBar(at: fixedNow.addingTimeInterval(1))
+        expect(rootView.debugOvertimeAlertCount == alertsAfterCrossing, "同一次超时只提醒一次")
+        if let overtimeRow = rootView.weeklyView?.documentView.debugRows.first(where: { $0.occurrence.id == taskB.id }) {
+            expect(
+                overtimeRow.debugMetaText(at: fixedNow.addingTimeInterval(1)).contains("已超时 00:01:16"),
+                "超时任务行显示超时时长"
+            )
+        } else {
+            expect(false, "超时后找不到任务B行")
+        }
+
+        WeeklyTimerDialogs.cancelConfirmationOverride = { _ in false }
+        rootView.debugTimerBar.debugCancelButton.performClick(nil)
+        expect(weeklyStore.occurrence(id: taskB.id)?.timer != nil, "未确认取消时继续保留计时")
+        WeeklyTimerDialogs.cancelConfirmationOverride = { _ in true }
+        rootView.debugTimerBar.debugCancelButton.performClick(nil)
+        WeeklyTimerDialogs.cancelConfirmationOverride = nil
+        let cancelledB = weeklyStore.occurrence(id: taskB.id)
+        expect(
+            cancelledB?.timer == nil && cancelledB?.isDone == false && cancelledB?.execution == nil,
+            "确认取消计时后停止计时且不生成执行记录"
+        )
+        expect(rootView.debugTimerBar.isHidden, "取消计时后隐藏全局计时栏")
+
+        // Minimum window size with an active timer must not overlap or overflow.
+        expect(weeklyStore.startTimer(id: taskB.id, at: Date()), "最小尺寸自检可启动计时")
+        rootView.debugRefreshTimerBar(at: Date())
+        let originalFrame = panel.frame
+        panel.setFrame(
+            NSRect(
+                x: originalFrame.minX,
+                y: originalFrame.maxY - WindowGeometry.minSize.height,
+                width: WindowGeometry.minSize.width,
+                height: WindowGeometry.minSize.height
+            ),
+            display: true
+        )
+        rootView.layoutSubtreeIfNeeded()
+        rootView.weeklyView?.reload()
+        rootView.layoutSubtreeIfNeeded()
+        let bar = rootView.debugTimerBar
+        expect(!bar.isHidden, "最小尺寸下显示全局计时栏")
+        expect(
+            bar.frame.minX >= 0 && bar.frame.maxX <= rootView.bounds.width + 0.5
+                && bar.frame.maxY <= rootView.bounds.height + 0.5,
+            "最小尺寸下全局计时栏位于卡片内"
+        )
+        let barButtons = [bar.debugToggleButton, bar.debugCompleteButton, bar.debugCancelButton]
+            .filter { !$0.isHidden }
+        expect(
+            barButtons.allSatisfy { $0.frame.minX >= -0.5 && $0.frame.maxX <= bar.bounds.width + 0.5 },
+            "最小尺寸下计时栏按钮都在栏内"
+        )
+        expect(
+            zip(barButtons, barButtons.dropFirst()).allSatisfy { $0.frame.maxX <= $1.frame.minX + 0.5 },
+            "最小尺寸下计时栏按钮互不重叠"
+        )
+        expect(
+            (rootView.weeklyView?.debugScrollView.frame.height ?? 0) >= 60,
+            "显示计时栏时最小尺寸仍保留滚动区域"
+        )
+        panel.setFrame(originalFrame, display: true)
+        rootView.layoutSubtreeIfNeeded()
+
+        WeeklyTimerDialogs.cancelConfirmationOverride = { _ in true }
+        rootView.debugTimerBar.debugCancelButton.performClick(nil)
+        WeeklyTimerDialogs.cancelConfirmationOverride = nil
+        expect(weeklyStore.occurrence(id: taskB.id)?.timer == nil, "清理最小尺寸自检的计时状态")
+
+        // Save failure keeps the in-memory timing record and exposes retry.
+        expect(weeklyStore.startTimer(id: taskB.id, at: Date()), "可启动保存失败自检计时")
+        rootView.debugRefreshTimerBar(at: Date())
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dataDirectory.path)
+        } catch {
+            expect(false, "无法模拟计时保存失败")
+            return
+        }
+        rootView.debugTimerBar.debugToggleButton.performClick(nil)
+        expect(
+            weeklyStore.occurrence(id: taskB.id)?.timer?.state == .paused,
+            "保存失败时保留内存中的计时状态"
+        )
+        expect(weeklyStore.hasPendingTimerSave && weeklyStore.lastSaveError != nil, "保存失败标记待重试状态")
+        expect(!bar.isHidden && !bar.debugRetryButton.isHidden, "保存失败时全局计时栏提供重试按钮")
+        expect(bar.debugCancelButton.isHidden, "保存失败时优先显示重试而不是取消")
+        expect(bar.statusText.contains("未保存"), "保存失败时计时栏显示未保存状态")
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dataDirectory.path)
+        bar.debugRetryButton.performClick(nil)
+        expect(!weeklyStore.hasPendingTimerSave && weeklyStore.lastSaveError == nil, "恢复写入后可重试保存计时记录")
+        expect(bar.debugRetryButton.isHidden && bar.statusText.contains("已暂停"), "重试成功后恢复普通计时栏显示")
+        WeeklyTimerDialogs.cancelConfirmationOverride = { _ in true }
+        bar.debugCancelButton.performClick(nil)
+        WeeklyTimerDialogs.cancelConfirmationOverride = nil
+        expect(weeklyStore.occurrence(id: taskB.id)?.timer == nil && bar.isHidden, "保存重试自检后清理计时状态")
     }
 
     private func checkEditorSheetsLayout() {

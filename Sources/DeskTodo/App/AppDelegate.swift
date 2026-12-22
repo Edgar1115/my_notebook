@@ -142,6 +142,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         prepareSnapshotStateIfNeeded()
         scheduleSnapshotIfNeeded()
+        DispatchQueue.main.async { [weak self] in
+            self?.presentTimerRecoveryAlertIfNeeded()
+        }
+    }
+
+    private func presentTimerRecoveryAlertIfNeeded() {
+        guard let notice = weeklyStore.timerRecoveryNotice else { return }
+        let confirmed = WeeklyTimerFormat.durationText(seconds: notice.confirmedSeconds)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "发现未正常结束的任务计时"
+        alert.informativeText = "任务「\(notice.title)」上次没有正常暂停就退出了。离线期间无法确认的时间不会计入实际有效执行时长，已按之前确认的进度（\(confirmed)）暂停。确认后可手动继续、完成或取消计时。"
+        alert.addButton(withTitle: "知道了")
+        _ = alert.runModal()
+        _ = weeklyStore.confirmTimerRecovery()
+        rootView.reloadAll()
     }
 
     private func runSelfTest() {
@@ -173,6 +189,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Saving the timer as paused before a normal quit means the next
+        // launch restores it paused and waits for an explicit user resume.
+        _ = weeklyStore?.pauseActiveTimerForLifecycle(at: Date())
         if !options.snapshotOnly {
             saveWindowState()
         }
