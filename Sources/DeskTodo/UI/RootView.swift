@@ -525,6 +525,15 @@ final class RootView: NSView, NSTextFieldDelegate {
     }
 
     func selectTab(_ tab: CardTab) {
+        // Leaving the weekly tab from an embedded review/template/category
+        // subpage must protect a review draft and restore the plan page.
+        if tab != .weekly, activeTab == .weekly, let weekly = weeklyView {
+            guard weekly.prepareToLeaveTab() else { return }
+        }
+        if tab == .weekly, activeTab == .weekly, let weekly = weeklyView, weekly.activePage != .plan {
+            weekly.showPage(.plan)
+            return
+        }
         activeTab = tab
         todoTabButton.isSelected = tab == .todo
         weeklyTabButton.isSelected = tab == .weekly

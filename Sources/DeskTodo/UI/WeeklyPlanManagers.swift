@@ -121,6 +121,9 @@ final class TemplateRowView: NSView {
     @objc private func editPressed() { onEdit?(template.id) }
     @objc private func deletePressed() { onDelete?(template.id) }
 
+    var debugEditButton: NSButton { editButton }
+    var debugDeleteButton: NSButton { deleteButton }
+
     override func draw(_ dirtyRect: NSRect) {
         let titleStyle = NSMutableParagraphStyle()
         titleStyle.lineBreakMode = .byWordWrapping
@@ -230,160 +233,156 @@ final class TemplateListDocumentView: NSView {
     }
 }
 
-final class TemplateManagerSheet: NSObject {
+final class TemplateManagerView: NSView {
     private let store: WeeklyPlanStore
-    private var width: CGFloat { PlanSheet.preferredWidth(430) }
-    private let panel = PlanSheetWindow(contentSize: NSSize(width: 430, height: 480))
-    private let form = SheetFormView()
+    var onNew: (() -> Void)?
+    var onEdit: ((UUID) -> Void)?
+    var onRequestLayout: (() -> Void)?
 
     private let headingLabel = SheetStyle.heading("周期任务")
     private let subtitleLabel = SheetStyle.wrappingLabel(
         "每周按模板自动生成。修改模板只影响之后生成的周和未来未完成任务；本周计划、已归档历史和已完成记录保持不变。",
         color: Palette.inkSecondary
     )
-    private let scrollView = TodoScrollView()
+    private let errorLabel = SheetStyle.wrappingLabel("", color: Palette.danger)
     private let listView = TemplateListDocumentView()
     private let newButton = PillButton(title: "新建周期任务", prominent: true)
-    private let doneButton = PillButton(title: "完成")
     private let padding = PlanSheet.horizontalPadding
-    private var result: TemplateManagerAction = .done
-    private var scrollHeight: CGFloat { Typography.spacing(300) }
+    private var isDeleting = false
+    private(set) var contentHeight: CGFloat = 0
 
-    private init(store: WeeklyPlanStore) {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    init(store: WeeklyPlanStore) {
         self.store = store
-        super.init()
+        super.init(frame: .zero)
+        configure()
     }
 
-    static func present(store: WeeklyPlanStore, parentWindow: NSWindow?) -> TemplateManagerAction {
-        let sheet = TemplateManagerSheet(store: store)
-        return sheet.run(parentWindow: parentWindow)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
-    private func run(parentWindow: NSWindow?) -> TemplateManagerAction {
-        prepareUI()
-        PlanSheet.present(panel, parentWindow: parentWindow, focus: nil)
-        return result
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.paper.setFill()
+        bounds.fill()
     }
 
-    static func debugMakePanel(store: WeeklyPlanStore) -> PlanSheetWindow {
-        let sheet = TemplateManagerSheet(store: store)
-        sheet.prepareUI()
-        return sheet.panel
+    override func layout() {
+        super.layout()
+        guard bounds.width > 1 else { return }
+        _ = updateLayout(width: bounds.width)
     }
 
-    private func prepareUI() {
-        form.addSubview(headingLabel)
-        form.addSubview(subtitleLabel)
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
-        scrollView.horizontalScrollElasticity = .none
-        scrollView.contentView.drawsBackground = false
-        scrollView.documentView = listView
-        form.addSubview(scrollView)
-
+    private func configure() {
+        appearance = NSAppearance(named: .aqua)
+        [headingLabel, subtitleLabel, errorLabel, listView, newButton].forEach { addSubview($0) }
         newButton.target = self
         newButton.action = #selector(newPressed)
-        form.addSubview(newButton)
-        doneButton.target = self
-        doneButton.action = #selector(donePressed)
-        doneButton.keyEquivalent = "\u{1b}"
-        form.addSubview(doneButton)
+        newButton.toolTip = "新建周期任务模板"
+        listView.onEdit = { [weak self] id in self?.onEdit?(id) }
+        listView.onDelete = { [weak self] id in self?.deleteTemplate(id: id) }
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("周期任务管理")
+    }
 
-        listView.onEdit = { [weak self] id in
-            self?.result = .editTemplate(id)
-            guard let self else { return }
-            PlanSheet.finish(self.panel)
-        }
-        listView.onDelete = { [weak self] id in
-            guard let self else { return }
-            let deleted = self.store.deleteTemplate(id: id)
-            if !deleted, let error = self.store.lastSaveError {
-                fputs("Desk Todo: \(error)\n", stderr)
-                NSSound.beep()
-            }
-            self.reloadList()
-        }
+    @objc private func newPressed() { onNew?() }
 
-        panel.contentView = form
-        panel.onCancel = { [weak self] in
-            guard let self else { return }
-            self.result = .done
-            PlanSheet.finish(self.panel, code: .cancel)
+    private func deleteTemplate(id: UUID) {
+        isDeleting = true
+        let deleted = store.deleteTemplate(id: id)
+        isDeleting = false
+        if !deleted {
+            let message = store.lastSaveError ?? "无法删除周期模板"
+            errorLabel.stringValue = message
+            errorLabel.textColor = Palette.danger
+            errorLabel.toolTip = message
+            NSSound.beep()
+        } else {
+            errorLabel.stringValue = ""
+            errorLabel.textColor = Palette.danger
+            errorLabel.toolTip = nil
         }
+        requestLayout()
+    }
 
-        let innerWidth = width - padding * 2
+    /// Re-reads templates through the next layout pass. External store
+    /// changes never leave a stale row while the page is visible.
+    func storeDidChangeExternally() {
+        guard !isDeleting else { return }
+        needsLayout = true
+    }
+
+    private func requestLayout() {
+        needsLayout = true
+        if let onRequestLayout {
+            onRequestLayout()
+        } else if bounds.width > 1 {
+            _ = updateLayout(width: bounds.width)
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    /// Lays out the expanded template list directly in the shared weekly
+    /// scroll document (no nested page scroll view) and returns its height.
+    @discardableResult
+    func updateLayout(width: CGFloat) -> CGFloat {
+        let sheetWidth = max(120, width)
+        let innerWidth = max(80, sheetWidth - padding * 2)
         headingLabel.font = Typography.sheetTitle
         subtitleLabel.font = Typography.sheetHint
-        subtitleLabel.isHidden = false
+        errorLabel.font = Typography.sheetHint
+
         let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(Typography.sheetTitle)) + 2)
-        let subtitleH = SheetStyle.wrappedHeight(subtitleLabel.stringValue, font: Typography.sheetHint, width: innerWidth)
-        let headingTop = Typography.spacing(20)
+        let subtitleH = SheetStyle.wrappedHeight(subtitleLabel.stringValue, font: Typography.sheetHint, width: max(40, innerWidth - Typography.spacing(6)))
+        let headingTop = Typography.spacing(18)
         let subtitleTop = headingTop + headingHeight + Typography.spacing(4)
-        let scrollTop = subtitleTop + subtitleH + 2 + Typography.spacing(12)
-        let buttonHeight = max(
-            SheetStyle.buttonHeight,
-            newButton.intrinsicContentSize.height,
-            doneButton.intrinsicContentSize.height
-        )
-        let maxPanelHeight = max(320, (NSScreen.main?.visibleFrame.height ?? 900) - Typography.spacing(32))
-        let reserved = scrollTop + Typography.spacing(12) + buttonHeight + Typography.spacing(20)
-        let effectiveScrollHeight = max(100, min(scrollHeight, maxPanelHeight - reserved))
-        let buttonsTop = scrollTop + effectiveScrollHeight + Typography.spacing(12)
-        let totalHeight = buttonsTop + buttonHeight + Typography.spacing(20)
+        var y = subtitleTop + subtitleH + 2 + Typography.spacing(12)
 
         headingLabel.frame = NSRect(x: padding, y: headingTop, width: innerWidth, height: headingHeight)
         subtitleLabel.frame = NSRect(x: padding, y: subtitleTop, width: innerWidth, height: subtitleH + 2)
-        scrollView.frame = NSRect(x: padding, y: scrollTop, width: innerWidth, height: effectiveScrollHeight)
-        let newWidth = max(Typography.spacing(112), newButton.intrinsicContentSize.width)
-        let doneWidth = max(Typography.spacing(68), doneButton.intrinsicContentSize.width)
-        newButton.frame = NSRect(x: padding, y: buttonsTop, width: min(newWidth, innerWidth), height: buttonHeight)
-        doneButton.frame = NSRect(
-            x: padding + innerWidth - doneWidth,
-            y: buttonsTop,
-            width: doneWidth,
-            height: buttonHeight
-        )
 
-        let size = NSSize(width: width, height: totalHeight)
-        panel.setContentSize(size)
-        form.frame = NSRect(origin: .zero, size: size)
-        reloadList()
-    }
-
-    private func reloadList() {
-        let listWidth = max(80, scrollView.contentSize.width)
-        let listHeight = listView.reload(
-            templates: store.templates,
-            store: store,
-            width: listWidth
-        )
-        listView.frame = NSRect(
-            x: 0,
-            y: 0,
-            width: listWidth,
-            height: max(listHeight, scrollView.contentSize.height)
-        )
+        let listHeight = listView.reload(templates: store.templates, store: store, width: innerWidth)
+        listView.frame = NSRect(x: padding, y: y, width: innerWidth, height: max(60, listHeight))
         listView.needsDisplay = true
-    }
+        y += max(60, listHeight)
 
-    @objc private func newPressed() {
-        result = .newTemplate
-        PlanSheet.finish(panel)
-    }
+        let errorText = errorLabel.stringValue
+        errorLabel.isHidden = errorText.isEmpty
+        if errorText.isEmpty {
+            errorLabel.frame = .zero
+        } else {
+            let errorH = SheetStyle.wrappedHeight(errorText, font: Typography.sheetHint, width: max(40, innerWidth - Typography.spacing(6))) + 2
+            y += Typography.spacing(6)
+            errorLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: errorH + 1)
+            y += errorH + 1
+        }
 
-    @objc private func donePressed() {
-        result = .done
-        PlanSheet.finish(panel)
+        y += Typography.spacing(12)
+        let buttonHeight = max(SheetStyle.buttonHeight, newButton.intrinsicContentSize.height)
+        let newWidth = min(innerWidth, max(Typography.spacing(112), newButton.intrinsicContentSize.width))
+        newButton.frame = NSRect(x: padding, y: y, width: newWidth, height: buttonHeight)
+        y += buttonHeight + Typography.spacing(18)
+
+        contentHeight = max(y, Typography.spacing(240))
+        return contentHeight
     }
 
     // MARK: Debug hooks
 
-    var debugPanel: PlanSheetWindow { panel }
+    static func debugMakeView(store: WeeklyPlanStore) -> TemplateManagerView {
+        let view = TemplateManagerView(store: store)
+        view.frame = NSRect(x: 0, y: 0, width: 480, height: 620)
+        view.layoutSubtreeIfNeeded()
+        return view
+    }
+
     var debugListView: TemplateListDocumentView { listView }
     var debugNewButton: NSButton { newButton }
+    var debugErrorLabel: NSTextField { errorLabel }
 }
 
 // MARK: - Category manager
@@ -422,6 +421,7 @@ final class CategoryRowView: NSView {
         nameField.font = Typography.editorField
         addSubview(nameField)
 
+        colorWell.appearance = NSAppearance(named: .aqua)
         colorWell.color = NSColor(hex: colorHex) ?? Palette.accent
         colorWell.colorWellStyle = .minimal
         colorWell.toolTip = "点击选择分类颜色"
@@ -439,7 +439,9 @@ final class CategoryRowView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    var name: String { nameField.stringValue }
+    var name: String {
+        (nameField.currentEditor() as? NSTextView)?.string ?? nameField.stringValue
+    }
     var colorHex: String { colorWell.color.hexString ?? "#6B7280" }
 
     override func layout() {
@@ -566,199 +568,239 @@ final class CategoryListDocumentView: NSView {
     var debugRows: [CategoryRowView] { rowViews }
 }
 
-final class CategoryManagerSheet: NSObject {
+final class CategoryManagerView: NSView {
     private let store: WeeklyPlanStore
-    private var width: CGFloat { PlanSheet.preferredWidth(430) }
-    private let panel = PlanSheetWindow(contentSize: NSSize(width: 430, height: 460))
-    private let form = SheetFormView()
+    var onRequestLayout: (() -> Void)?
 
     private let headingLabel = SheetStyle.heading("任务分类")
     private let subtitleLabel = SheetStyle.wrappingLabel(
         "名称和颜色都可以改。正在被周期任务或历史记录使用的分类不能删除。",
         color: Palette.inkSecondary
     )
-    private let scrollView = TodoScrollView()
     private let listView = CategoryListDocumentView()
     private let addButton = PillButton(title: "添加分类")
-    private let cancelButton = PillButton(title: "取消")
     private let saveButton = PillButton(title: "保存", prominent: true)
-    private let errorLabel = SheetStyle.wrappingLabel("", color: Palette.danger)
+    private let errorLabel = SheetStyle.wrappingLabel("", color: Palette.inkTertiary)
     private let padding: CGFloat = PlanSheet.horizontalPadding
-    private var scrollHeight: CGFloat { Typography.spacing(240) }
     private var removedIds: Set<UUID> = []
-    private var didSave = false
+    private var isApplyingSave = false
+    private(set) var contentHeight: CGFloat = 0
 
-    private init(store: WeeklyPlanStore) {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    init(store: WeeklyPlanStore) {
         self.store = store
-        super.init()
+        super.init(frame: .zero)
+        configure()
+        reloadFromStore(clearFeedback: true)
     }
 
-    static func present(store: WeeklyPlanStore, parentWindow: NSWindow?) {
-        let sheet = CategoryManagerSheet(store: store)
-        sheet.run(parentWindow: parentWindow)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
-    private func run(parentWindow: NSWindow?) {
-        prepareUI()
-        PlanSheet.present(panel, parentWindow: parentWindow, focus: nil)
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.paper.setFill()
+        bounds.fill()
     }
 
-    static func debugMakePanel(store: WeeklyPlanStore) -> PlanSheetWindow {
-        let sheet = CategoryManagerSheet(store: store)
-        sheet.prepareUI()
-        return sheet.panel
+    override func layout() {
+        super.layout()
+        guard bounds.width > 1 else { return }
+        _ = updateLayout(width: bounds.width)
     }
 
-    private func prepareUI() {
-        [headingLabel, subtitleLabel].forEach { form.addSubview($0) }
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
-        scrollView.horizontalScrollElasticity = .none
-        scrollView.contentView.drawsBackground = false
-        scrollView.documentView = listView
-        form.addSubview(scrollView)
-
+    private func configure() {
+        appearance = NSAppearance(named: .aqua)
+        [headingLabel, subtitleLabel, listView, addButton, saveButton, errorLabel].forEach { addSubview($0) }
         addButton.target = self
         addButton.action = #selector(addPressed)
-        form.addSubview(addButton)
-        cancelButton.target = self
-        cancelButton.action = #selector(cancelPressed)
-        cancelButton.keyEquivalent = "\u{1b}"
-        form.addSubview(cancelButton)
+        addButton.toolTip = "添加一个待保存的新分类"
         saveButton.target = self
         saveButton.action = #selector(savePressed)
-        saveButton.keyEquivalent = "\r"
-        form.addSubview(saveButton)
-        form.addSubview(errorLabel)
-
-        listView.onDelete = { [weak self] row in
-            self?.deleteRow(row)
-        }
-        panel.contentView = form
-        panel.onCancel = { [weak self] in self?.cancelPressed() }
-
-        layoutContent(keepTop: false)
-        reloadList()
+        saveButton.toolTip = "保存分类名称与颜色修改"
+        errorLabel.stringValue = ""
+        errorLabel.textColor = Palette.inkTertiary
+        listView.onDelete = { [weak self] row in self?.deleteRow(row) }
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("任务分类管理")
     }
 
-    private func layoutContent(keepTop: Bool) {
-        let sheetWidth = self.width
-        let innerWidth = sheetWidth - padding * 2
+    /// Rebuilds the editable rows from persisted categories. Used after a
+    /// successful save and when entering/updating a clean page.
+    func reloadFromStore(clearFeedback: Bool = true) {
+        removedIds.removeAll()
+        let width = max(80, bounds.width - padding * 2)
+        _ = listView.reload(categories: store.categories, store: store, width: width)
+        if clearFeedback {
+            errorLabel.stringValue = ""
+            errorLabel.textColor = Palette.inkTertiary
+        }
+        needsLayout = true
+    }
+
+    /// Called when the categories subpage is entered. Unsaved drafts stay in
+    /// place when switching away and back; a clean page re-reads the store.
+    func prepareForDisplay() {
+        if !hasUnsavedChanges() {
+            reloadFromStore(clearFeedback: false)
+        } else {
+            needsLayout = true
+        }
+    }
+
+    /// Called by the parent after external store mutations (timers, reviews,
+    /// template edits). Never clobbers an unsaved category draft.
+    func storeDidChangeExternally() {
+        guard !isApplyingSave else { return }
+        if !hasUnsavedChanges() {
+            reloadFromStore(clearFeedback: false)
+        }
+        needsLayout = true
+    }
+
+    func hasUnsavedChanges() -> Bool {
+        if !removedIds.isEmpty { return true }
+        let rows = listView.rowViews
+        guard rows.count == store.categories.count else { return true }
+        for (index, row) in rows.enumerated() {
+            guard let id = row.categoryId,
+                  store.categories.indices.contains(index) else { return true }
+            let existing = store.categories[index]
+            if existing.id != id { return true }
+            if WeeklyPlanValidation.categoryName(row.name) != existing.name { return true }
+            guard let hex = ColorHex.normalize(row.colorHex) else { return true }
+            let existingHex = ColorHex.normalize(existing.colorHex) ?? existing.colorHex
+            if hex != existingHex { return true }
+        }
+        return false
+    }
+
+    private func requestLayout() {
+        needsLayout = true
+        if let onRequestLayout {
+            onRequestLayout()
+        } else if bounds.width > 1 {
+            _ = updateLayout(width: bounds.width)
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    /// Lays out the expanded editable category rows directly in the shared
+    /// weekly scroll document and returns the required content height.
+    @discardableResult
+    func updateLayout(width: CGFloat) -> CGFloat {
+        let sheetWidth = max(120, width)
+        let innerWidth = max(80, sheetWidth - padding * 2)
         headingLabel.font = Typography.sheetTitle
         subtitleLabel.font = Typography.sheetHint
         errorLabel.font = Typography.sheetHint
+
         let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(Typography.sheetTitle)) + 2)
-        let subtitleH = SheetStyle.wrappedHeight(subtitleLabel.stringValue, font: Typography.sheetHint, width: innerWidth)
-        let headingTop = Typography.spacing(20)
+        let subtitleH = SheetStyle.wrappedHeight(subtitleLabel.stringValue, font: Typography.sheetHint, width: max(40, innerWidth - Typography.spacing(6)))
+        let headingTop = Typography.spacing(18)
         let subtitleTop = headingTop + headingHeight + Typography.spacing(4)
-        let scrollTop = subtitleTop + subtitleH + 2 + Typography.spacing(12)
-        let errorText = errorLabel.stringValue
-        let errorHeight = max(
-            SheetStyle.hintLineHeight,
-            errorText.isEmpty ? 0 : SheetStyle.wrappedHeight(errorText, font: Typography.sheetHint, width: innerWidth) + 2
-        )
-        let buttonHeight = max(
-            SheetStyle.buttonHeight,
-            addButton.intrinsicContentSize.height,
-            saveButton.intrinsicContentSize.height,
-            cancelButton.intrinsicContentSize.height
-        )
-        let maxPanelHeight = max(320, (NSScreen.main?.visibleFrame.height ?? 900) - Typography.spacing(32))
-        let fixedBelowScroll = Typography.spacing(6) + errorHeight + Typography.spacing(8) + buttonHeight + Typography.spacing(20)
-        let effectiveScrollHeight = max(100, min(scrollHeight, maxPanelHeight - scrollTop - fixedBelowScroll))
-        let errorTop = scrollTop + effectiveScrollHeight + Typography.spacing(6)
-        let buttonsTop = errorTop + errorHeight + Typography.spacing(8)
-        let totalHeight = buttonsTop + buttonHeight + Typography.spacing(20)
+        var y = subtitleTop + subtitleH + 2 + Typography.spacing(12)
 
         headingLabel.frame = NSRect(x: padding, y: headingTop, width: innerWidth, height: headingHeight)
         subtitleLabel.frame = NSRect(x: padding, y: subtitleTop, width: innerWidth, height: subtitleH + 2)
-        scrollView.frame = NSRect(x: padding, y: scrollTop, width: innerWidth, height: effectiveScrollHeight)
-        errorLabel.frame = NSRect(x: padding, y: errorTop, width: innerWidth, height: errorHeight)
-        let addWidth = min(innerWidth, max(Typography.spacing(88), addButton.intrinsicContentSize.width))
-        let saveWidth = max(Typography.spacing(84), saveButton.intrinsicContentSize.width)
-        let cancelWidth = max(Typography.spacing(68), cancelButton.intrinsicContentSize.width)
-        addButton.frame = NSRect(x: padding, y: buttonsTop, width: addWidth, height: buttonHeight)
-        saveButton.frame = NSRect(x: padding + innerWidth - saveWidth, y: buttonsTop, width: saveWidth, height: buttonHeight)
-        cancelButton.frame = NSRect(
-            x: saveButton.frame.minX - Typography.spacing(8) - cancelWidth,
-            y: buttonsTop,
-            width: cancelWidth,
-            height: buttonHeight
-        )
 
-        let size = NSSize(width: sheetWidth, height: totalHeight)
-        if keepTop {
-            PlanSheet.resizeKeepingTop(panel, contentSize: size)
+        let listTop = y
+        let listHeight = max(
+            Typography.spacing(60),
+            4 + CGFloat(listView.rowViews.count) * CategoryRowView.rowHeight
+        )
+        listView.frame = NSRect(x: padding, y: listTop, width: innerWidth, height: listHeight)
+        listView.needsLayout = true
+        listView.layoutSubtreeIfNeeded()
+        y += listHeight
+
+        let feedbackText = errorLabel.stringValue
+        errorLabel.isHidden = feedbackText.isEmpty
+        if feedbackText.isEmpty {
+            errorLabel.frame = .zero
         } else {
-            panel.setContentSize(size)
+            let feedbackH = SheetStyle.wrappedHeight(feedbackText, font: Typography.sheetHint, width: max(40, innerWidth - Typography.spacing(6))) + 2
+            y += Typography.spacing(6)
+            errorLabel.frame = NSRect(x: padding, y: y, width: innerWidth, height: feedbackH + 1)
+            y += feedbackH + 1
         }
-        form.frame = NSRect(origin: .zero, size: size)
-    }
 
-    private func reloadList() {
-        let listWidth = max(80, scrollView.contentSize.width)
-        let listHeight = listView.reload(categories: store.categories, store: store, width: listWidth)
-        listView.frame = NSRect(
-            x: 0,
-            y: 0,
-            width: listWidth,
-            height: max(listHeight, scrollView.contentSize.height)
-        )
-        listView.needsDisplay = true
-    }
+        y += Typography.spacing(8)
+        let addSize = addButton.intrinsicContentSize
+        let saveSize = saveButton.intrinsicContentSize
+        let buttonHeight = max(SheetStyle.buttonHeight, addSize.height, saveSize.height)
+        let addWidth = min(innerWidth, max(Typography.spacing(88), addSize.width))
+        let saveWidth = min(innerWidth, max(Typography.spacing(84), saveSize.width))
+        if addWidth + Typography.spacing(8) + saveWidth <= innerWidth {
+            addButton.frame = NSRect(x: padding, y: y, width: addWidth, height: buttonHeight)
+            saveButton.frame = NSRect(
+                x: padding + innerWidth - saveWidth,
+                y: y,
+                width: saveWidth,
+                height: buttonHeight
+            )
+            y += buttonHeight + Typography.spacing(18)
+        } else {
+            addButton.frame = NSRect(x: padding, y: y, width: addWidth, height: buttonHeight)
+            y += buttonHeight + Typography.spacing(4)
+            saveButton.frame = NSRect(
+                x: padding + innerWidth - saveWidth,
+                y: y,
+                width: saveWidth,
+                height: buttonHeight
+            )
+            y += buttonHeight + Typography.spacing(18)
+        }
 
-    private func updateListFrame() {
-        let listWidth = max(80, scrollView.contentSize.width)
-        listView.frame = NSRect(
-            x: 0,
-            y: 0,
-            width: listWidth,
-            height: max(4 + CGFloat(listView.rowViews.count) * CategoryRowView.rowHeight, scrollView.contentSize.height)
-        )
+        contentHeight = max(y, Typography.spacing(240))
+        return contentHeight
     }
 
     @objc private func addPressed() {
         let palette = TaskCategory.fallbackColors
         let color = palette[(store.categories.count + listView.rowViews.count) % palette.count]
-        let row = listView.appendDraft(name: "", colorHex: color, width: scrollView.contentSize.width)
-        listView.frame = NSRect(
-            x: 0,
-            y: 0,
-            width: max(80, scrollView.contentSize.width),
-            height: max(4 + CGFloat(listView.rowViews.count) * CategoryRowView.rowHeight, scrollView.contentSize.height)
-        )
+        let width = max(80, bounds.width - padding * 2)
+        let row = listView.appendDraft(name: "", colorHex: color, width: width)
+        errorLabel.stringValue = ""
+        errorLabel.textColor = Palette.inkTertiary
         row.needsLayout = true
         row.layoutSubtreeIfNeeded()
-        panel.makeFirstResponder(row.nameField)
-        scrollView.contentView.scrollToVisible(row.frame.insetBy(dx: 0, dy: -8))
-        errorLabel.stringValue = ""
+        requestLayout()
+        window?.makeFirstResponder(row.nameField)
+        row.scrollToVisible(row.bounds.insetBy(dx: 0, dy: -Typography.spacing(8)))
     }
 
     private func deleteRow(_ row: CategoryRowView) {
         if let id = row.categoryId {
             guard !store.isCategoryInUse(id: id), store.categories.count > 1 else {
-                errorLabel.stringValue = "这个分类正在使用中，不能删除。"
-                NSSound.beep()
+                showError("这个分类正在使用中，不能删除。")
                 return
             }
             removedIds.insert(id)
         }
         listView.removeRow(row)
-        updateListFrame()
         errorLabel.stringValue = ""
-    }
-
-    @objc private func cancelPressed() {
-        PlanSheet.finish(panel, code: .cancel)
+        errorLabel.textColor = Palette.inkTertiary
+        requestLayout()
     }
 
     private func showError(_ message: String) {
         errorLabel.stringValue = message
-        layoutContent(keepTop: true)
+        errorLabel.textColor = Palette.danger
+        errorLabel.toolTip = message
         NSSound.beep()
+        requestLayout()
+    }
+
+    private func showSuccess(_ message: String) {
+        errorLabel.stringValue = message
+        errorLabel.textColor = Palette.accent
+        errorLabel.toolTip = nil
+        requestLayout()
     }
 
     @objc private func savePressed() {
@@ -787,42 +829,48 @@ final class CategoryManagerSheet: NSObject {
             return
         }
 
-        // Validate updates before applying anything.
-        for entry in planned {
-            guard let id = entry.row.categoryId else { continue }
-            guard let existing = store.category(id: id) else { continue }
-            if existing.name != entry.name || existing.colorHex != entry.colorHex {
-                _ = existing
-            }
-        }
-
+        var failure: String?
+        isApplyingSave = true
         for entry in planned {
             if let id = entry.row.categoryId {
                 guard let existing = store.category(id: id) else { continue }
                 if existing.name != entry.name || existing.colorHex != entry.colorHex {
-                    guard store.updateCategory(id: id, name: entry.name, colorHex: entry.colorHex) else {
-                        showError(store.lastSaveError ?? "无法保存分类「\(entry.name)」")
-                        return
+                    if !store.updateCategory(id: id, name: entry.name, colorHex: entry.colorHex) {
+                        failure = store.lastSaveError ?? "无法保存分类「\(entry.name)」"
+                        break
                     }
                 }
             } else if store.addCategory(name: entry.name, colorHex: entry.colorHex) == nil {
-                showError(store.lastSaveError ?? "无法添加分类「\(entry.name)」")
-                return
+                failure = store.lastSaveError ?? "无法添加分类「\(entry.name)」"
+                break
             }
         }
-        for id in removedIds {
-            if !store.deleteCategory(id: id) {
-                showError(store.lastSaveError ?? "无法删除分类（可能正在使用）")
-                return
+        if failure == nil {
+            for id in removedIds {
+                if !store.deleteCategory(id: id) {
+                    failure = store.lastSaveError ?? "无法删除分类（可能正在使用）"
+                    break
+                }
             }
         }
-        didSave = true
-        PlanSheet.finish(panel)
+        isApplyingSave = false
+        if let failure {
+            showError(failure)
+            return
+        }
+        reloadFromStore(clearFeedback: true)
+        showSuccess("已保存")
     }
 
     // MARK: Debug hooks
 
-    var debugPanel: PlanSheetWindow { panel }
+    static func debugMakeView(store: WeeklyPlanStore) -> CategoryManagerView {
+        let view = CategoryManagerView(store: store)
+        view.frame = NSRect(x: 0, y: 0, width: 480, height: 620)
+        view.layoutSubtreeIfNeeded()
+        return view
+    }
+
     var debugListView: CategoryListDocumentView { listView }
     var debugAddButton: NSButton { addButton }
     var debugSaveButton: NSButton { saveButton }

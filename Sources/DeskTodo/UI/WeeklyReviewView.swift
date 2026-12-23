@@ -115,12 +115,13 @@ final class ReviewTextView: NSView {
     }
 }
 
-// MARK: - Weekly review sheet
+// MARK: - Weekly review view
 
-/// Weekly review and next-week goals, with week navigation and a history list
-/// of weeks that have tasks or notes. Returns the week to open when the user
-/// asks to jump from the review back to the plan.
-final class WeeklyReviewSheet: NSObject {
+/// Embedded weekly review + next-week goals page. It lives inside the weekly
+/// page's shared scroll area (no NSPanel/NSWindow), keeps the week navigation,
+/// history picker, save status and failure/discard protections of the old
+/// review sheet, and reports its required height so the outer card scrolls.
+final class WeeklyReviewView: NSView {
     enum FailedSaveDecision {
         case retry
         case discard
@@ -135,11 +136,12 @@ final class WeeklyReviewSheet: NSObject {
 
     private let store: WeeklyPlanStore
     private let calendar: Calendar
-    private var width: CGFloat { PlanSheet.preferredWidth(440) }
-    private let panel = PlanSheetWindow(contentSize: NSSize(width: 440, height: 510))
-    private let form = SheetFormView()
-    private let scrollView = TodoScrollView()
-    private var isPrepared = false
+    /// Called after the user confirms "打开这周计划" (the draft has already
+    /// been saved or explicitly discarded). The parent switches to the plan
+    /// page and jumps to the returned week.
+    var onOpenPlan: ((LocalDate) -> Void)?
+    /// Called when status/error text or week data changes the page height.
+    var onRequestLayout: (() -> Void)?
 
     private let headingLabel = SheetStyle.heading("周复盘")
     private let prevButton = PillButton(title: "上一周")
@@ -157,54 +159,57 @@ final class WeeklyReviewSheet: NSObject {
     private let goalsTextView = ReviewTextView()
     private let statusLabel = SheetStyle.wrappingLabel("", font: Typography.sheetHint, color: Palette.inkTertiary)
     private let openPlanButton = PillButton(title: "打开这周计划")
-    private let closeButton = PillButton(title: "关闭")
     private let saveButton = PillButton(title: "保存", prominent: true)
     private var padding: CGFloat { PlanSheet.horizontalPadding }
 
-    private var currentWeekStart: LocalDate
+    private(set) var currentWeekStart: LocalDate
     private var historyWeeks: [LocalDate] = []
-    private var resultWeek: LocalDate?
-    private var didFinish = false
+    private var isApplyingSave = false
+    private var loadedReviewText = ""
+    private var loadedGoalsText = ""
+    private(set) var contentHeight: CGFloat = 0
     /// Test hook replacing the blocking confirmation alert.
     var debugFailedSaveDecision: ((String) -> FailedSaveDecision)?
 
-    private init(store: WeeklyPlanStore, weekStart: LocalDate) {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    init(store: WeeklyPlanStore, weekStart: LocalDate) {
         self.store = store
         self.calendar = store.calendar
         self.currentWeekStart = LocalDate.weekStart(for: weekStart, calendar: store.calendar)
-        super.init()
+        super.init(frame: .zero)
+        configure()
+        loadWeekData(currentWeekStart)
     }
 
-    static func present(store: WeeklyPlanStore, weekStart: LocalDate, parentWindow: NSWindow?) -> LocalDate? {
-        let sheet = WeeklyReviewSheet(store: store, weekStart: weekStart)
-        return sheet.run(parentWindow: parentWindow)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
-    private func run(parentWindow: NSWindow?) -> LocalDate? {
-        prepareUI()
-        PlanSheet.present(panel, parentWindow: parentWindow, focus: nil)
-        return resultWeek
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.paper.setFill()
+        bounds.fill()
     }
 
-    static func debugMakePanel(store: WeeklyPlanStore, weekStart: LocalDate) -> PlanSheetWindow {
-        let sheet = WeeklyReviewSheet(store: store, weekStart: weekStart)
-        sheet.prepareUI()
-        return sheet.panel
+    override func layout() {
+        super.layout()
+        guard bounds.width > 1 else { return }
+        _ = updateLayout(width: bounds.width)
     }
 
-    static func debugMakeSheet(store: WeeklyPlanStore, weekStart: LocalDate) -> WeeklyReviewSheet {
-        let sheet = WeeklyReviewSheet(store: store, weekStart: weekStart)
-        sheet.prepareUI()
-        return sheet
-    }
-
-    private func prepareUI() {
+    private func configure() {
+        // The card keeps its fixed light paper identity; embedded native
+        // controls (text fields, popup, color wells) must match that palette.
+        appearance = NSAppearance(named: .aqua)
         let views: [NSView] = [
             headingLabel, prevButton, nextButton, todayButton, weekLabel, historyLabel, historyPopup,
             statsLabel, reviewLabel, reviewHint, reviewTextView, goalsLabel, goalsHint, goalsTextView,
-            statusLabel, openPlanButton, closeButton, saveButton
+            statusLabel, openPlanButton, saveButton
         ]
-        views.forEach { form.addSubview($0) }
+        views.forEach { addSubview($0) }
 
         prevButton.target = self
         prevButton.action = #selector(prevPressed)
@@ -222,82 +227,116 @@ final class WeeklyReviewSheet: NSObject {
 
         openPlanButton.target = self
         openPlanButton.action = #selector(openPlanPressed)
-        openPlanButton.toolTip = "回到周计划并查看这一周"
-        closeButton.target = self
-        closeButton.action = #selector(closePressed)
-        closeButton.keyEquivalent = "\u{1b}"
+        openPlanButton.toolTip = "回到计划页并查看这一周"
         saveButton.target = self
         saveButton.action = #selector(savePressed)
         saveButton.keyEquivalent = "\r"
 
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
-        scrollView.horizontalScrollElasticity = .none
-        scrollView.verticalScrollElasticity = .automatic
-        // The sheet content draws its own paper edge to edge; automatic
-        // titlebar safe-area insets would shift the form down and clip the
-        // bottom action row (the save button).
-        scrollView.automaticallyAdjustsContentInsets = false
-        scrollView.contentInsets = NSEdgeInsetsZero
-        scrollView.documentView = form
-        panel.contentView = scrollView
-        panel.onCancel = { [weak self] in self?.closePressed() }
-
-        loadWeekData(currentWeekStart)
-        layoutContent(keepTop: false)
-        isPrepared = true
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("周复盘")
     }
 
-    private func layoutContent(keepTop: Bool) {
-        let sheetWidth = self.width
+    // MARK: Layout
+
+    /// Lays out the page for `width` inside the shared outer scroll area and
+    /// returns the required content height. The parent gives this view (or
+    /// its document wrapper) at least the viewport height.
+    @discardableResult
+    func updateLayout(width: CGFloat) -> CGFloat {
+        let sheetWidth = max(120, width)
         let sheetPadding = padding
-        let innerWidth = sheetWidth - sheetPadding * 2
+        let innerWidth = max(60, sheetWidth - sheetPadding * 2)
         let lineGap = Typography.spacing(4)
 
         headingLabel.font = Typography.sheetTitle
         let headingHeight = max(Typography.spacing(22), ceil(Typography.lineHeight(Typography.sheetTitle)) + 2)
-        var y = Typography.spacing(20)
+        var y = Typography.spacing(18)
         headingLabel.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: headingHeight)
         y += headingHeight + Typography.spacing(4)
 
-        // Week navigation row: buttons and range share a row; the range wraps
-        // below if the width is too tight.
+        // Week navigation row: buttons and range share a row; if the range
+        // (or the buttons) no longer fit on a narrow card, wrap onto their
+        // own rows instead of clipping.
         let navFont = Typography.weekRange
         weekLabel.font = navFont
         let prevSize = prevButton.intrinsicContentSize
         let nextSize = nextButton.intrinsicContentSize
         let todaySize = todayButton.intrinsicContentSize
-        let prevW = max(Typography.spacing(54), prevSize.width)
-        let nextW = max(Typography.spacing(54), nextSize.width)
-        let todayW = max(Typography.spacing(50), todaySize.width)
+        let prevW = min(innerWidth, max(Typography.spacing(54), prevSize.width))
+        let nextW = min(innerWidth, max(Typography.spacing(54), nextSize.width))
+        let todayW = min(innerWidth, max(Typography.spacing(50), todaySize.width))
         let navHeight = max(prevSize.height, nextSize.height, todaySize.height, Typography.spacing(26))
-        let weekW = max(60, innerWidth - prevW - nextW - todayW - Typography.spacing(12))
-        let weekH = max(
-            ceil(Typography.lineHeight(navFont)) + 2,
-            SheetStyle.wrappedHeight(weekLabel.stringValue, font: navFont, width: weekW)
-        )
-        let navRowHeight = max(navHeight, weekH)
-        let buttonY = y + (navRowHeight - navHeight) / 2
-        prevButton.frame = NSRect(x: sheetPadding, y: buttonY, width: prevW, height: navHeight)
-        nextButton.frame = NSRect(x: prevButton.frame.maxX + Typography.spacing(4), y: buttonY, width: nextW, height: navHeight)
-        todayButton.frame = NSRect(x: nextButton.frame.maxX + Typography.spacing(4), y: buttonY, width: todayW, height: navHeight)
-        let weekX = todayButton.frame.maxX + Typography.spacing(8)
-        let weekAvailable = max(40, sheetPadding + innerWidth - weekX)
-        let weekHeight = max(
-            ceil(Typography.lineHeight(navFont)) + 2,
-            SheetStyle.wrappedHeight(weekLabel.stringValue, font: navFont, width: weekAvailable)
-        )
-        weekLabel.frame = NSRect(
-            x: weekX,
-            y: y + (navRowHeight - weekHeight) / 2,
-            width: weekAvailable,
-            height: weekHeight + 1
-        )
-        y += navRowHeight + Typography.spacing(8)
+        let buttonGap = Typography.spacing(4)
+        let buttonsWidth = prevW + buttonGap + nextW + buttonGap + todayW
+        let weekRangeLineH = ceil(Typography.lineHeight(navFont)) + 2
+        let naturalRangeWidth = ceil(Draw.textSize(weekLabel.stringValue, font: navFont).width) + Typography.spacing(8)
+
+        if buttonsWidth + Typography.spacing(8) + max(Typography.spacing(70), naturalRangeWidth) <= innerWidth {
+            let weekW = min(naturalRangeWidth, max(60, innerWidth - buttonsWidth - Typography.spacing(8)))
+            let rangeText = weekLabel.stringValue
+            let weekH = rangeText.isEmpty
+                ? weekRangeLineH
+                : max(
+                    weekRangeLineH,
+                    SheetStyle.wrappedHeight(rangeText, font: navFont, width: max(20, weekW - Typography.spacing(2)))
+                )
+            let navRowHeight = max(navHeight, weekH)
+            let buttonY = y + (navRowHeight - navHeight) / 2
+            prevButton.frame = NSRect(x: sheetPadding, y: buttonY, width: prevW, height: navHeight)
+            nextButton.frame = NSRect(
+                x: prevButton.frame.maxX + buttonGap,
+                y: buttonY,
+                width: nextW,
+                height: navHeight
+            )
+            todayButton.frame = NSRect(
+                x: nextButton.frame.maxX + buttonGap,
+                y: buttonY,
+                width: todayW,
+                height: navHeight
+            )
+            let weekX = todayButton.frame.maxX + Typography.spacing(8)
+            let weekAvailable = max(40, sheetPadding + innerWidth - weekX)
+            weekLabel.frame = NSRect(
+                x: weekX,
+                y: y + (navRowHeight - weekH) / 2,
+                width: weekAvailable,
+                height: weekH + 1
+            )
+            y += navRowHeight + Typography.spacing(8)
+        } else {
+            // Place the three navigation buttons first, wrapping them if even
+            // that row is too tight for the current font scale.
+            var buttonX = sheetPadding
+            var buttonY = y
+            var maxButtonY = buttonY
+            for (button, buttonWidth) in [
+                (prevButton, prevW), (nextButton, nextW), (todayButton, todayW)
+            ] {
+                if buttonX > sheetPadding + 0.5 && buttonX + buttonWidth > sheetPadding + innerWidth + 0.5 {
+                    buttonX = sheetPadding
+                    buttonY = maxButtonY + Typography.spacing(4)
+                }
+                button.frame = NSRect(x: buttonX, y: buttonY, width: buttonWidth, height: navHeight)
+                maxButtonY = max(maxButtonY, buttonY + navHeight)
+                buttonX += buttonWidth + buttonGap
+            }
+            y = maxButtonY + Typography.spacing(5)
+            let rangeText = weekLabel.stringValue
+            let weekH = rangeText.isEmpty
+                ? weekRangeLineH
+                : max(
+                    weekRangeLineH,
+                    SheetStyle.wrappedHeight(rangeText, font: navFont, width: max(40, innerWidth - Typography.spacing(6)))
+                )
+            weekLabel.frame = NSRect(
+                x: sheetPadding,
+                y: y,
+                width: innerWidth,
+                height: weekH + 1
+            )
+            y += weekH + 1 + Typography.spacing(8)
+        }
 
         // History picker
         historyLabel.font = Typography.sheetLabel
@@ -306,18 +345,16 @@ final class WeeklyReviewSheet: NSObject {
             ceil(Draw.textSize("历史记录", font: Typography.sheetLabel).width) + Typography.spacing(6)
         )
         let popupHeight = SheetStyle.fieldHeight
+        let historyLabelH = SheetStyle.labelLineHeight
         historyLabel.frame = NSRect(
             x: sheetPadding,
-            y: y + (popupHeight - SheetStyle.labelLineHeight) / 2,
-            width: historyLabelW,
-            height: SheetStyle.labelLineHeight
+            y: y + max(0, (popupHeight - historyLabelH) / 2),
+            width: min(historyLabelW, innerWidth),
+            height: historyLabelH
         )
-        historyPopup.frame = NSRect(
-            x: sheetPadding + historyLabelW + Typography.spacing(6),
-            y: y,
-            width: max(80, innerWidth - historyLabelW - Typography.spacing(6)),
-            height: popupHeight
-        )
+        let popupX = sheetPadding + min(historyLabelW, innerWidth) + Typography.spacing(6)
+        let popupW = max(60, sheetPadding + innerWidth - popupX)
+        historyPopup.frame = NSRect(x: popupX, y: y, width: popupW, height: popupHeight)
         y += popupHeight + Typography.spacing(10)
 
         // Stats
@@ -326,7 +363,10 @@ final class WeeklyReviewSheet: NSObject {
         let statsLineH = ceil(Typography.lineHeight(Typography.statisticSmall)) + 2
         let statsH = statsText.isEmpty
             ? statsLineH
-            : max(statsLineH, SheetStyle.wrappedHeight(statsText, font: Typography.statisticSmall, width: innerWidth))
+            : max(
+                statsLineH,
+                SheetStyle.wrappedHeight(statsText, font: Typography.statisticSmall, width: max(40, innerWidth - Typography.spacing(6)))
+            )
         statsLabel.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: statsH + 1)
         y += statsH + 1 + Typography.spacing(8)
 
@@ -351,7 +391,7 @@ final class WeeklyReviewSheet: NSObject {
                 return labelLineH
             }
             label.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: labelLineH)
-            let wrapped = SheetStyle.wrappedHeight(hintText, font: Typography.sheetHint, width: innerWidth)
+            let wrapped = SheetStyle.wrappedHeight(hintText, font: Typography.sheetHint, width: max(40, innerWidth - Typography.spacing(6)))
             hint.frame = NSRect(x: sheetPadding, y: y + labelLineH + lineGap, width: innerWidth, height: wrapped + 1)
             return labelLineH + lineGap + wrapped + 1
         }
@@ -378,81 +418,79 @@ final class WeeklyReviewSheet: NSObject {
         let statusLineH = ceil(Typography.lineHeight(Typography.sheetHint)) + 2
         let statusH = statusText.isEmpty
             ? statusLineH
-            : max(statusLineH, SheetStyle.wrappedHeight(statusText, font: Typography.sheetHint, width: innerWidth))
+            : max(
+                statusLineH,
+                SheetStyle.wrappedHeight(statusText, font: Typography.sheetHint, width: max(40, innerWidth - Typography.spacing(6)))
+            )
         statusLabel.frame = NSRect(x: sheetPadding, y: y, width: innerWidth, height: statusH + 1)
         y += statusH + 1 + Typography.spacing(7)
 
-        // Buttons: save/close anchored right, open-plan anchored left. If the
-        // row cannot fit, open-plan moves to its own line above.
+        // Buttons: save anchored right, open-plan anchored left. If the row
+        // cannot fit, open-plan moves to its own line above; the save button
+        // is never clipped or removed.
         let saveSize = saveButton.intrinsicContentSize
-        let closeSize = closeButton.intrinsicContentSize
         let openSize = openPlanButton.intrinsicContentSize
-        let buttonHeight = max(
-            SheetStyle.buttonHeight,
-            saveSize.height,
-            closeSize.height,
-            openSize.height
-        )
-        let saveW = max(Typography.spacing(84), saveSize.width)
-        let closeW = max(Typography.spacing(68), closeSize.width)
-        let openW = max(Typography.spacing(104), openSize.width)
-        let rightButtonsWidth = saveW + Typography.spacing(8) + closeW
-        if openW + Typography.spacing(12) + rightButtonsWidth <= innerWidth {
+        let buttonHeight = max(SheetStyle.buttonHeight, saveSize.height, openSize.height)
+        let saveW = min(innerWidth, max(Typography.spacing(84), saveSize.width))
+        let openW = min(innerWidth, max(Typography.spacing(104), openSize.width))
+        if openW + Typography.spacing(12) + saveW <= innerWidth {
             openPlanButton.frame = NSRect(x: sheetPadding, y: y, width: openW, height: buttonHeight)
-            saveButton.frame = NSRect(x: sheetPadding + innerWidth - saveW, y: y, width: saveW, height: buttonHeight)
-            closeButton.frame = NSRect(
-                x: saveButton.frame.minX - Typography.spacing(8) - closeW,
+            saveButton.frame = NSRect(
+                x: sheetPadding + innerWidth - saveW,
                 y: y,
-                width: closeW,
+                width: saveW,
                 height: buttonHeight
             )
-            y += buttonHeight + Typography.spacing(20)
+            y += buttonHeight + Typography.spacing(18)
         } else {
-            openPlanButton.frame = NSRect(x: sheetPadding, y: y, width: min(openW, innerWidth), height: buttonHeight)
+            openPlanButton.frame = NSRect(x: sheetPadding, y: y, width: openW, height: buttonHeight)
             y += buttonHeight + Typography.spacing(6)
-            saveButton.frame = NSRect(x: sheetPadding + innerWidth - saveW, y: y, width: saveW, height: buttonHeight)
-            closeButton.frame = NSRect(
-                x: saveButton.frame.minX - Typography.spacing(8) - closeW,
+            saveButton.frame = NSRect(
+                x: sheetPadding + innerWidth - saveW,
                 y: y,
-                width: closeW,
+                width: saveW,
                 height: buttonHeight
             )
-            y += buttonHeight + Typography.spacing(20)
+            y += buttonHeight + Typography.spacing(18)
         }
 
-        let contentHeight = max(y, Typography.spacing(240))
-        let maxPanelHeight = max(Typography.spacing(240), (NSScreen.main?.visibleFrame.height ?? 900) - Typography.spacing(24))
-        let panelHeight = min(contentHeight, maxPanelHeight)
-        let size = NSSize(width: sheetWidth, height: panelHeight)
-        if keepTop {
-            PlanSheet.resizeKeepingTop(panel, contentSize: size)
-        } else {
-            panel.setContentSize(size)
-        }
-        scrollView.frame = NSRect(origin: .zero, size: size)
-        form.frame = NSRect(x: 0, y: 0, width: sheetWidth, height: contentHeight)
-        scrollView.hasVerticalScroller = contentHeight > panelHeight + 0.5
-        form.needsDisplay = true
+        contentHeight = max(y + Typography.spacing(8), Typography.spacing(240))
+        return contentHeight
     }
 
     // MARK: Data
 
-    private func loadWeekData(_ rawStart: LocalDate) {
-        let start = LocalDate.weekStart(for: rawStart, calendar: calendar)
-        store.ensureWeek(startingAt: start)
-        currentWeekStart = start
-        weekLabel.stringValue = WeekFormat.longRange(weekStart: start)
+    /// Loads the selected week from the store. Called when the review subpage
+    /// is entered (and after an explicit week switch inside the page).
+    func open(weekStart: LocalDate) {
+        isApplyingSave = false
+        loadWeekData(weekStart)
+        needsLayout = true
+    }
 
+    private func refreshStatsLabel(for start: LocalDate) {
         let stats = store.weekStats(weekStarting: start)
         let percent = Int((stats.completionRate * 100).rounded())
         let actualText = stats.actualRecordedCount == 0
             ? "实际未记录"
             : "实际 \(stats.actualMinutes) 分钟"
         statsLabel.stringValue = "完成率 \(percent)%（\(stats.completedCount)/\(stats.totalCount) 项）· 计划 \(stats.plannedMinutes) 分钟 · 已勾选计划 \(stats.completedPlannedMinutes) 分钟 · \(actualText)"
+    }
+
+    private func loadWeekData(_ rawStart: LocalDate) {
+        let start = LocalDate.weekStart(for: rawStart, calendar: calendar)
+        store.ensureWeek(startingAt: start)
+        currentWeekStart = start
+        weekLabel.stringValue = WeekFormat.longRange(weekStart: start)
+        refreshStatsLabel(for: start)
 
         let review = store.review(weekStarting: start)
-        reviewTextView.string = review?.review ?? ""
-        goalsTextView.string = review?.nextWeekGoals ?? ""
+        let reviewText = review?.review ?? ""
+        let goalsText = review?.nextWeekGoals ?? ""
+        reviewTextView.string = reviewText
+        goalsTextView.string = goalsText
+        loadedReviewText = reviewText.trimmingCharacters(in: .whitespacesAndNewlines)
+        loadedGoalsText = goalsText.trimmingCharacters(in: .whitespacesAndNewlines)
         if showSaveErrorIfNeeded() {
             // Keep the error visible instead of claiming the draft was saved.
         } else if review == nil {
@@ -465,9 +503,48 @@ final class WeeklyReviewSheet: NSObject {
             statusLabel.toolTip = nil
         }
         rebuildHistory(selecting: start)
-        if isPrepared {
-            layoutContent(keepTop: panel.isVisible)
+        needsLayout = true
+    }
+
+    /// Called by the parent when another store mutation reloads the app. It
+    /// refreshes stats/history but never overwrites an in-progress draft.
+    func storeDidChangeExternally() {
+        guard !isApplyingSave else { return }
+        refreshStatsLabel(for: currentWeekStart)
+        rebuildHistory(selecting: currentWeekStart)
+        let stored = store.review(weekStarting: currentWeekStart)
+        let storedReview = stored?.review ?? ""
+        let storedGoals = stored?.nextWeekGoals ?? ""
+        let currentReview = reviewTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentGoals = goalsTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasLocalDraft = currentReview != loadedReviewText || currentGoals != loadedGoalsText
+        if !hasLocalDraft, storedReview != loadedReviewText || storedGoals != loadedGoalsText {
+            reviewTextView.string = storedReview
+            goalsTextView.string = storedGoals
+            loadedReviewText = storedReview
+            loadedGoalsText = storedGoals
         }
+        needsLayout = true
+    }
+
+    private func resetDraftFromStore() {
+        let review = store.review(weekStarting: currentWeekStart)
+        let reviewText = review?.review ?? ""
+        let goalsText = review?.nextWeekGoals ?? ""
+        reviewTextView.string = reviewText
+        goalsTextView.string = goalsText
+        loadedReviewText = reviewText.trimmingCharacters(in: .whitespacesAndNewlines)
+        loadedGoalsText = goalsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if review == nil {
+            statusLabel.stringValue = "尚未保存复盘"
+            statusLabel.textColor = Palette.inkTertiary
+            statusLabel.toolTip = nil
+        } else {
+            statusLabel.stringValue = "已保存"
+            statusLabel.textColor = Palette.inkTertiary
+            statusLabel.toolTip = nil
+        }
+        needsLayout = true
     }
 
     @discardableResult
@@ -498,13 +575,22 @@ final class WeeklyReviewSheet: NSObject {
         }
     }
 
+    private func requestLayout() {
+        needsLayout = true
+        onRequestLayout?()
+    }
+
     @discardableResult
     private func saveCurrent(showStatus: Bool) -> SaveOutcome {
+        let trimmedReview = reviewTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGoals = goalsTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        isApplyingSave = true
         let changed = store.setReview(
             weekStarting: currentWeekStart,
             review: reviewTextView.string,
             nextWeekGoals: goalsTextView.string
         )
+        isApplyingSave = false
         let outcome: SaveOutcome
         if store.lastSaveError != nil {
             outcome = .failed
@@ -512,6 +598,8 @@ final class WeeklyReviewSheet: NSObject {
             NSSound.beep()
         } else if changed {
             outcome = .saved
+            loadedReviewText = trimmedReview
+            loadedGoalsText = trimmedGoals
             if showStatus {
                 statusLabel.stringValue = "已保存"
                 statusLabel.textColor = Palette.accent
@@ -519,6 +607,8 @@ final class WeeklyReviewSheet: NSObject {
             }
         } else {
             outcome = .unchanged
+            loadedReviewText = trimmedReview
+            loadedGoalsText = trimmedGoals
             if showStatus {
                 statusLabel.stringValue = "内容未更改"
                 statusLabel.textColor = Palette.inkTertiary
@@ -526,9 +616,7 @@ final class WeeklyReviewSheet: NSObject {
             }
         }
         rebuildHistory(selecting: currentWeekStart)
-        if isPrepared {
-            layoutContent(keepTop: panel.isVisible)
-        }
+        requestLayout()
         return outcome
     }
 
@@ -553,10 +641,11 @@ final class WeeklyReviewSheet: NSObject {
         }
     }
 
-    /// Saves before switching weeks, closing, or opening the plan. A failed
-    /// save keeps the sheet and draft intact until the user retries or
-    /// explicitly confirms discarding the draft.
-    private func confirmSaveBeforeLeaving() -> Bool {
+    /// Saves before switching weeks, leaving the review subpage or switching
+    /// tabs. A failed save keeps this page and the draft intact until the
+    /// user retries or explicitly confirms discarding the draft.
+    @discardableResult
+    func confirmSaveBeforeLeaving() -> Bool {
         while true {
             switch saveCurrent(showStatus: false) {
             case .saved, .unchanged:
@@ -567,6 +656,8 @@ final class WeeklyReviewSheet: NSObject {
                 case .retry:
                     continue
                 case .discard:
+                    resetDraftFromStore()
+                    requestLayout()
                     return true
                 case .cancel:
                     return false
@@ -586,6 +677,7 @@ final class WeeklyReviewSheet: NSObject {
             return
         }
         loadWeekData(target)
+        requestLayout()
     }
 
     // MARK: Actions
@@ -609,39 +701,32 @@ final class WeeklyReviewSheet: NSObject {
     }
 
     @objc private func savePressed() {
-        saveCurrent(showStatus: true)
-    }
-
-    private func finishSheet(_ code: NSApplication.ModalResponse = .OK) {
-        didFinish = true
-        PlanSheet.finish(panel, code: code)
-    }
-
-    @objc private func closePressed() {
-        guard confirmSaveBeforeLeaving() else { return }
-        resultWeek = nil
-        finishSheet(.cancel)
+        _ = saveCurrent(showStatus: true)
     }
 
     @objc private func openPlanPressed() {
         guard confirmSaveBeforeLeaving() else { return }
-        resultWeek = currentWeekStart
-        finishSheet()
+        onOpenPlan?(currentWeekStart)
     }
 
     // MARK: Debug hooks
 
-    var debugPanel: PlanSheetWindow { panel }
+    static func debugMakeView(store: WeeklyPlanStore, weekStart: LocalDate) -> WeeklyReviewView {
+        let view = WeeklyReviewView(store: store, weekStart: weekStart)
+        view.frame = NSRect(x: 0, y: 0, width: 480, height: 760)
+        view.layoutSubtreeIfNeeded()
+        return view
+    }
+
     var debugReviewTextView: ReviewTextView { reviewTextView }
     var debugGoalsTextView: ReviewTextView { goalsTextView }
     var debugHistoryPopup: SheetPopupButton { historyPopup }
     var debugStatsLabel: NSTextField { statsLabel }
     var debugSaveButton: NSButton { saveButton }
+    var debugOpenPlanButton: NSButton { openPlanButton }
     var debugStatusLabel: NSTextField { statusLabel }
     var debugCurrentWeekStart: LocalDate { currentWeekStart }
-    var debugDidFinish: Bool { didFinish }
-    var debugResultWeek: LocalDate? { resultWeek }
+    var debugContentHeight: CGFloat { contentHeight }
     func debugAttemptSwitch(to week: LocalDate) { switchToWeek(week) }
-    func debugAttemptClose() { closePressed() }
     func debugAttemptOpenPlan() { openPlanPressed() }
 }

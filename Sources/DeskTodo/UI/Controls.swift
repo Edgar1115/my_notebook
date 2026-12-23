@@ -254,6 +254,16 @@ final class PillButton: NSButton {
         }
     }
 
+    /// Marks the currently displayed weekly page button with an obvious
+    /// selected treatment (soft accent fill, accent text and outline).
+    var isActivePage: Bool = false {
+        didSet {
+            guard oldValue != isActivePage else { return }
+            setAccessibilityValue(isActivePage ? 1 : 0)
+            needsDisplay = true
+        }
+    }
+
     private var isHovered = false
     private var hoverTracking: NSTrackingArea?
 
@@ -340,11 +350,34 @@ final class PillButton: NSButton {
             Draw.text(titleText, at: origin, font: Typography.pill, color: .white)
             return
         }
-        if isHovered || isHighlighted {
+        if isActivePage {
+            let fill: NSColor
+            if isHighlighted {
+                fill = Palette.accent.withAlphaComponent(0.18)
+            } else if isHovered {
+                fill = Palette.accentSoft.blended(withFraction: 0.12, of: Palette.accent) ?? Palette.accentSoft
+            } else {
+                fill = Palette.accentSoft
+            }
+            Draw.fillRoundedRect(bounds, radius: radius, color: fill)
+            Draw.strokeRoundedRect(
+                bounds.insetBy(dx: 0.5, dy: 0.5),
+                radius: radius,
+                color: Palette.accent.withAlphaComponent(0.45),
+                lineWidth: 1
+            )
+        } else if isHovered || isHighlighted {
             let alpha: CGFloat = isHighlighted ? 0.17 : 0.10
             Draw.fillRoundedRect(bounds, radius: radius, color: Palette.accent.withAlphaComponent(alpha))
         }
-        let tint = (isHovered || isHighlighted) ? Palette.accent : Palette.inkSecondary
+        let tint: NSColor
+        if isActivePage {
+            tint = Palette.accent
+        } else if isHovered || isHighlighted {
+            tint = Palette.accent
+        } else {
+            tint = Palette.inkSecondary
+        }
         Draw.text(titleText, at: origin, font: Typography.pill, color: tint)
     }
 }

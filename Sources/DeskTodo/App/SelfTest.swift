@@ -57,6 +57,7 @@ final class SelfTestRunner {
         checkWeeklyNavigationAndWeekView()
         checkWeeklyReviewAndCategories()
         checkWeeklyMinLayout()
+        checkWeeklyEmbeddedPages()
         checkEditorSheetsLayout()
         checkImportCommandLockBehavior()
         checkWeeklySaveFailureUI()
@@ -862,6 +863,564 @@ final class SelfTestRunner {
         }
     }
 
+    private func checkWeeklyEmbeddedPages() {
+        // MARK: Root main-window navigation (no secondary windows)
+        let originalFrame = panel.frame
+        let originalExpanded = rootView.weeklyView?.isWeekExpanded ?? false
+        defer {
+            if let weekly = rootView.weeklyView {
+                if weekly.debugActivePage != .plan {
+                    weekly.debugWeekViewButton.performClick(nil)
+                }
+                weekly.setWeekExpanded(originalExpanded)
+                weekly.debugGoToCurrentWeek()
+            }
+            rootView.debugTodoTabButton.performClick(nil)
+            panel.setFrame(originalFrame, display: true)
+            rootView.onFrameSettled?()
+            rootView.layoutSubtreeIfNeeded()
+        }
+        rootView.debugWeeklyTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        guard let weekly = rootView.weeklyView else {
+            expect(false, "周计划内嵌页面自检找不到周计划视图")
+            return
+        }
+        weekly.debugGoToCurrentWeek()
+        rootView.layoutSubtreeIfNeeded()
+        let selectedDate = weekly.selectedDate
+        let selectedWeek = weekly.selectedWeekStart
+        weekly.setWeekExpanded(true)
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            weekly.debugActivePage == .plan
+                && weekly.debugWeekViewButton.isActivePage
+                && !weekly.debugReviewButton.isActivePage
+                && !weekly.debugTemplatesButton.isActivePage
+                && !weekly.debugCategoriesButton.isActivePage,
+            "周计划计划页高亮日/周视图按钮且其他页面按钮不高亮"
+        )
+
+        let scroll = weekly.debugScrollView
+        let maxPlanScroll = max(0, weekly.documentView.frame.height - scroll.contentSize.height)
+        let targetScrollY = min(maxPlanScroll, 48)
+        if maxPlanScroll > 1 {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: targetScrollY))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        let savedScrollY = scroll.contentView.bounds.origin.y
+        let baselineWindows = Set(
+            NSApp.windows
+                .filter { $0.isVisible && $0 !== panel }
+                .map { ObjectIdentifier($0) }
+        )
+
+        let pages: [(String, PillButton, WeeklyPlanView.Subpage)] = [
+            ("周复盘", weekly.debugReviewButton, .review),
+            ("周期", weekly.debugTemplatesButton, .templates),
+            ("分类", weekly.debugCategoriesButton, .categories)
+        ]
+        for (name, button, page) in pages {
+            button.performClick(nil)
+            rootView.layoutSubtreeIfNeeded()
+            let currentWindows = Set(
+                NSApp.windows
+                    .filter { $0.isVisible && $0 !== panel }
+                    .map { ObjectIdentifier($0) }
+            )
+            let expectedDocument: NSView?
+            switch page {
+            case .review: expectedDocument = weekly.debugReviewPage
+            case .templates: expectedDocument = weekly.debugTemplatesPage
+            case .categories: expectedDocument = weekly.debugCategoriesPage
+            case .plan: expectedDocument = weekly.documentView
+            }
+            let embeddedOK = weekly.debugActivePage == page
+                && scroll.documentView === expectedDocument
+                && expectedDocument?.window === panel
+            let highlightOK = button.isActivePage
+                && !weekly.debugWeekViewButton.isActivePage
+                && pages.filter { $0.2 != page }.allSatisfy { !$0.1.isActivePage }
+            let stateOK = weekly.selectedDate == selectedDate
+                && weekly.selectedWeekStart == selectedWeek
+                && weekly.isWeekExpanded
+                && rootView.debugActiveTab == .weekly
+                && !weekly.isHidden
+            let windowOK = currentWindows == baselineWindows && NSApp.modalWindow == nil
+            let layoutIssue = weeklySubpageLayoutIssue(for: weekly)
+            expect(
+                embeddedOK && highlightOK && stateOK && windowOK && layoutIssue == nil,
+                "点击「\(name)」在主窗口滚动区切换、按钮高亮，不创建独立窗口且保留日期周"
+                    + (layoutIssue.map { "（\($0)）" } ?? "")
+            )
+        }
+
+        weekly.debugWeekViewButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        let scrollRestored = maxPlanScroll <= 1
+            || abs(scroll.contentView.bounds.origin.y - savedScrollY) <= 1.5
+        expect(
+            weekly.debugActivePage == .plan
+                && scroll.documentView === weekly.documentView
+                && weekly.debugWeekViewButton.isActivePage
+                && !weekly.debugReviewButton.isActivePage
+                && !weekly.debugTemplatesButton.isActivePage
+                && !weekly.debugCategoriesButton.isActivePage
+                && weekly.selectedDate == selectedDate
+                && weekly.selectedWeekStart == selectedWeek
+                && weekly.isWeekExpanded
+                && scrollRestored,
+            "点击日/周视图返回任务列表，恢复滚动位置并保留日期、周与展开状态"
+        )
+
+        // Switching top tabs from an embedded page returns to the plan page
+        // without changing the chosen date/week.
+        weekly.debugReviewButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        rootView.debugTodoTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            rootView.debugActiveTab == .todo
+                && weekly.debugActivePage == .plan
+                && weekly.selectedDate == selectedDate
+                && weekly.selectedWeekStart == selectedWeek
+                && weekly.isWeekExpanded,
+            "从周复盘子页面切换到其他顶部标签时回到计划页并保留日期周"
+        )
+        rootView.debugWeeklyTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        let afterTabScroll = maxPlanScroll <= 1
+            || abs(scroll.contentView.bounds.origin.y - savedScrollY) <= 1.5
+        expect(
+            rootView.debugActiveTab == .weekly
+                && weekly.debugActivePage == .plan
+                && scroll.documentView === weekly.documentView
+                && weekly.selectedDate == selectedDate
+                && weekly.selectedWeekStart == selectedWeek
+                && afterTabScroll,
+            "切回周计划标签仍显示任务列表、日期周和滚动位置"
+        )
+
+        // MARK: Isolated embedded page workflows (drafts, categories, templates)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeskTodoEmbeddedSelfTest-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        calendar.firstWeekday = 2
+        calendar.minimumDaysInFirstWeek = 4
+        let fixedNow = calendar.date(from: DateComponents(
+            year: 2026, month: 1, day: 15, hour: 12, minute: 0, second: 0
+        ))!
+        let store = WeeklyPlanStore(
+            fileURL: tempDir.appendingPathComponent("weekly-plans.json"),
+            calendar: calendar,
+            now: { fixedNow }
+        )
+        store.load()
+        let today = store.today
+        let yesterday = today.adding(days: -1, calendar: calendar)
+        guard let template = store.addTemplate(
+            title: "晨读",
+            categoryId: TaskCategory.readingID,
+            weekdays: Weekday.allCases,
+            startMinute: 8 * 60,
+            durationMinutes: 30,
+            appliedInWeekStarting: store.currentWeekStart,
+            from: today
+        ), let tempTemplate = store.addTemplate(
+            title: "临时周期",
+            categoryId: TaskCategory.otherID,
+            weekdays: [.monday],
+            startMinute: 7 * 60,
+            durationMinutes: 20,
+            appliedInWeekStarting: store.currentWeekStart,
+            from: today
+        ) else {
+            expect(false, "内嵌页面自检无法创建周期模板")
+            return
+        }
+        var scrollTaskIds: [UUID] = []
+        for index in 0..<12 {
+            if let task = store.addOneOff(
+                date: yesterday,
+                title: "滚动任务\(index)",
+                categoryId: TaskCategory.readingID,
+                startMinute: 8 * 60 + index * 30,
+                durationMinutes: 15
+            ) {
+                scrollTaskIds.append(task.id)
+            }
+        }
+        let view = WeeklyPlanView(frame: NSRect(x: 0, y: 0, width: 376, height: 620), store: store)
+        view.layoutSubtreeIfNeeded()
+        view.debugSelectDate(yesterday)
+        view.layoutSubtreeIfNeeded()
+        let workflowWeek = view.selectedWeekStart
+        expect(
+            view.debugActivePage == .plan && view.selectedDate == yesterday,
+            "内嵌页面自检可先选择历史日期"
+        )
+        let planScroll = view.debugScrollView
+        let planMaxScroll = max(0, view.documentView.frame.height - planScroll.contentSize.height)
+        let planTargetY = min(planMaxScroll, 42)
+        if planMaxScroll > 1 {
+            planScroll.contentView.scroll(to: NSPoint(x: 0, y: planTargetY))
+            planScroll.reflectScrolledClipView(planScroll.contentView)
+        }
+        let planSavedY = planScroll.contentView.bounds.origin.y
+
+        view.debugReviewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        guard let review = view.debugReviewPage else {
+            expect(false, "周复盘未嵌入周计划页面")
+            return
+        }
+        expect(
+            view.debugActivePage == .review
+                && view.debugReviewButton.isActivePage
+                && !view.debugWeekViewButton.isActivePage
+                && view.debugScrollView.documentView === review
+                && review.currentWeekStart == workflowWeek
+                && view.selectedDate == yesterday
+                && view.selectedWeekStart == workflowWeek,
+            "点击周复盘在主窗口内容区显示该周复盘并保留已选日期周"
+        )
+        if let issue = weeklySubpageLayoutIssue(for: view) {
+            expect(false, "周复盘内嵌布局异常：\(issue)")
+        } else {
+            expect(true, "周复盘内嵌布局完整不溢出")
+        }
+
+        // Draft autosaves when leaving the review subpage.
+        review.debugReviewTextView.string = "草稿保留"
+        review.debugGoalsTextView.string = "下周目标保留"
+        view.debugTemplatesButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        guard let templates = view.debugTemplatesPage else {
+            expect(false, "周期管理未嵌入周计划页面")
+            return
+        }
+        expect(
+            view.debugActivePage == .templates
+                && templates.debugListView.debugRows.count == store.templates.count
+                && store.review(weekStarting: workflowWeek)?.review == "草稿保留"
+                && store.review(weekStarting: workflowWeek)?.nextWeekGoals == "下周目标保留"
+                && view.selectedDate == yesterday
+                && view.selectedWeekStart == workflowWeek,
+            "切换子页面时周复盘草稿自动保存并保留已选日期周"
+        )
+        if let issue = weeklySubpageLayoutIssue(for: view) {
+            expect(false, "周期管理内嵌布局异常：\(issue)")
+        } else {
+            expect(true, "周期管理内嵌布局完整不溢出")
+        }
+
+        if let tempRow = templates.debugListView.debugRows.first(where: { $0.template.id == tempTemplate.id }) {
+            tempRow.debugDeleteButton.performClick(nil)
+            view.layoutSubtreeIfNeeded()
+            expect(
+                store.templates.count == 1
+                    && templates.debugListView.debugRows.count == 1
+                    && store.templates.allSatisfy { $0.id != tempTemplate.id }
+                    && view.selectedDate == yesterday,
+                "周期管理内嵌页可删除模板并即时更新列表"
+            )
+        } else {
+            expect(false, "周期管理内嵌页找不到待删除模板行")
+        }
+        let templateProbe = TemplateManagerView.debugMakeView(store: store)
+        var newRequested = false
+        var editRequested: UUID?
+        templateProbe.onNew = { newRequested = true }
+        templateProbe.onEdit = { editRequested = $0 }
+        templateProbe.debugNewButton.performClick(nil)
+        templateProbe.debugListView.debugRows.first?.debugEditButton.performClick(nil)
+        expect(
+            newRequested && editRequested == template.id,
+            "周期管理内嵌页新建/编辑按钮保留原有编辑入口"
+        )
+
+        // Returning to review reloads the saved draft; entering categories
+        // works from the same shared scroll area.
+        view.debugReviewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        expect(
+            view.debugActivePage == .review
+                && view.debugReviewPage?.debugReviewTextView.string == "草稿保留"
+                && view.debugReviewPage?.debugGoalsTextView.string == "下周目标保留"
+                && view.selectedDate == yesterday
+                && view.selectedWeekStart == workflowWeek,
+            "返回周复盘子页面恢复已保存草稿与所选周"
+        )
+        view.debugCategoriesButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        guard let categories = view.debugCategoriesPage else {
+            expect(false, "分类管理未嵌入周计划页面")
+            return
+        }
+        expect(
+            view.debugActivePage == .categories
+                && view.debugCategoriesButton.isActivePage
+                && !view.debugReviewButton.isActivePage
+                && categories.debugListView.debugRows.count == store.categories.count
+                && view.selectedDate == yesterday
+                && view.selectedWeekStart == workflowWeek,
+            "点击分类在主窗口内容区显示分类管理并保留已选日期周"
+        )
+        if let issue = weeklySubpageLayoutIssue(for: view) {
+            expect(false, "分类管理内嵌布局异常：\(issue)")
+        } else {
+            expect(true, "分类管理内嵌布局完整不溢出")
+        }
+        let readingRow = categories.debugListView.debugRows.first(where: { $0.categoryId == TaskCategory.readingID })
+        expect(
+            readingRow?.deleteButton.isEnabled == false,
+            "正在使用的分类不允许删除"
+        )
+
+        let baselineCategories = store.categories.count
+        categories.debugAddButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        expect(
+            categories.debugListView.debugRows.count == baselineCategories + 1
+                && weeklySubpageLayoutIssue(for: view) == nil,
+            "分类管理可添加草稿行且布局随内容扩展"
+        )
+        categories.debugSaveButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        expect(
+            categories.debugErrorLabel.stringValue == "分类名称不能为空"
+                && store.categories.count == baselineCategories
+                && weeklySubpageLayoutIssue(for: view) == nil,
+            "分类名称为空时内嵌页显示错误且不保存"
+        )
+
+        guard let draftRow = categories.debugListView.debugRows.last else {
+            expect(false, "找不到新建分类草稿行")
+            return
+        }
+        draftRow.nameField.stringValue = "新分类"
+        draftRow.colorWell.color = NSColor(hex: "#123456") ?? Palette.accent
+        categories.debugSaveButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        let newCategory = store.categories.first(where: { $0.name == "新分类" })
+        expect(
+            categories.debugErrorLabel.stringValue == "已保存"
+                && newCategory != nil
+                && ColorHex.normalize(newCategory?.colorHex ?? "") == "#123456"
+                && categories.debugListView.debugRows.count == store.categories.count
+                && view.debugActivePage == .categories
+                && weeklySubpageLayoutIssue(for: view) == nil,
+            "分类管理内嵌页可保存新分类名称与颜色并保持当前页面"
+        )
+
+        // Duplicate validation keeps the draft row intact.
+        categories.debugAddButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        guard let duplicateRow = categories.debugListView.debugRows.last else {
+            expect(false, "找不到重复分类测试行")
+            return
+        }
+        duplicateRow.nameField.stringValue = "阅读"
+        categories.debugSaveButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        expect(
+            categories.debugErrorLabel.stringValue.contains("分类名称重复")
+                && store.categories.count == baselineCategories + 1
+                && categories.debugListView.debugRows.contains { $0 === duplicateRow }
+                && weeklySubpageLayoutIssue(for: view) == nil,
+            "分类名称重复时显示错误并保留草稿行"
+        )
+        duplicateRow.deleteButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        expect(
+            !categories.debugListView.debugRows.contains { $0 === duplicateRow }
+                && weeklySubpageLayoutIssue(for: view) == nil,
+            "分类草稿行可删除并更新布局"
+        )
+
+        // Unsaved category draft survives switching subpages and returns.
+        guard let readingDraftRow = categories.debugListView.debugRows.first(where: {
+            $0.categoryId == TaskCategory.readingID
+        }) else {
+            expect(false, "找不到阅读分类行")
+            return
+        }
+        readingDraftRow.nameField.stringValue = "阅读临时"
+        view.debugTemplatesButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        expect(
+            view.debugActivePage == .templates
+                && store.category(id: TaskCategory.readingID)?.name == "阅读",
+            "分类未保存修改不会提前写入数据层"
+        )
+        view.debugCategoriesButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        let returnedReadingRow = categories.debugListView.debugRows.first(where: {
+            $0.categoryId == TaskCategory.readingID
+        })
+        expect(
+            view.debugActivePage == .categories
+                && returnedReadingRow?.nameField.stringValue == "阅读临时"
+                && store.category(id: TaskCategory.readingID)?.name == "阅读"
+                && weeklySubpageLayoutIssue(for: view) == nil,
+            "切换子页面后返回分类管理仍保留未保存草稿"
+        )
+        categories.debugSaveButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        expect(
+            store.category(id: TaskCategory.readingID)?.name == "阅读临时"
+                && categories.debugErrorLabel.stringValue == "已保存",
+            "分类草稿可在返回后保存到数据层"
+        )
+        if let revertRow = categories.debugListView.debugRows.first(where: {
+            $0.categoryId == TaskCategory.readingID
+        }) {
+            revertRow.nameField.stringValue = "阅读"
+            categories.debugSaveButton.performClick(nil)
+            view.layoutSubtreeIfNeeded()
+        }
+
+        // Deleting an unused existing category persists on save.
+        if let otherRow = categories.debugListView.debugRows.first(where: {
+            $0.categoryId == TaskCategory.otherID
+        }) {
+            expect(otherRow.deleteButton.isEnabled, "未使用的分类可删除")
+            otherRow.deleteButton.performClick(nil)
+            view.layoutSubtreeIfNeeded()
+            categories.debugSaveButton.performClick(nil)
+            view.layoutSubtreeIfNeeded()
+            expect(
+                !store.categories.contains { $0.id == TaskCategory.otherID }
+                    && categories.debugErrorLabel.stringValue == "已保存"
+                    && weeklySubpageLayoutIssue(for: view) == nil,
+                "删除未使用分类并保存后数据层移除该分类"
+            )
+        } else {
+            expect(false, "找不到未使用的默认分类行")
+        }
+
+        // Back to plan: selected date/week and scroll position restore.
+        view.debugWeekViewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        let planScrollRestored = planMaxScroll <= 1
+            || abs(planScroll.contentView.bounds.origin.y - planSavedY) <= 1.5
+        expect(
+            view.debugActivePage == .plan
+                && view.debugScrollView.documentView === view.documentView
+                && view.debugWeekViewButton.isActivePage
+                && !view.debugCategoriesButton.isActivePage
+                && view.selectedDate == yesterday
+                && view.selectedWeekStart == workflowWeek
+                && planScrollRestored,
+            "从子页面返回任务列表恢复原有滚动位置并保留已选日期周"
+        )
+
+        // Leaving for another top-level tab auto-saves review and restores plan.
+        view.debugReviewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        view.debugReviewPage?.debugReviewTextView.string = "切换标签前自动保存"
+        let leaveOK = view.prepareToLeaveTab()
+        view.layoutSubtreeIfNeeded()
+        expect(
+            leaveOK
+                && view.debugActivePage == .plan
+                && store.review(weekStarting: workflowWeek)?.review == "切换标签前自动保存"
+                && view.selectedDate == yesterday
+                && view.selectedWeekStart == workflowWeek,
+            "从周复盘离开到其他标签前自动保存草稿并回到任务列表"
+        )
+
+        // Review save failure while switching subpages: cancel stays and keeps
+        // the draft; discard explicitly gives it up and allows switching.
+        let blocker = tempDir.appendingPathComponent("embedded-review-blocker")
+        do {
+            try Data("x".utf8).write(to: blocker)
+        } catch {
+            expect(false, "无法创建内嵌复盘保存失败占位文件")
+            return
+        }
+        let failingStore = WeeklyPlanStore(
+            fileURL: blocker.appendingPathComponent("weekly-plans.json"),
+            calendar: calendar,
+            now: { fixedNow }
+        )
+        failingStore.load()
+        let failingView = WeeklyPlanView(frame: NSRect(x: 0, y: 0, width: 376, height: 620), store: failingStore)
+        failingView.layoutSubtreeIfNeeded()
+        failingView.debugReviewButton.performClick(nil)
+        failingView.layoutSubtreeIfNeeded()
+        guard let failingReview = failingView.debugReviewPage else {
+            expect(false, "保存失败自检找不到内嵌复盘页")
+            return
+        }
+        failingReview.debugReviewTextView.string = "需要保留的草稿"
+        failingReview.debugGoalsTextView.string = "需要保留的目标"
+        failingReview.debugFailedSaveDecision = { _ in .cancel }
+        failingView.debugTemplatesButton.performClick(nil)
+        failingView.layoutSubtreeIfNeeded()
+        expect(
+            failingView.debugActivePage == .review
+                && failingView.debugReviewButton.isActivePage
+                && failingReview.debugReviewTextView.string == "需要保留的草稿"
+                && failingReview.debugGoalsTextView.string == "需要保留的目标"
+                && failingReview.debugStatusLabel.stringValue.contains("失败")
+                && failingStore.review(weekStarting: failingStore.currentWeekStart) == nil,
+            "切换子页面时复盘保存失败并取消则留在原页并保留草稿"
+        )
+        failingReview.debugFailedSaveDecision = { _ in .discard }
+        failingView.debugTemplatesButton.performClick(nil)
+        failingView.layoutSubtreeIfNeeded()
+        expect(
+            failingView.debugActivePage == .templates
+                && failingStore.review(weekStarting: failingStore.currentWeekStart) == nil
+                && failingReview.debugReviewTextView.string.isEmpty,
+            "明确确认放弃复盘草稿后才切换到其他子页面"
+        )
+
+        // Retry saves and continues switching after the write failure clears.
+        let retryBlocker = tempDir.appendingPathComponent("embedded-review-retry")
+        do {
+            try Data("x".utf8).write(to: retryBlocker)
+        } catch {
+            expect(false, "无法创建内嵌复盘重试占位文件")
+            return
+        }
+        let retryStore = WeeklyPlanStore(
+            fileURL: retryBlocker.appendingPathComponent("weekly-plans.json"),
+            calendar: calendar,
+            now: { fixedNow }
+        )
+        retryStore.load()
+        let retryView = WeeklyPlanView(frame: NSRect(x: 0, y: 0, width: 376, height: 620), store: retryStore)
+        retryView.layoutSubtreeIfNeeded()
+        retryView.debugReviewButton.performClick(nil)
+        retryView.layoutSubtreeIfNeeded()
+        let retryReview = retryView.debugReviewPage
+        retryReview?.debugReviewTextView.string = "重试后保存的草稿"
+        var retryPrompts = 0
+        retryReview?.debugFailedSaveDecision = { _ in
+            retryPrompts += 1
+            if retryPrompts == 1 {
+                try? FileManager.default.removeItem(at: retryBlocker)
+                try? FileManager.default.createDirectory(at: retryBlocker, withIntermediateDirectories: true)
+                return .retry
+            }
+            return .cancel
+        }
+        retryView.debugTemplatesButton.performClick(nil)
+        retryView.layoutSubtreeIfNeeded()
+        expect(
+            retryPrompts == 1
+                && retryView.debugActivePage == .templates
+                && retryStore.review(weekStarting: retryStore.currentWeekStart)?.review == "重试后保存的草稿",
+            "切换子页面时复盘保存失败可重试并继续切换"
+        )
+        _ = scrollTaskIds
+    }
+
     private func checkWeeklySaveFailureUI() {
         let blocker = dataDirectory.appendingPathComponent("save-blocker")
         let blockedStoreURL = blocker.appendingPathComponent("weekly-plans.json")
@@ -873,7 +1432,7 @@ final class SelfTestRunner {
         }
         let failingStore = WeeklyPlanStore(fileURL: blockedStoreURL)
         failingStore.load()
-        let sheet = WeeklyReviewSheet.debugMakeSheet(
+        let sheet = WeeklyReviewView.debugMakeView(
             store: failingStore,
             weekStart: failingStore.currentWeekStart
         )
@@ -955,7 +1514,7 @@ final class SelfTestRunner {
         let store = WeeklyPlanStore(fileURL: directory.appendingPathComponent("weekly-plans.json"))
         store.load()
         let start = store.currentWeekStart
-        let sheet = WeeklyReviewSheet.debugMakeSheet(store: store, weekStart: start)
+        let sheet = WeeklyReviewView.debugMakeView(store: store, weekStart: start)
         sheet.debugReviewTextView.string = "复盘内容"
         sheet.debugGoalsTextView.string = "下周目标"
         sheet.debugSaveButton.performClick(nil)
@@ -977,10 +1536,10 @@ final class SelfTestRunner {
         let blockedURL = blocker.appendingPathComponent("weekly-plans.json")
         let store = WeeklyPlanStore(fileURL: blockedURL)
         store.load()
-        let sheet = WeeklyReviewSheet.debugMakeSheet(store: store, weekStart: store.currentWeekStart)
+        let sheet = WeeklyReviewView.debugMakeView(store: store, weekStart: store.currentWeekStart)
         let originalStart = sheet.debugCurrentWeekStart
         let nextStart = originalStart.adding(days: 7, calendar: store.calendar)
-        var decisions: [WeeklyReviewSheet.FailedSaveDecision] = []
+        var decisions: [WeeklyReviewView.FailedSaveDecision] = []
         sheet.debugFailedSaveDecision = { _ in decisions.removeFirst() }
         sheet.debugReviewTextView.string = "需要保留的复盘草稿"
         sheet.debugGoalsTextView.string = "需要保留的下周目标"
@@ -995,24 +1554,29 @@ final class SelfTestRunner {
         )
         expect(sheet.debugStatusLabel.stringValue.contains("失败"), "复盘保存失败显示错误状态")
 
+        var openedWeek: LocalDate?
+        sheet.onOpenPlan = { openedWeek = $0 }
         decisions = [.cancel]
         sheet.debugAttemptOpenPlan()
-        expect(!sheet.debugDidFinish && sheet.debugResultWeek == nil, "复盘保存失败并取消时不打开周计划")
+        expect(openedWeek == nil, "复盘保存失败并取消时不打开周计划")
         expect(sheet.debugReviewTextView.string == "需要保留的复盘草稿", "取消打开周计划后草稿保留")
 
         decisions = [.cancel]
-        sheet.debugAttemptClose()
-        expect(!sheet.debugDidFinish, "复盘保存失败并取消时不关闭面板")
-        expect(sheet.debugReviewTextView.string == "需要保留的复盘草稿", "取消关闭后草稿保留")
+        expect(!sheet.confirmSaveBeforeLeaving(), "复盘保存失败并取消时不会离开复盘页面")
+        expect(
+            sheet.debugReviewTextView.string == "需要保留的复盘草稿"
+                && sheet.debugGoalsTextView.string == "需要保留的下周目标",
+            "取消离开复盘页面后草稿与目标保留"
+        )
 
-        let discardSheet = WeeklyReviewSheet.debugMakeSheet(store: store, weekStart: originalStart)
+        let discardSheet = WeeklyReviewView.debugMakeView(store: store, weekStart: originalStart)
         discardSheet.debugReviewTextView.string = "要放弃的草稿"
         discardSheet.debugFailedSaveDecision = { _ in .discard }
-        discardSheet.debugAttemptClose()
-        expect(discardSheet.debugDidFinish, "明确确认放弃草稿后允许关闭复盘面板")
+        expect(discardSheet.confirmSaveBeforeLeaving(), "明确确认放弃草稿后允许离开复盘页面")
         expect(store.review(weekStarting: originalStart) == nil, "放弃草稿不会写入失败内容")
+        expect(discardSheet.debugReviewTextView.string.isEmpty, "明确放弃草稿后清除未保存草稿")
 
-        let switchSheet = WeeklyReviewSheet.debugMakeSheet(store: store, weekStart: originalStart)
+        let switchSheet = WeeklyReviewView.debugMakeView(store: store, weekStart: originalStart)
         switchSheet.debugReviewTextView.string = "放弃并切换"
         switchSheet.debugFailedSaveDecision = { _ in .discard }
         switchSheet.debugAttemptSwitch(to: nextStart)
@@ -1032,7 +1596,7 @@ final class SelfTestRunner {
         }
         let retryStore = WeeklyPlanStore(fileURL: retryBlocker.appendingPathComponent("weekly-plans.json"))
         retryStore.load()
-        let retrySheet = WeeklyReviewSheet.debugMakeSheet(store: retryStore, weekStart: retryStore.currentWeekStart)
+        let retrySheet = WeeklyReviewView.debugMakeView(store: retryStore, weekStart: retryStore.currentWeekStart)
         let retryStart = retrySheet.debugCurrentWeekStart
         let retryNext = retryStart.adding(days: 7, calendar: retryStore.calendar)
         var retryPrompts = 0
@@ -1056,6 +1620,24 @@ final class SelfTestRunner {
             "选择重试后成功保存草稿"
         )
         expect(retrySheet.debugCurrentWeekStart == retryNext, "重试保存成功后继续切换周")
+
+        let healthyDirectory = dataDirectory.appendingPathComponent(
+            "review-open-plan-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let healthyStore = WeeklyPlanStore(fileURL: healthyDirectory.appendingPathComponent("weekly-plans.json"))
+        healthyStore.load()
+        let openView = WeeklyReviewView.debugMakeView(store: healthyStore, weekStart: healthyStore.currentWeekStart)
+        openView.debugReviewTextView.string = "打开计划前自动保存"
+        openView.debugGoalsTextView.string = "下周目标"
+        var jumpedWeek: LocalDate?
+        openView.onOpenPlan = { jumpedWeek = $0 }
+        openView.debugOpenPlanButton.performClick(nil)
+        expect(
+            jumpedWeek == healthyStore.currentWeekStart
+                && healthyStore.review(weekStarting: healthyStore.currentWeekStart)?.review == "打开计划前自动保存",
+            "点击打开这周计划会先自动保存再返回计划页"
+        )
     }
 
     private func checkWeeklyErrorFeedback() {
@@ -1606,12 +2188,6 @@ final class SelfTestRunner {
             expect(false, "自检缺少周期模板")
         }
 
-        let manager = TemplateManagerSheet.debugMakePanel(store: weeklyStore)
-        expectSubviewsInside(manager, "周期任务管理面板")
-        let category = CategoryManagerSheet.debugMakePanel(store: weeklyStore)
-        expectSubviewsInside(category, "分类管理面板")
-        let review = WeeklyReviewSheet.debugMakePanel(store: weeklyStore, weekStart: weeklyCurrentStart)
-        expectSubviewsInside(review, "周复盘面板")
     }
 
     // MARK: - Window resize & font scaling
@@ -1708,6 +2284,243 @@ final class SelfTestRunner {
             }
         }
         return true
+    }
+
+    private func embeddedPageSubviewIssue(_ page: NSView) -> String? {
+        let bounds = page.bounds
+        let visible = page.subviews.filter { !$0.isHidden }
+        for sub in visible {
+            let frame = sub.frame
+            if frame.width < 1 || frame.height < 1 {
+                return "\(type(of: sub)) 尺寸为空 \(frame)"
+            }
+            if frame.minX < -0.5 || frame.maxX > bounds.width + 0.5
+                || frame.minY < -0.5 || frame.maxY > bounds.height + 0.5 {
+                return "\(type(of: sub)) 超出页面 \(frame) / \(bounds.size)"
+            }
+        }
+        for i in visible.indices {
+            for j in visible.indices where j > i {
+                if visible[i].frame.intersects(visible[j].frame.insetBy(dx: 0.5, dy: 0.5)) {
+                    return "\(type(of: visible[i])) 与 \(type(of: visible[j])) 重叠"
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Checks the embedded review / template / category page currently shown
+    /// inside the weekly page's shared scroll area.
+    private func weeklySubpageLayoutIssue(for weekly: WeeklyPlanView) -> String? {
+        let active = weekly.debugActivePage
+        guard active != .plan else { return "当前不在子页面" }
+        let scroll = weekly.debugScrollView
+        let bounds = weekly.bounds
+        let scrollFrame = scroll.frame
+        let actionBottom = weekly.debugActionButtons
+            .filter { !$0.isHidden }
+            .map { $0.frame.maxY }
+            .max() ?? 0
+        if scrollFrame.minY < actionBottom - 0.5
+            || scrollFrame.maxY > bounds.height + 0.5
+            || scrollFrame.minX < -0.5
+            || scrollFrame.maxX > bounds.width + 0.5 {
+            return "共享滚动区未位于操作栏下方或溢出 \(scrollFrame)"
+        }
+        if scrollFrame.height < 30 { return "子页面滚动区高度不足 \(scrollFrame.height)" }
+        let contentSize = scroll.contentSize
+        guard let doc = scroll.documentView else { return "子页面滚动区没有内容视图" }
+
+        let page: NSView
+        let requiredHeight: CGFloat
+        let expectedActive: (PillButton, String)
+        switch active {
+        case .review:
+            guard let review = weekly.debugReviewPage, doc === review else {
+                return "周复盘未嵌入共享滚动区"
+            }
+            page = review
+            requiredHeight = review.debugContentHeight
+            expectedActive = (weekly.debugReviewButton, "周复盘")
+            if let issue = embeddedPageSubviewIssue(review) { return "周复盘：\(issue)" }
+            let save = review.debugSaveButton
+            let open = review.debugOpenPlanButton
+            for button in [save, open] {
+                if button.frame.height + 0.5 < button.intrinsicContentSize.height {
+                    return "周复盘按钮高度不足 \(button.frame.height) < \(button.intrinsicContentSize.height)"
+                }
+                if button.frame.maxX > review.bounds.width + 0.5
+                    || button.frame.maxY > review.bounds.height + 0.5 {
+                    return "周复盘按钮被裁切 \(button.frame)"
+                }
+            }
+            let reviewBox = review.debugReviewTextView.frame
+            let goalsBox = review.debugGoalsTextView.frame
+            if reviewBox.width < 60 || goalsBox.width < 60
+                || reviewBox.height + 0.5 < Typography.lineHeight(Typography.reviewText) * 6
+                || goalsBox.height + 0.5 < Typography.lineHeight(Typography.reviewText) * 4 {
+                return "周复盘输入区尺寸异常"
+            }
+        case .templates:
+            guard let templates = weekly.debugTemplatesPage, doc === templates else {
+                return "周期管理未嵌入共享滚动区"
+            }
+            page = templates
+            requiredHeight = templates.contentHeight
+            expectedActive = (weekly.debugTemplatesButton, "周期")
+            if let issue = embeddedPageSubviewIssue(templates) { return "周期管理：\(issue)" }
+            let list = templates.debugListView
+            for (index, row) in list.debugRows.enumerated() {
+                let frame = row.frame
+                if frame.minX < -0.5 || frame.maxX > list.bounds.width + 0.5
+                    || frame.minY < -0.5 || frame.maxY > list.bounds.height + 0.5 {
+                    return "周期行 \(index) 溢出列表 \(frame) / \(list.bounds.size)"
+                }
+                if frame.height + 0.5 < TemplateRowView.minimumRowHeight {
+                    return "周期行 \(index) 高度不足 \(frame.height)"
+                }
+                if let issue = embeddedPageSubviewIssue(row) {
+                    return "周期行 \(index)：\(issue)"
+                }
+            }
+            for i in list.debugRows.indices {
+                for j in list.debugRows.indices where j > i {
+                    if list.debugRows[i].frame.intersects(
+                        list.debugRows[j].frame.insetBy(dx: 0.5, dy: 0.5)
+                    ) {
+                        return "周期行 \(i) 与 \(j) 重叠"
+                    }
+                }
+            }
+            let new = templates.debugNewButton
+            if new.frame.height + 0.5 < new.intrinsicContentSize.height
+                || new.frame.maxX > templates.bounds.width + 0.5
+                || new.frame.maxY > templates.bounds.height + 0.5 {
+                return "周期管理新建按钮被裁切 \(new.frame)"
+            }
+        case .categories:
+            guard let categories = weekly.debugCategoriesPage, doc === categories else {
+                return "分类管理未嵌入共享滚动区"
+            }
+            page = categories
+            requiredHeight = categories.contentHeight
+            expectedActive = (weekly.debugCategoriesButton, "分类")
+            if let issue = embeddedPageSubviewIssue(categories) { return "分类管理：\(issue)" }
+            let list = categories.debugListView
+            for (index, row) in list.debugRows.enumerated() {
+                let frame = row.frame
+                if frame.minX < -0.5 || frame.maxX > list.bounds.width + 0.5
+                    || frame.minY < -0.5 || frame.maxY > list.bounds.height + 0.5 {
+                    return "分类行 \(index) 溢出列表 \(frame) / \(list.bounds.size)"
+                }
+                if frame.height + 0.5 < CategoryRowView.rowHeight {
+                    return "分类行 \(index) 高度不足 \(frame.height)"
+                }
+                if let issue = embeddedPageSubviewIssue(row) {
+                    return "分类行 \(index)：\(issue)"
+                }
+                if row.nameField.frame.width < 40 {
+                    return "分类行 \(index) 名称输入框过窄 \(row.nameField.frame.width)"
+                }
+            }
+            for i in list.debugRows.indices {
+                for j in list.debugRows.indices where j > i {
+                    if list.debugRows[i].frame.intersects(
+                        list.debugRows[j].frame.insetBy(dx: 0.5, dy: 0.5)
+                    ) {
+                        return "分类行 \(i) 与 \(j) 重叠"
+                    }
+                }
+            }
+            for button in [categories.debugAddButton, categories.debugSaveButton] {
+                if button.frame.height + 0.5 < button.intrinsicContentSize.height
+                    || button.frame.maxX > categories.bounds.width + 0.5
+                    || button.frame.maxY > categories.bounds.height + 0.5 {
+                    return "分类管理按钮被裁切 \(button.frame)"
+                }
+            }
+        case .plan:
+            return "当前不在子页面"
+        }
+
+        if weekly.debugActivePage != active { return "子页面状态不一致" }
+        let pageButtons: [(PillButton, Bool, String)] = [
+            (weekly.debugWeekViewButton, false, "日/周视图"),
+            (weekly.debugReviewButton, active == .review, "周复盘"),
+            (weekly.debugTemplatesButton, active == .templates, "周期"),
+            (weekly.debugCategoriesButton, active == .categories, "分类")
+        ]
+        if expectedActive.0.isActivePage == false {
+            return "当前子页面按钮未高亮：\(expectedActive.1)"
+        }
+        for (button, shouldBeActive, name) in pageButtons where button.isActivePage != shouldBeActive {
+            return "页面按钮高亮状态异常：\(name)"
+        }
+
+        if abs(page.frame.width - contentSize.width) > 1 {
+            return "子页面内容宽度与滚动视口不一致 \(page.frame.width) / \(contentSize.width)"
+        }
+        if page.frame.minX < -0.5 || page.frame.height + 0.5 < contentSize.height {
+            return "子页面内容高度不足视口 \(page.frame) / \(contentSize)"
+        }
+        if page.frame.height + 0.5 < requiredHeight {
+            return "子页面内容被截断 \(page.frame.height) < \(requiredHeight)"
+        }
+        if page.frame.height < 60 { return "子页面内容高度过小" }
+        return nil
+    }
+
+    /// Clicks each weekly subpage button (review / templates / categories) and
+    /// then returns to the plan page through the day/week button. Verifies the
+    /// selected date/week and expanded state survive every switch.
+    private func weeklyEmbeddedPagesLayoutIssue() -> String? {
+        guard let weekly = rootView.weeklyView else { return "找不到周计划视图" }
+        let savedDate = weekly.selectedDate
+        let savedWeek = weekly.selectedWeekStart
+        let savedExpanded = weekly.isWeekExpanded
+        let cases: [(WeeklyPlanView.Subpage, PillButton, String)] = [
+            (.review, weekly.debugReviewButton, "周复盘"),
+            (.templates, weekly.debugTemplatesButton, "周期"),
+            (.categories, weekly.debugCategoriesButton, "分类")
+        ]
+        var result: String?
+        for (page, button, name) in cases {
+            button.performClick(nil)
+            rootView.layoutSubtreeIfNeeded()
+            if weekly.debugActivePage != page {
+                result = "点击\(name)未切换到对应页面"
+                break
+            }
+            if weekly.selectedDate != savedDate || weekly.selectedWeekStart != savedWeek {
+                result = "切换到\(name)时改变了已选日期/周"
+                break
+            }
+            if let issue = weeklySubpageLayoutIssue(for: weekly) {
+                result = "\(name)：\(issue)"
+                break
+            }
+        }
+        if weekly.debugActivePage != .plan {
+            weekly.debugWeekViewButton.performClick(nil)
+            rootView.layoutSubtreeIfNeeded()
+        }
+        if result == nil {
+            if weekly.debugActivePage != .plan {
+                result = "点击日视图/周视图未返回任务列表"
+            } else if weekly.isWeekExpanded != savedExpanded {
+                result = "从子页面返回时改变了日/周视图状态"
+            } else if weekly.selectedDate != savedDate || weekly.selectedWeekStart != savedWeek {
+                result = "从子页面返回时改变了已选日期/周"
+            } else if weekly.debugScrollView.documentView !== weekly.debugPlanDocumentView {
+                result = "返回后滚动区未恢复任务列表"
+            } else if !weekly.debugWeekViewButton.isActivePage
+                || weekly.debugReviewButton.isActivePage
+                || weekly.debugTemplatesButton.isActivePage
+                || weekly.debugCategoriesButton.isActivePage {
+                result = "返回任务列表后页面按钮高亮未恢复"
+            }
+        }
+        return result
     }
 
     private func weeklyLayoutOK() -> Bool {
@@ -2195,6 +3008,8 @@ final class SelfTestRunner {
             ]
             var todoOK = true
             var weeklyOK = true
+            var embeddedOK = true
+            var embeddedIssue = ""
             var statsOK = true
             var statsIssue = ""
             for width in widthCandidates {
@@ -2211,6 +3026,10 @@ final class SelfTestRunner {
                     rootView.layoutSubtreeIfNeeded()
                     if !rootTodoLayoutOK() { todoOK = false }
                     if !weeklyLayoutOK() { weeklyOK = false }
+                    if let issue = weeklyEmbeddedPagesLayoutIssue() {
+                        embeddedOK = false
+                        if embeddedIssue.isEmpty { embeddedIssue = issue }
+                    }
                     if let issue = rootStatsLayoutIssue() {
                         statsOK = false
                         if statsIssue.isEmpty { statsIssue = issue }
@@ -2219,6 +3038,11 @@ final class SelfTestRunner {
             }
             expect(todoOK, "\(pct)% 字体下不同窗口宽高待办布局不重叠不溢出")
             expect(weeklyOK, "\(pct)% 字体下不同窗口宽高周计划布局不重叠不溢出")
+            expect(
+                embeddedOK,
+                "\(pct)% 字体下不同窗口宽高周复盘/周期/分类子页面布局不重叠不溢出"
+                    + (embeddedIssue.isEmpty ? "" : "（\(embeddedIssue)）")
+            )
             expect(
                 statsOK,
                 "\(pct)% 字体下不同窗口宽高统计布局不重叠不溢出"
@@ -2242,9 +3066,6 @@ final class SelfTestRunner {
                 ("添加单次任务", TaskEditorSheet.debugMakeAdd(store: weeklyStore, date: weeklyToday, recurring: false)),
                 ("添加周期任务", TaskEditorSheet.debugMakeAdd(store: weeklyStore, date: weeklyToday, recurring: true)),
                 ("新建周期模板", TemplateEditorSheet.debugMakeNew(store: weeklyStore, selectedDate: weeklyToday)),
-                ("周期任务管理", TemplateManagerSheet.debugMakePanel(store: weeklyStore)),
-                ("分类管理", CategoryManagerSheet.debugMakePanel(store: weeklyStore)),
-                ("周复盘", WeeklyReviewSheet.debugMakePanel(store: weeklyStore, weekStart: weeklyCurrentStart)),
                 ("执行记录详情", TaskExecutionDetailSheet.debugMakePanel(
                     occurrence: detailOccurrence,
                     calendar: weeklyStore.calendar
@@ -2626,11 +3447,63 @@ final class SelfTestRunner {
                 barLayoutOK = false
                 statsBarIssue = "统计页切换计时任务失败"
             }
+
+            // Switching to the embedded weekly subpages while timing must
+            // leave the running timer, ticker and global timer bar intact and
+            // lay each subpage out inside the shared main-window scroll area.
+            rootView.debugWeeklyTabButton.performClick(nil)
+            rootView.layoutSubtreeIfNeeded()
+            let subpages: [(String, PillButton, WeeklyPlanView.Subpage, NSView?)] = [
+                ("周复盘", weekly.debugReviewButton, .review, weekly.debugReviewPage),
+                ("周期", weekly.debugTemplatesButton, .templates, weekly.debugTemplatesPage),
+                ("分类", weekly.debugCategoriesButton, .categories, weekly.debugCategoriesPage)
+            ]
+            for (subpageName, button, page, _) in subpages {
+                button.performClick(nil)
+                rootView.layoutSubtreeIfNeeded()
+                let subOccurrence = weeklyStore.occurrence(id: task.id)
+                let subNow = weeklyStore.activeTimerStatus(
+                    at: baseDate.addingTimeInterval(12),
+                    monotonicNow: 1012
+                )
+                if subOccurrence?.timer?.state != .running
+                    || subOccurrence?.timer?.startedAt != startedAt
+                    || subNow?.status.effectiveSeconds != before?.status.effectiveSeconds
+                    || subNow?.status.remainingSeconds != before?.status.remainingSeconds
+                    || subOccurrence?.executions.isEmpty == false
+                    || weekly.debugActivePage != page
+                    || !button.isActivePage {
+                    keptTimer = false
+                }
+                let currentBar = rootView.debugTimerBar
+                if currentBar.isHidden
+                    || !rootView.debugTimerTickerActive
+                    || currentBar.titleText != "缩放计时自检"
+                    || !currentBar.debugToggleButton.isEnabled
+                    || !currentBar.debugCompleteButton.isEnabled
+                    || !currentBar.debugCancelButton.isEnabled {
+                    barLayoutOK = false
+                    if statsBarIssue.isEmpty { statsBarIssue = "计时中切入\(subpageName)页时底栏不可用" }
+                }
+                if let issue = weeklySubpageLayoutIssue(for: weekly) {
+                    barLayoutOK = false
+                    if statsBarIssue.isEmpty { statsBarIssue = "\(subpageName)：\(issue)" }
+                }
+            }
+            weekly.debugWeekViewButton.performClick(nil)
+            rootView.layoutSubtreeIfNeeded()
+            let backOccurrence = weeklyStore.occurrence(id: task.id)
+            if weekly.debugActivePage != .plan
+                || weekly.debugScrollView.documentView !== weekly.documentView
+                || backOccurrence?.timer?.state != .running
+                || backOccurrence?.timer?.startedAt != startedAt {
+                keptTimer = false
+            }
         }
-        expect(keptTimer, "计时期间调整窗口与字体不会停止、重置计时或产生重复记录")
+        expect(keptTimer, "计时期间调整窗口与字体、切换统计页及周计划子页面不会停止、重置计时或产生重复记录")
         expect(
             barLayoutOK,
-            "计时期间调整窗口与字体、切换统计页后底栏按钮仍不重叠、不溢出"
+            "计时期间调整窗口与字体、切换统计页及周计划子页面后底栏按钮仍可见、可操作、不重叠、不溢出"
                 + (statsBarIssue.isEmpty ? "" : "（\(statsBarIssue)）")
         )
 

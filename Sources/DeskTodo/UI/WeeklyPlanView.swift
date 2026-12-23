@@ -1701,6 +1701,13 @@ final class WeeklyPlanView: NSView {
         case generation
     }
 
+    enum Subpage: Equatable {
+        case plan
+        case review
+        case templates
+        case categories
+    }
+
     private let store: WeeklyPlanStore
     private let calendar: Calendar
     let navBar = WeekNavBarView()
@@ -1726,6 +1733,16 @@ final class WeeklyPlanView: NSView {
     /// date/week or browsing history turns this off so a later midnight or
     /// wake notification preserves the user's chosen day.
     private(set) var isFollowingToday = true
+    /// Currently displayed in-window subpage below the shared header/action
+    /// bar. The plan document, weekly review, template manager and category
+    /// manager are documents of the same outer scroll area; no secondary
+    /// windows/panels are created for these pages.
+    private(set) var activePage: Subpage = .plan
+    private var reviewPage: WeeklyReviewView?
+    private var templatesPage: TemplateManagerView?
+    private var categoriesPage: CategoryManagerView?
+    private var pageScrollOrigins: [Subpage: NSPoint] = [:]
+    private var isReloading = false
 
     private var navHeight: CGFloat { WeekNavBarView.preferredHeight }
     private var stripHeight: CGFloat { WeekDayStripView.preferredHeight }
@@ -1932,6 +1949,7 @@ final class WeeklyPlanView: NSView {
         weekViewButton.toolTip = isWeekExpanded
             ? "回到所选日期的单日视图"
             : "展开周一至周日的完整周计划"
+        updatePageButtonStates()
 
         // Flow action buttons into as many rows as needed so they never
         // overlap or leave the card at large font scales.
@@ -1988,17 +2006,76 @@ final class WeeklyPlanView: NSView {
         }
         let scrollTop = actionBottom + (hasError ? errorBanner.frame.height + Typography.spacing(4) : 0)
         scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: max(0, height - scrollTop))
-        refreshDocument()
+        layoutActiveDocument()
+    }
+
+    private func updatePageButtonStates() {
+        weekViewButton.isActivePage = activePage == .plan
+        reviewButton.isActivePage = activePage == .review
+        templatesButton.isActivePage = activePage == .templates
+        categoriesButton.isActivePage = activePage == .categories
+    }
+
+    /// Lays out whichever page is currently in the shared scroll area. The
+    /// subpage views are full-height documents: content taller than the
+    /// viewport scrolls with the card's same scroll view.
+    private func layoutActiveDocument() {
+        let contentSize = scrollView.contentSize
+        let width = max(1, contentSize.width)
+        let viewport = max(1, contentSize.height)
+        switch activePage {
+        case .plan:
+            if scrollView.documentView !== documentView {
+                scrollView.documentView = documentView
+            }
+            refreshDocument()
+        case .review:
+            let page = ensureReviewPage()
+            if scrollView.documentView !== page {
+                scrollView.documentView = page
+            }
+            let required = page.updateLayout(width: width)
+            page.frame = NSRect(x: 0, y: 0, width: width, height: max(required, viewport))
+        case .templates:
+            let page = ensureTemplatesPage()
+            if scrollView.documentView !== page {
+                scrollView.documentView = page
+            }
+            let required = page.updateLayout(width: width)
+            page.frame = NSRect(x: 0, y: 0, width: width, height: max(required, viewport))
+        case .categories:
+            let page = ensureCategoriesPage()
+            if scrollView.documentView !== page {
+                scrollView.documentView = page
+            }
+            let required = page.updateLayout(width: width)
+            page.frame = NSRect(x: 0, y: 0, width: width, height: max(required, viewport))
+        }
     }
 
     /// Re-reads the store and rebuilds the visible document. Safe to call even
     /// while the weekly tab is hidden; it only updates its own views.
     func reload() {
+        guard !isReloading else {
+            needsLayout = true
+            return
+        }
+        isReloading = true
+        defer { isReloading = false }
         syncState()
         calendarUpdates()
+        switch activePage {
+        case .review:
+            if let reviewPage { reviewPage.storeDidChangeExternally() }
+        case .templates:
+            if let templatesPage { templatesPage.storeDidChangeExternally() }
+        case .categories:
+            if let categoriesPage { categoriesPage.storeDidChangeExternally() }
+        case .plan:
+            break
+        }
         needsLayout = true
         layoutSubtreeIfNeeded()
-        refreshDocument()
         needsDisplay = true
     }
 
@@ -2057,7 +2134,6 @@ final class WeeklyPlanView: NSView {
         calendarUpdates()
         needsLayout = true
         layoutSubtreeIfNeeded()
-        refreshDocument()
         needsDisplay = true
     }
 
@@ -2119,24 +2195,32 @@ final class WeeklyPlanView: NSView {
     // MARK: Actions
 
     @objc private func addPressed() { openAddEditor() }
-    @objc private func weekViewPressed() { toggleWeekExpanded() }
-    @objc private func reviewPressed() { openReview() }
-    @objc private func templatesPressed() { openTemplates() }
-    @objc private func categoriesPressed() { openCategories() }
+    @objc private func weekViewPressed() {
+        if activePage == .plan {
+            toggleWeekExpanded()
+        } else {
+            showPage(.plan)
+        }
+    }
+    @objc private func reviewPressed() { showPage(.review) }
+    @objc private func templatesPressed() { showPage(.templates) }
+    @objc private func categoriesPressed() { showPage(.categories) }
 
     func toggleWeekExpanded() {
+        guard activePage == .plan else { return }
         isWeekExpanded.toggle()
         scrollToTop()
         needsLayout = true
         layoutSubtreeIfNeeded()
-        refreshDocument()
     }
 
     func setWeekExpanded(_ expanded: Bool) {
         guard isWeekExpanded != expanded else { return }
         isWeekExpanded = expanded
         scrollToTop()
-        refreshDocument()
+        if activePage == .plan {
+            refreshDocument()
+        }
     }
 
     private func scrollToTop() {
@@ -2163,46 +2247,137 @@ final class WeeklyPlanView: NSView {
         reload()
     }
 
-    private func openReview() {
+    // MARK: Embedded subpages
+
+    private func ensureReviewPage() -> WeeklyReviewView {
+        if let reviewPage { return reviewPage }
+        let page = WeeklyReviewView(store: store, weekStart: selectedWeekStart)
+        page.onOpenPlan = { [weak self] weekStart in
+            self?.handleReviewOpenPlan(weekStart)
+        }
+        page.onRequestLayout = { [weak self] in
+            self?.requestActivePageLayout()
+        }
+        reviewPage = page
+        return page
+    }
+
+    private func ensureTemplatesPage() -> TemplateManagerView {
+        if let templatesPage { return templatesPage }
+        let page = TemplateManagerView(store: store)
+        page.onNew = { [weak self] in
+            self?.presentNewTemplateEditor()
+        }
+        page.onEdit = { [weak self] id in
+            self?.presentEditTemplateEditor(id: id)
+        }
+        page.onRequestLayout = { [weak self] in
+            self?.requestActivePageLayout()
+        }
+        templatesPage = page
+        return page
+    }
+
+    private func ensureCategoriesPage() -> CategoryManagerView {
+        if let categoriesPage { return categoriesPage }
+        let page = CategoryManagerView(store: store)
+        page.onRequestLayout = { [weak self] in
+            self?.requestActivePageLayout()
+        }
+        categoriesPage = page
+        return page
+    }
+
+    private func requestActivePageLayout() {
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
+    /// Switches the shared scroll area to a subpage (or back to the plan).
+    /// The selected date/week stay intact; leaving the review page first runs
+    /// the existing autosave/retry/discard confirmation so drafts are safe.
+    func showPage(_ page: Subpage, preConfirmedReview: Bool = false) {
+        guard page != activePage else { return }
+        if activePage == .review && !preConfirmedReview {
+            guard ensureReviewPage().confirmSaveBeforeLeaving() else { return }
+        }
+        if let window,
+           let responder = window.firstResponder,
+           responder is NSTextView || responder is NSTextField {
+            window.makeFirstResponder(nil)
+        }
+        pageScrollOrigins[activePage] = scrollView.contentView.bounds.origin
+        activePage = page
+        switch page {
+        case .review:
+            ensureWeek(selectedWeekStart)
+            ensureReviewPage().open(weekStart: selectedWeekStart)
+        case .templates:
+            _ = ensureTemplatesPage()
+        case .categories:
+            ensureCategoriesPage().prepareForDisplay()
+        case .plan:
+            break
+        }
+        updatePageButtonStates()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        restoreScrollOrigin(for: page)
+        needsDisplay = true
+    }
+
+    private func restoreScrollOrigin(for page: Subpage) {
+        guard let document = scrollView.documentView else { return }
+        let viewport = scrollView.contentSize
+        let maxY = max(0, document.frame.height - viewport.height)
+        let saved = pageScrollOrigins[page] ?? .zero
+        let target = NSPoint(x: 0, y: min(max(0, saved.y), maxY))
+        scrollView.contentView.scroll(to: target)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func handleReviewOpenPlan(_ weekStart: LocalDate) {
+        let target = LocalDate.weekStart(for: weekStart, calendar: calendar)
+        clearError()
+        ensureWeek(target)
+        let offset = weekdayOffset(of: selectedDate)
+        selectedWeekStart = target
+        selectedDate = target.adding(days: offset, calendar: calendar)
+        isFollowingToday = (selectedDate == store.today && selectedWeekStart == store.currentWeekStart)
+        calendarUpdates()
+        showPage(.plan, preConfirmedReview: true)
+    }
+
+    private func presentNewTemplateEditor() {
         guard let window else { return }
-        let jumpWeek = WeeklyReviewSheet.present(
+        TemplateEditorSheet.presentNew(
             store: store,
-            weekStart: selectedWeekStart,
+            contextWeekStart: selectedWeekStart,
+            selectedDate: selectedDate,
             parentWindow: window
         )
-        if let jumpWeek, jumpWeek != selectedWeekStart {
-            selectWeek(startingAt: jumpWeek, selecting: nil)
-        } else {
-            reload()
-        }
-    }
-
-    private func openTemplates() {
-        guard let window else { return }
-        while true {
-            switch TemplateManagerSheet.present(store: store, parentWindow: window) {
-            case .done:
-                reload()
-                return
-            case .newTemplate:
-                TemplateEditorSheet.presentNew(
-                    store: store,
-                    contextWeekStart: selectedWeekStart,
-                    selectedDate: selectedDate,
-                    parentWindow: window
-                )
-            case .editTemplate(let id):
-                if let template = store.templates.first(where: { $0.id == id }) {
-                    TemplateEditorSheet.presentEdit(store: store, template: template, parentWindow: window)
-                }
-            }
-        }
-    }
-
-    private func openCategories() {
-        guard let window else { return }
-        CategoryManagerSheet.present(store: store, parentWindow: window)
         reload()
+    }
+
+    private func presentEditTemplateEditor(id: UUID) {
+        guard let window, let template = store.templates.first(where: { $0.id == id }) else { return }
+        TemplateEditorSheet.presentEdit(store: store, template: template, parentWindow: window)
+        reload()
+    }
+
+    /// Called by RootView before switching to another top-level tab. A review
+    /// with unsaved notes is auto-saved (with the existing retry/discard
+    /// prompt on failure); returning to the weekly tab lands on the plan page
+    /// with the selected date/week and scroll position preserved.
+    @discardableResult
+    func prepareToLeaveTab() -> Bool {
+        if activePage == .review {
+            guard ensureReviewPage().confirmSaveBeforeLeaving() else { return false }
+        }
+        if activePage != .plan {
+            showPage(.plan, preConfirmedReview: true)
+        }
+        return true
     }
 
     // MARK: Debug hooks
@@ -2237,8 +2412,17 @@ final class WeeklyPlanView: NSView {
     var debugScrollView: NSScrollView { scrollView }
     var debugAddButton: NSButton { addButton }
     var debugWeekViewButton: PillButton { weekViewButton }
-    var debugReviewButton: NSButton { reviewButton }
-    var debugTemplatesButton: NSButton { templatesButton }
-    var debugCategoriesButton: NSButton { categoriesButton }
+    var debugReviewButton: PillButton { reviewButton }
+    var debugTemplatesButton: PillButton { templatesButton }
+    var debugCategoriesButton: PillButton { categoriesButton }
     var debugActionButtons: [NSButton] { actionButtons }
+    var debugActivePage: Subpage { activePage }
+    var debugReviewPage: WeeklyReviewView? { reviewPage }
+    var debugTemplatesPage: TemplateManagerView? { templatesPage }
+    var debugCategoriesPage: CategoryManagerView? { categoriesPage }
+    var debugActiveDocument: NSView? { scrollView.documentView }
+    var debugPlanDocumentView: WeeklyPlanDocumentView { documentView }
+    var debugPageScrollY: CGFloat { scrollView.contentView.bounds.origin.y }
+    func debugShowPage(_ page: Subpage) { showPage(page) }
+    func debugPrepareToLeaveTab() -> Bool { prepareToLeaveTab() }
 }
