@@ -110,4 +110,15 @@ enum Typography {
     static var templateTitle: NSFont { system(13, weight: .medium) }
     static var errorBanner: NSFont { system(11, weight: .medium) }
     static var weekdayToggle: NSFont { system(12, weight: .medium) }
+
+    // Time statistics page
+    static var statsRange: NSFont { system(13, weight: .semibold) }
+    static var statsDonutTotal: NSFont { system(17, weight: .semibold) }
+    static var statsDonutCaption: NSFont { system(10.5, weight: .medium) }
+    static var statsLegendName: NSFont { system(13, weight: .medium) }
+    static var statsLegendMeta: NSFont { system(11.5, weight: .regular) }
+    static var statsDetailTitle: NSFont { system(13, weight: .semibold) }
+    static var statsDetailMeta: NSFont { system(11.5, weight: .regular) }
+    static var statsEmptyTitle: NSFont { system(15, weight: .semibold) }
+    static var statsEmptyBody: NSFont { system(12, weight: .regular) }
 }

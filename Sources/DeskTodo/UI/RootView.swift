@@ -9,6 +9,7 @@ final class TodoScrollView: NSScrollView {
 enum CardTab {
     case todo
     case weekly
+    case stats
 }
 
 enum FontScaleCommand {
@@ -63,11 +64,14 @@ final class RootView: NSView, NSTextFieldDelegate {
     private let closeButton: IconButton
     private let todoTabButton = TabButton(frame: .zero)
     private let weeklyTabButton = TabButton(frame: .zero)
+    private let statsTabButton = TabButton(frame: .zero)
     private let inputContainer = InputContainerView()
     private let scrollView = TodoScrollView()
     private let listView = ListView()
     /// Created lazily the first time the weekly tab is opened.
     private(set) var weeklyView: WeeklyPlanView?
+    /// Created lazily the first time the statistics tab is opened.
+    private(set) var statsView: TimeStatsView?
     private let timerBar = GlobalTimerBarView()
     private var timerTicker: Timer?
     private var overtimeAlertKey: String?
@@ -145,10 +149,17 @@ final class RootView: NSView, NSTextFieldDelegate {
 
         weeklyTabButton.titleText = "周计划"
         weeklyTabButton.isSelected = false
-        weeklyTabButton.toolTip = "每周计划、统计与复盘（⌘2）"
+        weeklyTabButton.toolTip = "每周计划与复盘（⌘2）"
         weeklyTabButton.target = self
         weeklyTabButton.action = #selector(weeklyTabPressed)
         addSubview(weeklyTabButton)
+
+        statsTabButton.titleText = "统计"
+        statsTabButton.isSelected = false
+        statsTabButton.toolTip = "时间统计（⌘3）"
+        statsTabButton.target = self
+        statsTabButton.action = #selector(statsTabPressed)
+        addSubview(statsTabButton)
 
         inputContainer.onClick = { [weak self] in self?.focusInput() }
         inputContainer.textField.delegate = self
@@ -213,8 +224,9 @@ final class RootView: NSView, NSTextFieldDelegate {
     var debugPinButton: NSButton { pinButton }
     var debugCloseButton: NSButton { closeButton }
     var debugList: ListView { listView }
-    var debugTodoTabButton: NSButton { todoTabButton }
-    var debugWeeklyTabButton: NSButton { weeklyTabButton }
+    var debugTodoTabButton: TabButton { todoTabButton }
+    var debugWeeklyTabButton: TabButton { weeklyTabButton }
+    var debugStatsTabButton: TabButton { statsTabButton }
     var debugActiveTab: CardTab { activeTab }
     var debugInputHidden: Bool { inputContainer.isHidden }
     var debugTodoListHidden: Bool { scrollView.isHidden }
@@ -250,6 +262,10 @@ final class RootView: NSView, NSTextFieldDelegate {
                 : "今日 \(stats.completedCount)/\(stats.totalCount) · \(percent)%"
             hint = "⌘1 待办"
             ratio = stats.totalCount == 0 ? nil : CGFloat(stats.completionRate)
+        } else if activeTab == .stats {
+            summary = "按实际时长统计"
+            hint = "⌘1 待办"
+            ratio = nil
         } else {
             let done = store.completedCount
             let total = store.totalCount
@@ -352,7 +368,10 @@ final class RootView: NSView, NSTextFieldDelegate {
         if activeTab == .todo {
             return "还有 999 件事"
         }
-        return "本周完成 999 / 999"
+        if activeTab == .weekly {
+            return "本周完成 999 / 999"
+        }
+        return "按实际时长统计"
     }
 
     override func layout() {
@@ -380,6 +399,7 @@ final class RootView: NSView, NSTextFieldDelegate {
         let tabFont = Typography.tab
         let todoTabWidth = max(Typography.spacing(64), Draw.textSize("待办", font: tabFont).width + Typography.spacing(20))
         let weeklyTabWidth = max(Typography.spacing(76), Draw.textSize("周计划", font: tabFont).width + Typography.spacing(20))
+        let statsTabWidth = max(Typography.spacing(56), Draw.textSize("统计", font: tabFont).width + Typography.spacing(20))
         let tabY = metrics.tabRowTop + (metrics.tabHeight - metrics.tabButtonHeight) / 2
         todoTabButton.frame = NSRect(
             x: Typography.spacing(16),
@@ -391,6 +411,12 @@ final class RootView: NSView, NSTextFieldDelegate {
             x: todoTabButton.frame.maxX + Typography.spacing(4),
             y: tabY,
             width: weeklyTabWidth,
+            height: metrics.tabButtonHeight
+        )
+        statsTabButton.frame = NSRect(
+            x: weeklyTabButton.frame.maxX + Typography.spacing(4),
+            y: tabY,
+            width: statsTabWidth,
             height: metrics.tabButtonHeight
         )
 
@@ -411,6 +437,12 @@ final class RootView: NSView, NSTextFieldDelegate {
         )
         scrollView.frame = NSRect(x: 0, y: scrollTop, width: width, height: max(0, footerTop - scrollTop))
         weeklyView?.frame = NSRect(
+            x: 0,
+            y: metrics.weeklyTop,
+            width: width,
+            height: max(0, footerTop - metrics.weeklyTop)
+        )
+        statsView?.frame = NSRect(
             x: 0,
             y: metrics.weeklyTop,
             width: width,
@@ -437,7 +469,7 @@ final class RootView: NSView, NSTextFieldDelegate {
         }
         inputContainer.applyTypographyChange()
         updatePinButton()
-        for button in [pinButton, closeButton, todoTabButton, weeklyTabButton] as [NSButton] {
+        for button in [pinButton, closeButton, todoTabButton, weeklyTabButton, statsTabButton] as [NSButton] {
             button.invalidateIntrinsicContentSize()
         }
         needsLayout = true
@@ -452,6 +484,7 @@ final class RootView: NSView, NSTextFieldDelegate {
         layoutSubtreeIfNeeded()
         refreshListIfNeeded(force: true)
         weeklyView?.reload()
+        statsView?.reload()
         needsDisplay = true
     }
 
@@ -474,10 +507,28 @@ final class RootView: NSView, NSTextFieldDelegate {
         return view
     }
 
+    private func ensureStatsView() -> TimeStatsView {
+        if let statsView {
+            return statsView
+        }
+        let metrics = chromeMetrics(forWidth: max(1, bounds.width))
+        let footerTop = bounds.height - metrics.footerHeight
+        let top = metrics.weeklyTop
+        let view = TimeStatsView(
+            frame: NSRect(x: 0, y: top, width: max(1, bounds.width), height: max(0, footerTop - top)),
+            store: weeklyStore
+        )
+        view.isHidden = activeTab != .stats
+        addSubview(view)
+        statsView = view
+        return view
+    }
+
     func selectTab(_ tab: CardTab) {
         activeTab = tab
         todoTabButton.isSelected = tab == .todo
         weeklyTabButton.isSelected = tab == .weekly
+        statsTabButton.isSelected = tab == .stats
         inputContainer.isHidden = tab != .todo
         scrollView.isHidden = tab != .todo
 
@@ -488,8 +539,17 @@ final class RootView: NSView, NSTextFieldDelegate {
         } else {
             weeklyView?.isHidden = true
         }
+        if tab == .stats {
+            let view = ensureStatsView()
+            view.isHidden = false
+        } else {
+            statsView?.isHidden = true
+        }
         needsLayout = true
         layoutSubtreeIfNeeded()
+        if tab == .stats {
+            statsView?.reload()
+        }
         needsDisplay = true
     }
 
@@ -534,6 +594,10 @@ final class RootView: NSView, NSTextFieldDelegate {
         selectTab(.weekly)
     }
 
+    @objc private func statsTabPressed() {
+        selectTab(.stats)
+    }
+
     @objc private func closePressed() {
         onHide?()
     }
@@ -545,6 +609,7 @@ final class RootView: NSView, NSTextFieldDelegate {
         // weekly view update (following today or preserving a history view).
         weeklyStore.ensureCurrentWeek()
         weeklyView?.handleDayOrWakeChange()
+        statsView?.handleDayOrWakeChange()
     }
 
     @objc private func systemWillSleep(_ notification: Notification) {
@@ -778,6 +843,9 @@ final class RootView: NSView, NSTextFieldDelegate {
                 case "2":
                     selectTab(.weekly)
                     return true
+                case "3":
+                    selectTab(.stats)
+                    return true
                 case "n":
                     focusInput()
                     return true
@@ -917,7 +985,7 @@ final class RootView: NSView, NSTextFieldDelegate {
             } else {
                 statusText = "还有 \(pending) 件事"
             }
-        } else {
+        } else if activeTab == .weekly {
             let stats = weeklyStore.weekStats(weekStarting: weeklyStore.currentWeekStart)
             if stats.totalCount == 0 {
                 statusText = "本周还没有计划"
@@ -926,6 +994,8 @@ final class RootView: NSView, NSTextFieldDelegate {
             } else {
                 statusText = "本周完成 \(stats.completedCount) / \(stats.totalCount)"
             }
+        } else {
+            statusText = "按实际时长统计"
         }
         let statusWidth = max(60, bounds.width - dateX - Typography.spacing(18))
         let statusStyle = NSMutableParagraphStyle()

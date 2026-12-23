@@ -169,6 +169,67 @@ public final class WeeklyPlanStore {
             ?? TaskCategory.otherID
     }
 
+    /// Raw actual-learning seconds split by source. The active timer is not
+    /// part of this: only manual entries and completed execution records count.
+    private struct ActualTimeBreakdown {
+        let manualSeconds: TimeInterval
+        let timerSeconds: TimeInterval
+        let legacySeconds: TimeInterval
+        let executionCount: Int
+
+        var totalSeconds: TimeInterval {
+            manualSeconds + timerSeconds + legacySeconds
+        }
+    }
+
+    private func actualTimeBreakdown(
+        manual: Int?,
+        executions: [WeeklyTaskExecution],
+        migration: LegacyActualMinutesMigration?
+    ) -> (breakdown: ActualTimeBreakdown, recorded: Bool)? {
+        if let migration {
+            let included = min(max(0, migration.includedExecutionCount), executions.count)
+            let newExecutions = executions[included...]
+            let legacyMinutes = migration.originalActualMinutes
+            let legacySeconds = TimeInterval(max(0, legacyMinutes ?? 0) * 60)
+            let manualSeconds = TimeInterval(max(0, manual ?? 0) * 60)
+            let timerSeconds = newExecutions.reduce(0) {
+                $0 + max(0, $1.effectiveSeconds)
+            }
+            let recorded = legacyMinutes != nil || manual != nil || !newExecutions.isEmpty
+            guard recorded else { return nil }
+            return (
+                ActualTimeBreakdown(
+                    manualSeconds: manualSeconds,
+                    timerSeconds: timerSeconds,
+                    legacySeconds: legacySeconds,
+                    executionCount: newExecutions.count
+                ),
+                true
+            )
+        }
+        let manualSeconds = TimeInterval(max(0, manual ?? 0) * 60)
+        let timerSeconds = executions.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
+        guard manual != nil || !executions.isEmpty else { return nil }
+        return (
+            ActualTimeBreakdown(
+                manualSeconds: manualSeconds,
+                timerSeconds: timerSeconds,
+                legacySeconds: 0,
+                executionCount: executions.count
+            ),
+            true
+        )
+    }
+
+    private func actualTimeBreakdown(for occurrence: WeeklyTaskOccurrence) -> ActualTimeBreakdown? {
+        actualTimeBreakdown(
+            manual: occurrence.manualActualMinutes,
+            executions: occurrence.executions,
+            migration: occurrence.actualMinutesMigration
+        )?.breakdown
+    }
+
     /// Returns the raw actual-learning seconds that should count toward
     /// statistics and whether anything was recorded at all. Legacy migration
     /// records preserve their original total and only count executions appended
@@ -178,23 +239,12 @@ public final class WeeklyPlanStore {
         executions: [WeeklyTaskExecution],
         migration: LegacyActualMinutesMigration?
     ) -> (seconds: TimeInterval, recorded: Bool)? {
-        if let migration {
-            let included = min(max(0, migration.includedExecutionCount), executions.count)
-            let newExecutions = executions[included...]
-            let legacyMinutes = migration.originalActualMinutes
-            let legacySeconds = TimeInterval(max(0, legacyMinutes ?? 0) * 60)
-            let manualSeconds = TimeInterval(max(0, manual ?? 0) * 60)
-            let newTimerSeconds = newExecutions.reduce(0) {
-                $0 + max(0, $1.effectiveSeconds)
-            }
-            let recorded = legacyMinutes != nil || manual != nil || !newExecutions.isEmpty
-            guard recorded else { return nil }
-            return (legacySeconds + manualSeconds + newTimerSeconds, true)
-        }
-        let manualSeconds = TimeInterval(max(0, manual ?? 0) * 60)
-        let timerSeconds = executions.reduce(0) { $0 + max(0, $1.effectiveSeconds) }
-        guard manual != nil || !executions.isEmpty else { return nil }
-        return (manualSeconds + timerSeconds, true)
+        guard let entry = actualTimeBreakdown(
+            manual: manual,
+            executions: executions,
+            migration: migration
+        ) else { return nil }
+        return (entry.breakdown.totalSeconds, entry.recorded)
     }
 
     private func actualContribution(
@@ -1827,6 +1877,84 @@ public final class WeeklyPlanStore {
             actualMinutes: WeeklyTimerFormat.roundedMinutes(weekSeconds),
             actualRecordedCount: weekRecordedCount,
             categoryDurations: categoryDurations
+        )
+    }
+
+    /// Day / week / month actual execution time grouped by task category.
+    /// Aggregation uses raw effective seconds from completed executions and
+    /// manual actual entries (or migrated legacy totals) before any rounding;
+    /// occurrences without positive actual time are omitted. Reading is pure:
+    /// no week is generated and no timer is touched.
+    public func timeStats(
+        for rawDate: LocalDate,
+        granularity: TimeStatsGranularity
+    ) -> TimeStats {
+        let range = granularity.range(containing: rawDate, calendar: calendar)
+        let validCategoryIds = Set(categories.map(\.id))
+        let fallback = fallbackCategoryId()
+        var categoryOrder: [UUID: Int] = [:]
+        for (index, category) in categories.enumerated() {
+            categoryOrder[category.id] = index
+        }
+        var tasksByCategory: [UUID: [TaskTimeStat]] = [:]
+        var secondsByCategory: [UUID: TimeInterval] = [:]
+        var totalSeconds: TimeInterval = 0
+        var recordedTaskCount = 0
+        var seenOccurrenceIds = Set<UUID>()
+
+        for week in weeks {
+            for occurrence in week.occurrences where range.contains(occurrence.date) {
+                guard seenOccurrenceIds.insert(occurrence.id).inserted else { continue }
+                guard let breakdown = actualTimeBreakdown(for: occurrence) else { continue }
+                let seconds = breakdown.totalSeconds
+                guard seconds > 0 else { continue }
+                let categoryId = validCategoryIds.contains(occurrence.categoryId)
+                    ? occurrence.categoryId
+                    : fallback
+                let task = TaskTimeStat(
+                    id: occurrence.id,
+                    title: occurrence.title,
+                    date: occurrence.date,
+                    categoryId: categoryId,
+                    manualSeconds: breakdown.manualSeconds,
+                    timerSeconds: breakdown.timerSeconds,
+                    legacySeconds: breakdown.legacySeconds,
+                    executionCount: breakdown.executionCount
+                )
+                tasksByCategory[categoryId, default: []].append(task)
+                secondsByCategory[categoryId, default: 0] += seconds
+                totalSeconds += seconds
+                recordedTaskCount += 1
+            }
+        }
+
+        let categoryStats: [CategoryTimeStat] = categories.compactMap { category in
+            guard let seconds = secondsByCategory[category.id], seconds > 0 else { return nil }
+            let tasks = tasksByCategory[category.id] ?? []
+            return CategoryTimeStat(
+                categoryId: category.id,
+                name: category.name,
+                colorHex: category.colorHex,
+                totalSeconds: seconds,
+                tasks: tasks,
+                fraction: totalSeconds > 0 ? seconds / totalSeconds : 0
+            )
+        }.sorted { lhs, rhs in
+            if abs(lhs.totalSeconds - rhs.totalSeconds) > 1e-9 {
+                return lhs.totalSeconds > rhs.totalSeconds
+            }
+            let left = categoryOrder[lhs.categoryId] ?? Int.max
+            let right = categoryOrder[rhs.categoryId] ?? Int.max
+            return left < right
+        }
+
+        return TimeStats(
+            granularity: granularity,
+            anchorDate: rawDate,
+            range: range,
+            totalSeconds: totalSeconds,
+            recordedTaskCount: recordedTaskCount,
+            categories: categoryStats
         )
     }
 

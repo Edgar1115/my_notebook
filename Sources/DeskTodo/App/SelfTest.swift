@@ -69,6 +69,7 @@ final class SelfTestRunner {
         checkFontScaleAndAdaptiveLayouts()
         checkAppearanceSettingsAndMenus()
         checkTimerSurvivesWindowAndFontAdjustments()
+        checkTimeStatsTab()
 
         print("")
         if failures.isEmpty {
@@ -1656,7 +1657,8 @@ final class SelfTestRunner {
             rootView.debugPinButton,
             rootView.debugCloseButton,
             rootView.debugTodoTabButton,
-            rootView.debugWeeklyTabButton
+            rootView.debugWeeklyTabButton,
+            rootView.debugStatsTabButton
         ]
         for button in headerButtons {
             let rect = button.convert(button.bounds, to: rootView)
@@ -2193,6 +2195,8 @@ final class SelfTestRunner {
             ]
             var todoOK = true
             var weeklyOK = true
+            var statsOK = true
+            var statsIssue = ""
             for width in widthCandidates {
                 for height in heightCandidates {
                     let clampedWidth = min(max(width, minSize.width), maxSize.width)
@@ -2207,10 +2211,19 @@ final class SelfTestRunner {
                     rootView.layoutSubtreeIfNeeded()
                     if !rootTodoLayoutOK() { todoOK = false }
                     if !weeklyLayoutOK() { weeklyOK = false }
+                    if let issue = rootStatsLayoutIssue() {
+                        statsOK = false
+                        if statsIssue.isEmpty { statsIssue = issue }
+                    }
                 }
             }
             expect(todoOK, "\(pct)% 字体下不同窗口宽高待办布局不重叠不溢出")
             expect(weeklyOK, "\(pct)% 字体下不同窗口宽高周计划布局不重叠不溢出")
+            expect(
+                statsOK,
+                "\(pct)% 字体下不同窗口宽高统计布局不重叠不溢出"
+                    + (statsIssue.isEmpty ? "" : "（\(statsIssue)）")
+            )
             rootView.debugWeeklyTabButton.performClick(nil)
             let weekly = rootView.weeklyView
             let weekExpandedOK: Bool = {
@@ -2520,6 +2533,7 @@ final class SelfTestRunner {
         let scales: [CGFloat] = [1.25, 1.5, 2.0, 0.75, 1.0]
         var keptTimer = true
         var barLayoutOK = true
+        var statsBarIssue = ""
         for scale in scales {
             rootView.onSetFontScale?(Double(scale))
             let minSize = WindowGeometry.minimumSize(fontScale: scale)
@@ -2580,9 +2594,45 @@ final class SelfTestRunner {
                 }
             }
             if !weeklyLayoutOK() { barLayoutOK = false }
+
+            // Switching to the stats tab while timing must keep the running
+            // timer, ticker and global timer bar untouched, and the running
+            // timer must not be counted before a record exists.
+            rootView.debugStatsTabButton.performClick(nil)
+            rootView.layoutSubtreeIfNeeded()
+            if let statsView = rootView.statsView {
+                let stillRunning = weeklyStore.occurrence(id: task.id)?.timer?.state == .running
+                let statsNow = weeklyStore.activeTimerStatus(
+                    at: baseDate.addingTimeInterval(12),
+                    monotonicNow: 1012
+                )
+                let statsTasks = statsView.debugCurrentStats.categories.flatMap(\.tasks)
+                if !stillRunning
+                    || statsNow?.status.effectiveSeconds != before?.status.effectiveSeconds
+                    || statsTasks.contains(where: { $0.id == task.id }) {
+                    keptTimer = false
+                }
+                if rootView.debugTimerBar.isHidden
+                    || !rootView.debugTimerTickerActive
+                    || rootView.debugTimerBar.titleText != "缩放计时自检" {
+                    barLayoutOK = false
+                }
+                if let issue = statsLayoutIssue(for: statsView) {
+                    barLayoutOK = false
+                    if statsBarIssue.isEmpty { statsBarIssue = issue }
+                }
+            } else {
+                keptTimer = false
+                barLayoutOK = false
+                statsBarIssue = "统计页切换计时任务失败"
+            }
         }
         expect(keptTimer, "计时期间调整窗口与字体不会停止、重置计时或产生重复记录")
-        expect(barLayoutOK, "计时期间调整窗口与字体后底栏按钮仍不重叠、不溢出")
+        expect(
+            barLayoutOK,
+            "计时期间调整窗口与字体、切换统计页后底栏按钮仍不重叠、不溢出"
+                + (statsBarIssue.isEmpty ? "" : "（\(statsBarIssue)）")
+        )
 
         expect(
             weeklyStore.completeTimedTask(
@@ -2601,9 +2651,826 @@ final class SelfTestRunner {
         )
         rootView.reloadAll()
         rootView.layoutSubtreeIfNeeded()
+        rootView.debugStatsTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        let refreshedStats = rootView.statsView?.debugCurrentStats
+        let refreshedTask = refreshedStats?.categories.flatMap(\.tasks).first(where: { $0.id == task.id })
+        expect(
+            refreshedTask?.totalSeconds == 20
+                && refreshedTask?.executionCount == 1
+                && refreshedStats?.categories.flatMap(\.tasks).filter { $0.id == task.id }.count == 1,
+            "运行中的计时不提前计入统计，手动完成生成执行记录后统计自动刷新且只计一次"
+        )
         _ = weeklyStore.deleteOccurrence(id: task.id)
         rootView.reloadAll()
         rootView.debugTodoTabButton.performClick(nil)
+    }
+
+    private func rootStatsLayoutIssue() -> String? {
+        rootView.debugStatsTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        guard let stats = rootView.statsView else { return "找不到统计视图" }
+        return statsLayoutIssue(for: stats)
+    }
+
+    /// Verifies the stats page's visible geometry at the current size: header
+    /// flow wrap, responsive donut/legend placement, chart sectors/center
+    /// text, legend rows, detail card and empty state all stay in bounds
+    /// without overlapping each other or overflowing the scroll document.
+    private func statsLayoutIssue(for stats: TimeStatsView) -> String? {
+        stats.needsLayout = true
+        stats.layoutSubtreeIfNeeded()
+        let bounds = stats.bounds
+        guard bounds.width > 50, bounds.height > 60 else {
+            return "统计视图尺寸过小 \(bounds.size)"
+        }
+        let scroll = stats.debugScrollView
+        let doc = stats.debugDocumentView
+        let scrollFrame = scroll.frame
+        if scrollFrame.minX < -0.5 || scrollFrame.minY < -0.5
+            || abs(scrollFrame.width - bounds.width) > 1
+            || abs(scrollFrame.height - bounds.height) > 1 {
+            return "统计滚动区未铺满视图 \(scrollFrame) / \(bounds.size)"
+        }
+        let docWidth = doc.bounds.width
+        let docHeight = doc.frame.height
+        let visibleHeight = scroll.contentSize.height
+        if doc.frame.minX < -0.5 || doc.frame.maxX > scrollFrame.width + 1 {
+            return "统计文档水平溢出 \(doc.frame) / \(scrollFrame)"
+        }
+        if docHeight < visibleHeight - 0.5 || docHeight < 1 {
+            return "统计文档高度不足 \(docHeight) < \(visibleHeight)"
+        }
+        let sideInset = Typography.spacing(14)
+        let contentWidth = docWidth - sideInset * 2
+        if contentWidth < 40 { return "统计内容宽度过小 \(contentWidth)" }
+
+        // Header: period selector + history buttons, allowed to wrap.
+        let headerViews: [NSView] = [
+            stats.periodSelector, stats.prevButton, stats.todayButton, stats.nextButton
+        ]
+        for view in headerViews where !view.isHidden {
+            let frame = view.frame
+            let intrinsic = view.intrinsicContentSize
+            if frame.minX < sideInset - 0.5 || frame.maxX > docWidth - sideInset + 0.5
+                || frame.minY < -0.5 || frame.maxY > docHeight + 0.5 {
+                return "统计头部控件溢出 \(type(of: view)) \(frame)"
+            }
+            if frame.height + 0.5 < intrinsic.height {
+                return "统计头部控件高度不足 \(type(of: view)) \(frame.height) < \(intrinsic.height)"
+            }
+            if intrinsic.width <= contentWidth + 0.5 && frame.width + 0.5 < intrinsic.width {
+                return "统计头部控件宽度不足 \(type(of: view)) \(frame.width) < \(intrinsic.width)"
+            }
+        }
+        for i in headerViews.indices {
+            for j in headerViews.indices where j > i {
+                let a = headerViews[i].frame
+                let b = headerViews[j].frame
+                if a.intersects(b.insetBy(dx: 0.5, dy: 0.5)) {
+                    return "统计头部控件重叠 \(type(of: headerViews[i])) / \(type(of: headerViews[j]))"
+                }
+            }
+        }
+        if stats.periodSelector.frame.height + 0.5 < StatsPeriodSelector.preferredHeight() {
+            return "统计周期选择器高度不足"
+        }
+
+        let rangeFrame = stats.rangeLabel.frame
+        if rangeFrame.minX < sideInset - 0.5
+            || rangeFrame.maxX > docWidth - sideInset + 0.5
+            || rangeFrame.minY < -0.5 || rangeFrame.maxY > docHeight + 0.5 {
+            return "统计日期标题溢出 \(rangeFrame)"
+        }
+        let expectedRangeHeight = stats.rangeLabel.height(for: rangeFrame.width)
+        if rangeFrame.height + 1.0 < expectedRangeHeight
+            || stats.rangeLabel.titleText.isEmpty {
+            return "统计日期标题高度不足 \(rangeFrame.height) < \(expectedRangeHeight)"
+        }
+        for view in headerViews where !view.isHidden {
+            if view.frame.maxY > rangeFrame.minY + 0.5 {
+                return "统计日期标题与头部控件重叠"
+            }
+        }
+
+        let current = stats.debugCurrentStats
+        if current.isEmpty {
+            if stats.emptyView.isHidden || !stats.chartView.isHidden
+                || !stats.legendView.isHidden || !stats.detailView.isHidden {
+                return "统计空状态显隐不正确"
+            }
+            if !stats.chartView.debugSectors.isEmpty {
+                return "统计空状态不应生成扇区"
+            }
+            let frame = stats.emptyView.frame
+            if frame.minX < sideInset - 0.5 || frame.maxX > docWidth - sideInset + 0.5
+                || frame.minY < rangeFrame.maxY - 0.5 || frame.maxY > docHeight + 0.5 {
+                return "统计空状态溢出 \(frame)"
+            }
+            let ring = stats.emptyView.ringRect
+            let title = stats.emptyView.titleRect
+            let body = stats.emptyView.bodyRect
+            if ring.width < 20 || ring.height < 20
+                || ring.minX < -0.5 || ring.maxX > frame.width + 0.5
+                || ring.maxY > frame.height + 0.5
+                || title.minX < -0.5 || title.maxX > frame.width + 0.5
+                || title.maxY > frame.height + 0.5
+                || body.minX < -0.5 || body.maxX > frame.width + 0.5
+                || body.maxY > frame.height + 0.5
+                || title.minY < ring.maxY - 0.5 || body.minY < title.maxY - 0.5 {
+                return "统计空状态内容溢出或重叠"
+            }
+            if stats.debugContentBottom > docHeight + 1 {
+                return "统计空状态内容超出文档"
+            }
+            return nil
+        }
+
+        if !stats.emptyView.isHidden || stats.chartView.isHidden || stats.legendView.isHidden {
+            return "统计有数据时显隐不正确"
+        }
+        let chartFrame = stats.chartView.frame
+        let legendFrame = stats.legendView.frame
+        if abs(chartFrame.width - chartFrame.height) > 0.5 || chartFrame.width < 30 {
+            return "环形图尺寸异常 \(chartFrame)"
+        }
+        if chartFrame.minX < sideInset - 0.5 || chartFrame.maxX > docWidth - sideInset + 0.5
+            || chartFrame.minY < rangeFrame.maxY - 0.5 || chartFrame.maxY > docHeight + 0.5 {
+            return "环形图溢出 \(chartFrame)"
+        }
+        if legendFrame.minX < sideInset - 0.5 || legendFrame.maxX > docWidth - sideInset + 0.5
+            || legendFrame.minY < rangeFrame.maxY - 0.5 || legendFrame.maxY > docHeight + 0.5 {
+            return "图例溢出 \(legendFrame)"
+        }
+
+        // Sectors: one per category using raw fractions and category colors.
+        let categories = current.categories
+        let sectors = stats.chartView.debugSectors
+        if sectors.count != categories.count {
+            return "扇区数量 \(sectors.count) != 分类数量 \(categories.count)"
+        }
+        if abs(stats.chartView.totalSeconds - current.totalSeconds) > 0.01
+            || stats.chartView.totalText.isEmpty {
+            return "环形图总时长与统计数据不一致"
+        }
+        let categorySum = categories.reduce(0) { $0 + $1.totalSeconds }
+        if abs(categorySum - current.totalSeconds) > 0.01 {
+            return "分类时长之和与总时长不一致"
+        }
+        let fractionSum = categories.reduce(0.0) { $0 + $1.fraction }
+        if abs(fractionSum - 1) > 0.000_01 {
+            return "分类占比之和不为 1"
+        }
+        if statisticsOrderBroken(categories) {
+            return "分类未按实际时长从高到低排列"
+        }
+        let twoPi = CGFloat.pi * 2
+        if abs((sectors.first?.startAngle ?? 0) - CGFloat.pi / 2) > 0.001 {
+            return "环形图未从顶部开始"
+        }
+        for (index, category) in categories.enumerated() {
+            let sector = sectors[index]
+            if sector.categoryId != category.categoryId || sector.colorHex != category.colorHex {
+                return "扇区分类或颜色不匹配"
+            }
+            if abs(sector.fraction - category.fraction) > 0.000_001 {
+                return "扇区占比使用值不匹配"
+            }
+            let sweep = abs(sector.startAngle - sector.endAngle)
+            let normalized = fractionSum > 0 ? category.fraction / fractionSum : 0
+            if abs(sweep - CGFloat(normalized) * twoPi) > 0.002 {
+                return "扇区角度与占比不一致"
+            }
+        }
+        if abs((sectors.last?.endAngle ?? 0) - (CGFloat.pi / 2 - twoPi)) > 0.002 {
+            return "环形图未闭合"
+        }
+
+        // Center total text stays inside the ring hole at all font scales.
+        let layout = stats.chartView.centerTextLayout()
+        let center = stats.chartView.debugChartCenter
+        let inner = stats.chartView.debugInnerRadius
+        let outer = stats.chartView.debugOuterRadius
+        if inner <= 0 || outer <= inner {
+            return "环形图内外半径异常"
+        }
+        for rect in [layout.total, layout.caption] {
+            if rect.minX < center.x - inner - 1 || rect.maxX > center.x + inner + 1
+                || rect.minY < center.y - inner - 1 || rect.maxY > center.y + inner + 1
+                || rect.minX < -0.5 || rect.maxX > chartFrame.width + 0.5
+                || rect.minY < -0.5 || rect.maxY > chartFrame.height + 0.5 {
+                return "环形图中心文字超出内圈 \(rect)"
+            }
+        }
+
+        // Legend rows: count, bounds and wrapping.
+        if stats.legendView.debugRowCount != categories.count {
+            return "图例行数不匹配"
+        }
+        if stats.legendView.contentHeight > legendFrame.height + 1 {
+            return "图例内容超出图例高度"
+        }
+        for (index, row) in stats.legendView.rowRects.enumerated() {
+            if row.minX < -0.5 || row.maxX > legendFrame.width + 0.5
+                || row.minY < -0.5 || row.maxY > legendFrame.height + 0.5
+                || row.height + 0.5 < ceil(Typography.lineHeight(Typography.statsLegendName)) {
+                return "图例行 \(index) 溢出或过矮 \(row)"
+            }
+            if stats.legendView.nameRects.indices.contains(index) {
+                let name = stats.legendView.nameRects[index]
+                if name.minX < -0.5 || name.maxX > legendFrame.width + 0.5
+                    || name.minY < row.minY - 0.5 || name.maxY > row.maxY + 0.5 {
+                    return "图例分类名称溢出 \(index)"
+                }
+            }
+            if stats.legendView.metaRects.indices.contains(index) {
+                let meta = stats.legendView.metaRects[index]
+                if meta.minX < -0.5 || meta.maxX > legendFrame.width + 0.5
+                    || meta.minY < row.minY - 0.5 || meta.maxY > row.maxY + 0.5 {
+                    return "图例时长占比溢出 \(index)"
+                }
+            }
+            if stats.legendView.metaTexts.indices.contains(index),
+               stats.legendView.metaTexts[index].isEmpty {
+                return "图例时长占比为空"
+            }
+        }
+        for i in stats.legendView.rowRects.indices {
+            for j in stats.legendView.rowRects.indices where j > i {
+                if stats.legendView.rowRects[i].intersects(
+                    stats.legendView.rowRects[j].insetBy(dx: 0.5, dy: 0.5)
+                ) {
+                    return "图例行重叠"
+                }
+            }
+        }
+
+        // Narrow window: legend below. Wide window: legend to the right.
+        let expectedWide = contentWidth >= Typography.spacing(520)
+            && contentWidth - chartFrame.width - Typography.spacing(16) >= Typography.spacing(120)
+        if expectedWide {
+            if legendFrame.minX < chartFrame.maxX - 0.5 {
+                return "宽窗口图例未位于环形图右侧"
+            }
+            if legendFrame.maxY <= chartFrame.minY + 0.5
+                || legendFrame.minY >= chartFrame.maxY - 0.5 {
+                return "宽窗口图例与环形图没有并排"
+            }
+        } else {
+            if legendFrame.minY < chartFrame.maxY - 0.5 {
+                return "窄窗口图例未位于环形图下方"
+            }
+            if abs(legendFrame.width - contentWidth) > 1
+                || abs(chartFrame.midX - docWidth / 2) > 1.5 {
+                return "窄窗口环形图未居中或图例宽度异常"
+            }
+        }
+
+        // Detail card for the selected category.
+        if let selectedId = stats.debugSelectedCategoryId {
+            guard let category = current.category(selectedId) else {
+                return "选中的分类不在统计中"
+            }
+            if stats.detailView.isHidden {
+                return "选中分类后明细未显示"
+            }
+            let detailFrame = stats.detailView.frame
+            if detailFrame.minX < sideInset - 0.5 || detailFrame.maxX > docWidth - sideInset + 0.5
+                || detailFrame.minY < max(chartFrame.maxY, legendFrame.maxY) - 0.5
+                || detailFrame.maxY > docHeight + 0.5 {
+                return "分类明细卡片溢出或重叠 \(detailFrame)"
+            }
+            if stats.detailView.category?.categoryId != selectedId
+                || stats.detailView.debugRowCount != category.tasks.count
+                || stats.detailView.debugRowTitles.count != category.tasks.count
+                || stats.detailView.debugRowSources.count != category.tasks.count
+                || stats.detailView.debugRowDurations.count != category.tasks.count {
+                return "分类明细内容与任务数量不匹配"
+            }
+            if stats.detailView.debugRowTitles.contains(where: { $0.isEmpty })
+                || stats.detailView.debugRowSources.contains(where: { $0.isEmpty })
+                || stats.detailView.debugRowDurations.contains(where: { $0.isEmpty }) {
+                return "分类明细行存在空字段"
+            }
+        } else if !stats.detailView.isHidden {
+            return "未选中分类时明细应隐藏"
+        }
+        if stats.debugContentBottom > docHeight + 1 {
+            return "统计内容超出文档高度"
+        }
+        return nil
+    }
+
+    private func statisticsOrderBroken(_ categories: [CategoryTimeStat]) -> Bool {
+        for i in 1..<max(1, categories.count) where categories[i].totalSeconds > categories[i - 1].totalSeconds + 0.000_1 {
+            return true
+        }
+        return false
+    }
+
+    private func statsApproximatelyEqual(_ a: TimeStats, _ b: TimeStats) -> Bool {
+        guard a.granularity == b.granularity,
+              a.anchorDate == b.anchorDate,
+              a.range == b.range,
+              abs(a.totalSeconds - b.totalSeconds) < 0.001,
+              a.recordedTaskCount == b.recordedTaskCount,
+              a.categories.count == b.categories.count else { return false }
+        for (x, y) in zip(a.categories, b.categories) {
+            if x.categoryId != y.categoryId
+                || abs(x.totalSeconds - y.totalSeconds) > 0.001
+                || abs(x.fraction - y.fraction) > 0.000_001
+                || x.tasks.map(\.id) != y.tasks.map(\.id) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func checkTimeStatsTab() {
+        let originalScale = Typography.scale
+        let originalFrame = panel.frame
+        defer {
+            rootView.onSetFontScale?(Double(originalScale))
+            panel.setFrame(originalFrame, display: true)
+            rootView.onFrameSettled?()
+            rootView.debugTodoTabButton.performClick(nil)
+            rootView.layoutSubtreeIfNeeded()
+        }
+
+        // MARK: Root integration (tab entry, navigation, tab switching)
+
+        rootView.layoutSubtreeIfNeeded()
+        rootView.debugStatsTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        guard let statsView = rootView.statsView else {
+            expect(false, "统计标签应创建统计页面")
+            return
+        }
+        expect(
+            rootView.debugActiveTab == .stats
+                && rootView.debugStatsTabButton.isSelected
+                && !rootView.debugTodoTabButton.isSelected
+                && !rootView.debugWeeklyTabButton.isSelected
+                && rootView.debugInputHidden
+                && rootView.debugTodoListHidden
+                && (rootView.weeklyView?.isHidden ?? true)
+                && !statsView.isHidden,
+            "顶部「统计」标签可切换并保留其余页面隐藏与整体风格"
+        )
+        if let issue = statsLayoutIssue(for: statsView) {
+            expect(false, "统计页默认布局异常：\(issue)")
+        } else {
+            expect(true, "统计页默认布局不重叠不溢出")
+        }
+        let rootToday = weeklyStore.today
+        let rootCalendar = weeklyStore.calendar
+        let initialExpected = weeklyStore.timeStats(for: rootToday, granularity: .day)
+        let initialTitle = "\(rootToday.year)年\(rootToday.month)月\(rootToday.day)日 · "
+            + rootToday.weekday(calendar: rootCalendar).chineseName
+        expect(
+            statsView.debugGranularity == .day
+                && statsView.debugSelectedDate == rootToday
+                && statsView.debugIsFollowingToday
+                && statsApproximatelyEqual(statsView.debugCurrentStats, initialExpected)
+                && statsView.rangeLabel.titleText == initialTitle
+                && statsView.periodSelector.selected == .day,
+            "统计默认展示今天的按日数据与日期标题"
+        )
+
+        statsView.periodSelector.debugClick(.week)
+        rootView.layoutSubtreeIfNeeded()
+        let weekStart = LocalDate.weekStart(for: rootToday, calendar: rootCalendar)
+        let weekExpected = weeklyStore.timeStats(for: rootToday, granularity: .week)
+        expect(
+            statsView.debugGranularity == .week
+                && statsApproximatelyEqual(statsView.debugCurrentStats, weekExpected)
+                && statsView.rangeLabel.titleText == WeekFormat.longRange(weekStart: weekStart),
+            "统计可切换到本周数据并显示周范围"
+        )
+        statsView.periodSelector.debugClick(.month)
+        rootView.layoutSubtreeIfNeeded()
+        let monthExpected = weeklyStore.timeStats(for: rootToday, granularity: .month)
+        expect(
+            statsView.debugGranularity == .month
+                && statsApproximatelyEqual(statsView.debugCurrentStats, monthExpected)
+                && statsView.rangeLabel.titleText == "\(rootToday.year)年\(rootToday.month)月",
+            "统计可切换到本月数据并显示月份"
+        )
+        statsView.periodSelector.debugClick(.day)
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            statsView.debugGranularity == .day
+                && statsApproximatelyEqual(statsView.debugCurrentStats, initialExpected),
+            "统计可切回按日数据"
+        )
+
+        statsView.debugStep(-1)
+        rootView.layoutSubtreeIfNeeded()
+        let yesterday = rootToday.adding(days: -1, calendar: rootCalendar)
+        let yesterdayExpected = weeklyStore.timeStats(for: yesterday, granularity: .day)
+        expect(
+            statsView.debugSelectedDate == yesterday
+                && !statsView.debugIsFollowingToday
+                && statsApproximatelyEqual(statsView.debugCurrentStats, yesterdayExpected)
+                && statsView.rangeLabel.titleText.hasPrefix("\(yesterday.year)年\(yesterday.month)月\(yesterday.day)日"),
+            "统计「上一期」可查询历史日期数据"
+        )
+        if let issue = statsLayoutIssue(for: statsView) {
+            expect(false, "统计历史日期布局异常：\(issue)")
+        } else {
+            expect(true, "统计历史日期页面不重叠不溢出")
+        }
+        // A day/wake change must keep a browsed historical date.
+        statsView.debugHandleDayOrWakeChange(today: rootToday.adding(days: 2, calendar: rootCalendar))
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            statsView.debugSelectedDate == yesterday,
+            "浏览历史日期时跨天/唤醒不会跳走所选日期"
+        )
+        // Switching tabs preserves the browsed period and the same stats view.
+        rootView.debugWeeklyTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        rootView.debugTodoTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        rootView.debugStatsTabButton.performClick(nil)
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            rootView.statsView === statsView && rootView.statsView?.debugSelectedDate == yesterday,
+            "切换标签后返回统计仍保留所选历史日期"
+        )
+        statsView.debugGoToToday()
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            statsView.debugSelectedDate == rootToday
+                && statsView.debugIsFollowingToday
+                && statsApproximatelyEqual(statsView.debugCurrentStats, initialExpected),
+            "统计「今天」可回到当天数据"
+        )
+        statsView.debugStep(1)
+        rootView.layoutSubtreeIfNeeded()
+        let tomorrow = rootToday.adding(days: 1, calendar: rootCalendar)
+        expect(
+            statsView.debugSelectedDate == tomorrow && !statsView.debugIsFollowingToday,
+            "统计「下一期」可切换日期"
+        )
+        statsView.debugGoToToday()
+        statsView.debugHandleDayOrWakeChange(today: tomorrow)
+        rootView.layoutSubtreeIfNeeded()
+        expect(
+            statsView.debugSelectedDate == tomorrow && statsView.debugIsFollowingToday,
+            "停留在今天时跨天/唤醒会跟随到新的今天"
+        )
+        statsView.debugGoToToday()
+        rootView.layoutSubtreeIfNeeded()
+
+        // MARK: Isolated data-driven interactions
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeskTodoStatsSelfTest-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        calendar.firstWeekday = 2
+        calendar.minimumDaysInFirstWeek = 4
+        let fixedNow = calendar.date(from: DateComponents(
+            year: 2026, month: 1, day: 15, hour: 12, minute: 0, second: 0
+        ))!
+        let statsStore = WeeklyPlanStore(
+            fileURL: tempDir.appendingPathComponent("weekly-plans.json"),
+            calendar: calendar,
+            now: { fixedNow }
+        )
+        statsStore.load()
+        let today = statsStore.today
+        let dayBefore = today.adding(days: -1, calendar: calendar)
+
+        func addTask(
+            date: LocalDate,
+            title: String,
+            category: UUID,
+            manualMinutes: Int? = nil
+        ) -> WeeklyTaskOccurrence? {
+            statsStore.addOneOff(
+                date: date,
+                title: title,
+                categoryId: category,
+                startMinute: 9 * 60,
+                durationMinutes: 30,
+                actualMinutes: manualMinutes
+            )
+        }
+        func completeTimer(id: UUID, start: Date, seconds: TimeInterval, monotonic: TimeInterval) {
+            _ = statsStore.startTimer(id: id, at: start, monotonicNow: monotonic)
+            _ = statsStore.completeTimedTask(
+                id: id,
+                at: start.addingTimeInterval(seconds),
+                monotonicNow: monotonic + seconds
+            )
+        }
+
+        guard let jobTask = addTask(date: today, title: "投递简历", category: TaskCategory.jobSearchID, manualMinutes: 30),
+              let readingManual = addTask(date: today, title: "晨间阅读", category: TaskCategory.readingID, manualMinutes: 15),
+              let readingTimed = addTask(date: today, title: "精读文章", category: TaskCategory.readingID),
+              let languageTask = addTask(date: today, title: "英语听力", category: TaskCategory.languageID),
+              let plannedOnly = addTask(date: today, title: "整理房间", category: TaskCategory.otherID),
+              let activeTask = addTask(date: today, title: "健身训练", category: TaskCategory.fitnessID),
+              let historyTask = addTask(date: dayBefore, title: "昨日复盘", category: TaskCategory.languageID, manualMinutes: 25) else {
+            expect(false, "统计自检无法创建测试任务")
+            return
+        }
+        _ = readingManual
+        _ = historyTask
+        completeTimer(
+            id: jobTask.id,
+            start: fixedNow.addingTimeInterval(-3600),
+            seconds: 300,
+            monotonic: 0
+        )
+        completeTimer(
+            id: readingTimed.id,
+            start: fixedNow.addingTimeInterval(-1200),
+            seconds: 60,
+            monotonic: 0
+        )
+        completeTimer(
+            id: languageTask.id,
+            start: fixedNow.addingTimeInterval(-900),
+            seconds: 420,
+            monotonic: 0
+        )
+        _ = statsStore.toggleOccurrence(id: plannedOnly.id)
+        expect(
+            statsStore.startTimer(
+                id: activeTask.id,
+                at: fixedNow.addingTimeInterval(-120),
+                monotonicNow: 1_000
+            ),
+            "统计自检可启动进行中的计时"
+        )
+
+        let view = TimeStatsView(frame: NSRect(x: 0, y: 0, width: 376, height: 760), store: statsStore)
+        view.layoutSubtreeIfNeeded()
+
+        let expectedToday = statsStore.timeStats(for: today, granularity: .day)
+        expect(
+            expectedToday.totalSeconds == 3_480
+                && expectedToday.categories.map(\.categoryId) == [
+                    TaskCategory.jobSearchID, TaskCategory.readingID, TaskCategory.languageID
+                ]
+                && expectedToday.categories.map(\.totalSeconds) == [2_100, 960, 420],
+            "统计自检数据按实际秒数聚合只有手动/计时记录的分类"
+        )
+        expect(
+            statsApproximatelyEqual(view.debugCurrentStats, expectedToday)
+                && view.chartView.debugSectors.count == 3
+                && view.legendView.debugRowCount == 3
+                && !view.detailView.isHidden == false,
+            "统计页默认展示按日分类扇区与图例且不显示明细"
+        )
+        expect(
+            view.chartView.totalText == TimeStatsFormat.durationText(seconds: 3_480)
+                && view.chartView.totalSeconds == 3_480
+                && view.legendView.metaTexts == [
+                    "35 分钟 · 60.3%", "16 分钟 · 27.6%", "7 分钟 · 12.1%"
+                ],
+            "环形图中央与图例显示实际时长和原始秒数占比百分比"
+        )
+        if let issue = statsLayoutIssue(for: view) {
+            expect(false, "统计自检默认窄布局异常：\(issue)")
+        } else {
+            expect(true, "统计自检默认窄布局图例在环形图下方")
+        }
+
+        // Click a legend row: selects category, shows task detail; same row
+        // again toggles it off.
+        view.legendView.debugClickRow(1)
+        view.layoutSubtreeIfNeeded()
+        expect(
+            view.debugSelectedCategoryId == TaskCategory.readingID
+                && !view.detailView.isHidden
+                && view.detailView.debugRowCount == 2
+                && view.detailView.debugRowTitles == ["晨间阅读", "精读文章"]
+                && view.detailView.debugRowSources.contains(where: { $0.contains("手动 15 分钟") })
+                && view.detailView.debugRowSources.contains(where: { $0.contains("计时 1 次 1 分钟") }),
+            "点击图例选中分类并显示该分类任务耗时明细"
+        )
+        if let issue = statsLayoutIssue(for: view) {
+            expect(false, "统计图例选中明细布局异常：\(issue)")
+        } else {
+            expect(true, "统计明细卡片展开后布局不重叠不溢出")
+        }
+
+        // Click a sector: selects that category and replaces the detail.
+        if let jobSector = view.chartView.debugSectors.first(where: { $0.categoryId == TaskCategory.jobSearchID }) {
+            let hitPoint = view.chartView.debugSectorHitPoint(for: jobSector, radiusFraction: 0.5)
+            view.chartView.debugClick(at: hitPoint)
+            view.layoutSubtreeIfNeeded()
+            expect(
+                view.debugSelectedCategoryId == TaskCategory.jobSearchID
+                    && view.detailView.debugRowCount == 1
+                    && view.detailView.debugRowTitles == ["投递简历"]
+                    && view.detailView.debugRowSources.contains(where: {
+                        $0.contains("手动 30 分钟") && $0.contains("计时 1 次 5 分钟")
+                    }),
+                "点击环形图扇区可查看对应分类的任务耗时明细"
+            )
+            // Clicking the inner hole must not change selection.
+            view.chartView.debugClick(at: view.chartView.debugChartCenter)
+            expect(
+                view.debugSelectedCategoryId == TaskCategory.jobSearchID,
+                "点击环形图中心空洞不会切换分类"
+            )
+            // Clicking the selected sector again toggles it off.
+            view.chartView.debugClick(at: hitPoint)
+            view.layoutSubtreeIfNeeded()
+            expect(
+                view.debugSelectedCategoryId == nil && view.detailView.isHidden,
+                "再次点击已选扇区可收起分类明细"
+            )
+        } else {
+            expect(false, "统计自检找不到求职扇区")
+        }
+        if let readingSector = view.chartView.debugSectors.first(where: { $0.categoryId == TaskCategory.readingID }) {
+            view.chartView.debugClick(at: view.chartView.debugSectorHitPoint(for: readingSector, radiusFraction: 0.5))
+            view.layoutSubtreeIfNeeded()
+            expect(
+                view.debugSelectedCategoryId == TaskCategory.readingID
+                    && view.detailView.debugRowCount == 2,
+                "点击其他扇区可切换明细到对应分类"
+            )
+            view.debugToggleCategory(TaskCategory.readingID)
+            view.layoutSubtreeIfNeeded()
+        }
+
+        // Historical navigation and zero-data state.
+        view.debugStep(-1)
+        view.layoutSubtreeIfNeeded()
+        let historyStats = statsStore.timeStats(for: dayBefore, granularity: .day)
+        expect(
+            view.debugSelectedDate == dayBefore
+                && !view.debugIsFollowingToday
+                && statsApproximatelyEqual(view.debugCurrentStats, historyStats)
+                && historyStats.totalSeconds == 1_500
+                && view.debugSelectedCategoryId == nil,
+            "统计页可查询历史日期数据并清除不适用的选中分类"
+        )
+        view.debugStep(-1)
+        view.layoutSubtreeIfNeeded()
+        if let issue = statsLayoutIssue(for: view) {
+            expect(false, "统计零数据空状态布局异常：\(issue)")
+        } else {
+            expect(
+                view.debugCurrentStats.isEmpty
+                    && !view.emptyView.isHidden && view.chartView.isHidden
+                    && view.legendView.isHidden && view.detailView.isHidden
+                    && view.chartView.debugSectors.isEmpty,
+                "无实际记录日期显示空状态且不生成虚假扇区或图例"
+            )
+        }
+        view.debugGoToToday()
+        view.layoutSubtreeIfNeeded()
+
+        // Week / month aggregation includes history plus today once.
+        view.debugSelectGranularity(.week)
+        view.layoutSubtreeIfNeeded()
+        let weekStats = statsStore.timeStats(for: today, granularity: .week)
+        expect(
+            weekStats.totalSeconds == 4_980
+                && statsApproximatelyEqual(view.debugCurrentStats, weekStats)
+                && view.legendView.debugRowCount == weekStats.categories.count,
+            "统计页按周聚合跨日期分类时长"
+        )
+        view.debugSelectGranularity(.month)
+        view.layoutSubtreeIfNeeded()
+        let monthStats = statsStore.timeStats(for: today, granularity: .month)
+        expect(
+            monthStats.totalSeconds == 4_980
+                && statsApproximatelyEqual(view.debugCurrentStats, monthStats),
+            "统计页按月聚合分类时长"
+        )
+        if let issue = statsLayoutIssue(for: view) {
+            expect(false, "统计月视图布局异常：\(issue)")
+        } else {
+            expect(true, "统计周/月视图布局保持不重叠不溢出")
+        }
+        view.debugSelectGranularity(.day)
+        view.layoutSubtreeIfNeeded()
+
+        // Running timer is excluded; completion refreshes once.
+        expect(
+            !view.debugCurrentStats.categories.flatMap(\.tasks).contains(where: { $0.id == activeTask.id }),
+            "未完成的当前计时不计入统计"
+        )
+        let activeOccurrence = statsStore.occurrence(id: activeTask.id)
+        expect(
+            activeOccurrence?.timer?.state == .running
+                && statsStore.occurrences(on: today).contains(where: { $0.id == activeTask.id }),
+            "创建统计页后正在运行的计时保持运行"
+        )
+        expect(
+            statsStore.completeTimedTask(
+                id: activeTask.id,
+                at: fixedNow,
+                monotonicNow: 1_120
+            ),
+            "统计自检可手动完成进行中的计时"
+        )
+        expect(!statsStore.completeTimedTask(id: activeTask.id), "重复完成计时不会生成第二条记录")
+        view.reload()
+        view.layoutSubtreeIfNeeded()
+        let afterStats = statsStore.timeStats(for: today, granularity: .day)
+        expect(
+            afterStats.totalSeconds == 3_600
+                && afterStats.categories.count == 4
+                && afterStats.categories.last?.categoryId == TaskCategory.fitnessID
+                && afterStats.categories.last?.totalSeconds == 120
+                && view.debugCurrentStats.categories.flatMap(\.tasks).filter { $0.id == activeTask.id }.count == 1
+                && statsApproximatelyEqual(view.debugCurrentStats, afterStats)
+                && view.chartView.debugSectors.count == 4
+                && view.legendView.debugRowCount == 4,
+            "手动完成并生成执行记录后统计自动刷新，且多次计时/重复完成不重复累计"
+        )
+        // Selecting a category, then reloading keeps valid selection.
+        view.debugToggleCategory(TaskCategory.fitnessID)
+        view.reload()
+        view.layoutSubtreeIfNeeded()
+        expect(
+            view.debugSelectedCategoryId == TaskCategory.fitnessID
+                && view.detailView.debugRowCount == 1
+                && view.detailView.debugRowTitles == ["健身训练"],
+            "统计刷新后保留仍存在的分类选择与明细"
+        )
+        view.debugToggleCategory(TaskCategory.fitnessID)
+        view.layoutSubtreeIfNeeded()
+
+        // Responsive sizes: narrow (legend below) vs wide (legend right),
+        // and donut size follows the available width.
+        let wideFrame = NSRect(x: 0, y: 0, width: 900, height: 760)
+        let narrowFrame = NSRect(x: 0, y: 0, width: 320, height: 760)
+        view.frame = narrowFrame
+        view.needsLayout = true
+        view.layoutSubtreeIfNeeded()
+        let narrowChartWidth = view.chartView.frame.width
+        let narrowLegendBelow = !view.legendView.isHidden
+            && view.legendView.frame.minY >= view.chartView.frame.maxY - 0.5
+        var responsiveIssue: String?
+        if let issue = statsLayoutIssue(for: view) {
+            responsiveIssue = "窄窗口：\(issue)"
+        }
+        view.frame = wideFrame
+        view.needsLayout = true
+        view.layoutSubtreeIfNeeded()
+        let wideChartWidth = view.chartView.frame.width
+        let wideLegendRight = view.legendView.frame.minX >= view.chartView.frame.maxX - 0.5
+            && view.legendView.frame.maxY > view.chartView.frame.minY + 0.5
+            && view.legendView.frame.minY < view.chartView.frame.maxY - 0.5
+        if responsiveIssue == nil, let issue = statsLayoutIssue(for: view) {
+            responsiveIssue = "宽窗口：\(issue)"
+        }
+        expect(
+            narrowLegendBelow && wideLegendRight && wideChartWidth > narrowChartWidth + 1
+                && responsiveIssue == nil,
+            "统计环形图随窗口宽度调整大小，窄窗口图例在下、宽窗口图例在右"
+                + (responsiveIssue.map { "（\($0)）" } ?? "")
+        )
+
+        // Font scales 75%–200%: layout and center text fit at narrow/wide.
+        var scaleIssues: [String] = []
+        var scaleDonutOK = true
+        for scale in [CGFloat(0.75), 1.0, 1.25, 1.5, 2.0] {
+            rootView.onSetFontScale?(Double(scale))
+            view.applyTypographyChange()
+            let minWidth = WindowGeometry.minimumSize(fontScale: scale).width
+            let narrow = NSRect(x: 0, y: 0, width: minWidth, height: 860)
+            view.frame = narrow
+            view.needsLayout = true
+            view.layoutSubtreeIfNeeded()
+            let smallDonut = view.chartView.frame.width
+            if let issue = statsLayoutIssue(for: view) {
+                scaleIssues.append("\(Int((scale * 100).rounded()))% 窄：\(issue)")
+            }
+            view.frame = wideFrame
+            view.needsLayout = true
+            view.layoutSubtreeIfNeeded()
+            let bigDonut = view.chartView.frame.width
+            if let issue = statsLayoutIssue(for: view) {
+                scaleIssues.append("\(Int((scale * 100).rounded()))% 宽：\(issue)")
+            }
+            if bigDonut + 0.5 < smallDonut {
+                scaleDonutOK = false
+            }
+            if view.chartView.debugSectors.count != view.debugCurrentStats.categories.count {
+                scaleIssues.append("\(Int((scale * 100).rounded()))% 扇区数量异常")
+            }
+        }
+        expect(
+            scaleIssues.isEmpty && scaleDonutOK,
+            "75%–200% 字体缩放下统计窄/宽布局不重叠不溢出，环形图与中心总时长自适应"
+                + (scaleIssues.isEmpty ? "" : "（\(scaleIssues.joined(separator: "; "))）")
+        )
+        rootView.onSetFontScale?(Double(originalScale))
+        rootView.layoutSubtreeIfNeeded()
     }
 
     // MARK: - Helpers

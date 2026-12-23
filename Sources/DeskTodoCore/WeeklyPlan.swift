@@ -982,6 +982,258 @@ public struct WeekStats: Equatable {
     }
 }
 
+// MARK: - Time statistics (actual execution duration)
+
+/// Period granularity for the dedicated time statistics page. Ranges are
+/// half-open local-date intervals `[startDate, endDate)` in the store's
+/// calendar (weeks start on Monday).
+public enum TimeStatsGranularity: String, CaseIterable, Equatable {
+    case day
+    case week
+    case month
+
+    public func range(
+        containing rawDate: LocalDate,
+        calendar: Calendar = .weeklyPlan()
+    ) -> TimeStatsRange {
+        switch self {
+        case .day:
+            return TimeStatsRange(
+                granularity: .day,
+                anchorDate: rawDate,
+                startDate: rawDate,
+                endDate: rawDate.adding(days: 1, calendar: calendar)
+            )
+        case .week:
+            let start = LocalDate.weekStart(for: rawDate, calendar: calendar)
+            return TimeStatsRange(
+                granularity: .week,
+                anchorDate: rawDate,
+                startDate: start,
+                endDate: start.adding(days: 7, calendar: calendar)
+            )
+        case .month:
+            let start = LocalDate(year: rawDate.year, month: rawDate.month, day: 1)
+            let end: LocalDate
+            if rawDate.month == 12 {
+                end = LocalDate(year: rawDate.year + 1, month: 1, day: 1)
+            } else {
+                end = LocalDate(year: rawDate.year, month: rawDate.month + 1, day: 1)
+            }
+            return TimeStatsRange(
+                granularity: .month,
+                anchorDate: rawDate,
+                startDate: start,
+                endDate: end
+            )
+        }
+    }
+
+    /// Moves the selected anchor by whole days/weeks/calendar months. Month
+    /// shifts keep the day of month when possible and clamp to month end.
+    public func shiftedAnchor(
+        _ anchor: LocalDate,
+        by steps: Int,
+        calendar: Calendar = .weeklyPlan()
+    ) -> LocalDate {
+        guard steps != 0 else { return anchor }
+        switch self {
+        case .day:
+            return anchor.adding(days: steps, calendar: calendar)
+        case .week:
+            return anchor.adding(days: steps * 7, calendar: calendar)
+        case .month:
+            let totalMonths = anchor.year * 12 + (anchor.month - 1) + steps
+            let year = totalMonths >= 0 ? totalMonths / 12 : (totalMonths - 11) / 12
+            let month = totalMonths - year * 12 + 1
+            let day = min(anchor.day, Self.daysInMonth(year: year, month: month, calendar: calendar))
+            return LocalDate(year: year, month: month, day: day)
+        }
+    }
+
+    private static func daysInMonth(year: Int, month: Int, calendar: Calendar) -> Int {
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = 1
+        components.hour = 12
+        guard let date = calendar.date(from: components),
+              let range = calendar.range(of: .day, in: .month, for: date) else {
+            return 28
+        }
+        return range.count
+    }
+}
+
+public struct TimeStatsRange: Equatable {
+    public let granularity: TimeStatsGranularity
+    public let anchorDate: LocalDate
+    /// Inclusive first day.
+    public let startDate: LocalDate
+    /// Exclusive day after the period.
+    public let endDate: LocalDate
+
+    public init(
+        granularity: TimeStatsGranularity,
+        anchorDate: LocalDate,
+        startDate: LocalDate,
+        endDate: LocalDate
+    ) {
+        self.granularity = granularity
+        self.anchorDate = anchorDate
+        self.startDate = startDate
+        self.endDate = endDate
+    }
+
+    public func contains(_ date: LocalDate) -> Bool {
+        date >= startDate && date < endDate
+    }
+}
+
+/// Actual execution time for one task occurrence inside a statistics period.
+/// Values are raw effective seconds; pauses are already excluded and the
+/// active timer (if any) is never included until completion creates a record.
+public struct TaskTimeStat: Equatable, Identifiable {
+    public let id: UUID
+    public let title: String
+    public let date: LocalDate
+    public let categoryId: UUID
+    public let manualSeconds: TimeInterval
+    public let timerSeconds: TimeInterval
+    public let legacySeconds: TimeInterval
+    /// Completed timer records contributing to `timerSeconds`.
+    public let executionCount: Int
+
+    public init(
+        id: UUID,
+        title: String,
+        date: LocalDate,
+        categoryId: UUID,
+        manualSeconds: TimeInterval,
+        timerSeconds: TimeInterval,
+        legacySeconds: TimeInterval,
+        executionCount: Int
+    ) {
+        self.id = id
+        self.title = title
+        self.date = date
+        self.categoryId = categoryId
+        self.manualSeconds = max(0, manualSeconds)
+        self.timerSeconds = max(0, timerSeconds)
+        self.legacySeconds = max(0, legacySeconds)
+        self.executionCount = max(0, executionCount)
+    }
+
+    public var totalSeconds: TimeInterval {
+        manualSeconds + timerSeconds + legacySeconds
+    }
+
+    public var hasManualRecord: Bool { manualSeconds > 0 }
+    public var hasTimerRecord: Bool { executionCount > 0 || timerSeconds > 0 }
+    public var hasLegacyRecord: Bool { legacySeconds > 0 }
+}
+
+/// Aggregated actual time for one category. `fraction` is computed from raw
+/// seconds before any minute/hour display conversion.
+public struct CategoryTimeStat: Equatable, Identifiable {
+    public let categoryId: UUID
+    public let name: String
+    public let colorHex: String
+    public let totalSeconds: TimeInterval
+    public let tasks: [TaskTimeStat]
+    public let fraction: Double
+
+    public var id: UUID { categoryId }
+    public var percentage: Double { fraction * 100 }
+    public var recordedTaskCount: Int { tasks.count }
+
+    public init(
+        categoryId: UUID,
+        name: String,
+        colorHex: String,
+        totalSeconds: TimeInterval,
+        tasks: [TaskTimeStat],
+        fraction: Double
+    ) {
+        self.categoryId = categoryId
+        self.name = name
+        self.colorHex = colorHex
+        self.totalSeconds = max(0, totalSeconds)
+        self.tasks = tasks
+        self.fraction = fraction
+    }
+}
+
+/// Result for the time statistics page. Categories are sorted by raw actual
+/// seconds descending (ties keep the category list order); categories and
+/// tasks without positive actual time are omitted so no planned time is ever
+/// presented as actual time.
+public struct TimeStats: Equatable {
+    public let granularity: TimeStatsGranularity
+    public let anchorDate: LocalDate
+    public let range: TimeStatsRange
+    public let totalSeconds: TimeInterval
+    public let recordedTaskCount: Int
+    public let categories: [CategoryTimeStat]
+
+    public init(
+        granularity: TimeStatsGranularity,
+        anchorDate: LocalDate,
+        range: TimeStatsRange,
+        totalSeconds: TimeInterval,
+        recordedTaskCount: Int,
+        categories: [CategoryTimeStat]
+    ) {
+        self.granularity = granularity
+        self.anchorDate = anchorDate
+        self.range = range
+        self.totalSeconds = max(0, totalSeconds)
+        self.recordedTaskCount = max(0, recordedTaskCount)
+        self.categories = categories
+    }
+
+    public var startDate: LocalDate { range.startDate }
+    public var endDate: LocalDate { range.endDate }
+    public var totalMinutes: Int { WeeklyTimerFormat.roundedMinutes(totalSeconds) }
+    public var isEmpty: Bool { totalSeconds <= 0 || categories.isEmpty }
+
+    public func percentage(forCategory id: UUID) -> Double? {
+        categories.first(where: { $0.categoryId == id })?.percentage
+    }
+
+    public func category(_ id: UUID) -> CategoryTimeStat? {
+        categories.first(where: { $0.categoryId == id })
+    }
+}
+
+/// Display conversion helpers. Calculations always use raw seconds; hours and
+/// minutes are only derived here for labels.
+public enum TimeStatsFormat {
+    public static func durationText(seconds: TimeInterval) -> String {
+        let clamped = max(0, seconds)
+        let minutes = WeeklyTimerFormat.roundedMinutes(clamped)
+        if clamped > 0 && minutes == 0 {
+            return "不足 1 分钟"
+        }
+        let hours = minutes / 60
+        let remaining = minutes % 60
+        var parts: [String] = []
+        if hours > 0 { parts.append("\(hours) 小时") }
+        if remaining > 0 || parts.isEmpty { parts.append("\(remaining) 分钟") }
+        return parts.joined(separator: " ")
+    }
+
+    public static func percentText(fraction: Double) -> String {
+        let clamped = min(1, max(0, fraction))
+        let percentage = clamped * 100
+        let rounded = (percentage * 10).rounded() / 10
+        if abs(rounded - rounded.rounded()) < 0.05 {
+            return "\(Int(rounded.rounded()))%"
+        }
+        return String(format: "%.1f%%", rounded)
+    }
+}
+
 // MARK: - Normalization
 
 public enum WeeklyPlanValidation {

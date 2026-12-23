@@ -145,6 +145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 rootView.weeklyView?.reload()
             }
+        } else if options.snapshotTab?.lowercased() == "stats" {
+            rootView.selectTab(.stats)
         }
         if options.selfTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -872,7 +874,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             weeklyStore.setActualMinutes(id: first.id, minutes: 25)
         }
         if todays.count > 1 {
-            weeklyStore.toggleOccurrence(id: todays[1].id)
+            let completedAt = Date()
+            let startedAt = completedAt.addingTimeInterval(-3900)
+            if weeklyStore.startTimer(id: todays[1].id, at: startedAt, monotonicNow: 0) {
+                _ = weeklyStore.completeTimedTask(id: todays[1].id, at: completedAt, monotonicNow: 3900)
+            } else {
+                weeklyStore.toggleOccurrence(id: todays[1].id)
+            }
+        }
+        if let english = todays.first(where: { $0.title == "英语听力" && !$0.isDone && $0.timer == nil }) {
+            let completedAt = Date()
+            let startedAt = completedAt.addingTimeInterval(-1080)
+            if weeklyStore.startTimer(id: english.id, at: startedAt, monotonicNow: 0) {
+                _ = weeklyStore.completeTimedTask(id: english.id, at: completedAt, monotonicNow: 1080)
+            }
         }
     }
 
