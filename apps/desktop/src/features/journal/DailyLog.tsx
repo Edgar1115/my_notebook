@@ -11,14 +11,17 @@ import {
   type EntryEditDraft,
   type RapidDraft,
 } from "../../app/uiState";
+import { buildEventOptions } from "./eventOptions";
 import { InlineActionPanel } from "./InlineActionPanel";
 import { JournalEntryRow } from "./JournalEntryRow";
 import { RapidLogPanel } from "./RapidLogPanel";
+import { DailyReflectionEditor } from "./ReflectionEditors";
 import type {
   Feedback,
   InlineAction,
   JournalActions,
   RapidLogSubmission,
+  ReflectionSaveResult,
 } from "./types";
 import { useInlinePalette } from "./useInlinePalette";
 
@@ -67,6 +70,10 @@ export function DailyLog({
   onSelectDate,
   onGoToday,
   onSubmitRapid,
+  reflectionDraft,
+  onReflectionChange,
+  onReflectionClear,
+  onSaveReflection,
 }: {
   snapshot: JournalSnapshot;
   dateView: LocalDateView;
@@ -81,6 +88,10 @@ export function DailyLog({
   onSelectDate: (date: string) => void;
   onGoToday: () => void;
   onSubmitRapid: (input: RapidLogSubmission) => Promise<boolean>;
+  reflectionDraft: string | undefined;
+  onReflectionChange: (text: string) => void;
+  onReflectionClear: () => void;
+  onSaveReflection: (text: string) => Promise<ReflectionSaveResult>;
 }) {
   const { palette, togglePalette, closePalette, retryPalette } =
     useInlinePalette(actions.loadTaskActionOptions);
@@ -94,6 +105,11 @@ export function DailyLog({
     snapshot.collections.map((collection) => [collection.id, collection.name]),
   );
   const writable = snapshot.writable;
+  const eventOptions = buildEventOptions(snapshot.entries, snapshot.collections);
+  const savedReflection =
+    snapshot.dailyReflections.find(
+      (reflection) => reflection.date === dateView.date,
+    )?.text ?? "";
   const isToday = dateView.date === snapshot.today.date;
   const recordTitle = isToday
     ? "今日记录"
@@ -130,6 +146,14 @@ export function DailyLog({
     const entryId = palette?.entryId;
     if (!entryId) return;
     if (await actions.saveCollectionEdit(entryId)) {
+      closePalette();
+    }
+  }
+
+  async function pickEvent(eventId: string | null) {
+    const entryId = palette?.entryId;
+    if (!entryId) return;
+    if (await actions.assignTaskEvent(entryId, eventId)) {
       closePalette();
     }
   }
@@ -204,6 +228,9 @@ export function DailyLog({
         disabled={!writable}
         busy={busy}
         onSubmit={onSubmitRapid}
+        collections={snapshot.collections}
+        eventOptions={eventOptions}
+        onCreateCollection={actions.createCollectionForRapid}
       />
 
       {feedback ? (
@@ -214,6 +241,18 @@ export function DailyLog({
           {feedback.text}
         </p>
       ) : null}
+
+      <DailyReflectionEditor
+        date={dateView.date}
+        savedText={savedReflection}
+        draftText={reflectionDraft}
+        writable={writable}
+        busy={busy}
+        writeProtectionTitle={snapshot.writeProtection?.title}
+        onChange={onReflectionChange}
+        onClearDraft={onReflectionClear}
+        onSave={onSaveReflection}
+      />
 
       <h3 className="section-label">
         {recordTitle}（{dailyEntries.length}）
@@ -247,6 +286,7 @@ export function DailyLog({
                     onSaveEdit={(id) => actions.saveEntryEdit(id)}
                     onReloadEdit={(id) => actions.reloadEntryEdit(id)}
                 onCollections={(id) => openPalette(entry, "collections")}
+                onAssignEvent={(id) => openPalette(entry, "assignEvent")}
                 onDelete={(id) => void deleteEntry(id)}
               />
               {palette?.entryId === entry.id ? (
@@ -266,6 +306,8 @@ export function DailyLog({
                   onCancelCollectionEdit={() => actions.cancelCollectionEdit(entry.id)}
                   onReloadCollectionEdit={() => void actions.reloadCollectionEdit(entry.id)}
                   onCompleteCollections={() => void saveCollections()}
+                  eventOptions={eventOptions}
+                  onPickEvent={(eventId) => void pickEvent(eventId)}
                   onCancel={closePalette}
                   onRetry={retryPalette}
                   onPickDate={(date) =>

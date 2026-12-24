@@ -4,12 +4,15 @@ use desktodo_contracts::{
     AddFutureEntryRequest, AddMonthlyEntryRequest, CancelEntryRequest, FutureRangeRequest,
     FutureRangeView, JournalSnapshot, MigrateEntryRequest, MigrateMonthOpenTasksRequest,
     MonthCalendarRequest, MonthCalendarView, MoveEntryRequest, ReopenEntryRequest,
-    TaskActionOptionsRequest, TaskActionOptionsView,
+    SetTaskEventRequest, TaskActionOptionsRequest, TaskActionOptionsView,
 };
-use desktodo_core::{parse_rapid_log, JournalEntryKind, JournalEntryLocation, JournalMonth};
+use desktodo_core::{
+    parse_rapid_log, JournalEntryKind, JournalEntryLocation, JournalEntryState, JournalMonth,
+};
 use desktodo_storage_json::{DataMode, JournalSession, SessionError};
 use std::path::Path;
 use tauri::State;
+use uuid::Uuid;
 
 fn validate_month(month: JournalMonth) -> Result<JournalMonth, String> {
     if month.is_valid() {
@@ -23,6 +26,8 @@ struct CalendarEntryInput<'a> {
     month: JournalMonth,
     kind: JournalEntryKind,
     raw_text: &'a str,
+    collection_ids: &'a [String],
+    event_id: Option<&'a str>,
 }
 
 fn add_calendar_entry_with(
@@ -36,8 +41,52 @@ fn add_calendar_entry_with(
     let month = validate_month(input.month)?;
     let parsed =
         parse_rapid_log(input.raw_text, input.kind).ok_or_else(|| "请输入有效内容".to_string())?;
+    let collection_ids: Vec<Uuid> = input
+        .collection_ids
+        .iter()
+        .map(|raw| Uuid::parse_str(raw).map_err(|_| "合集编号无效".to_string()))
+        .collect::<Result<_, _>>()?;
+    let event_id = input
+        .event_id
+        .map(parse_entry_id)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    if let Some(event_id) = event_id {
+        if parsed.kind != JournalEntryKind::Task {
+            return Err("只有任务可以归属事件".to_string());
+        }
+        let valid_event = session
+            .snapshot(|store| {
+                store
+                    .data()
+                    .entry(event_id)
+                    .is_some_and(|entry| entry.kind == JournalEntryKind::Event)
+            })
+            .map_err(|error| error.to_string())?;
+        if !valid_event {
+            return Err("归属事件不存在".to_string());
+        }
+    }
     write_snapshot_with(session, data_directory, mode, expected_revision, |store| {
-        let added = store.add_entry(parsed.kind, &parsed.text, make_location(month), &[], None);
+        for &collection_id in &collection_ids {
+            let Some(collection) = store.data().collection(collection_id) else {
+                return Err(SessionError::Rejected("合集不存在".to_string()));
+            };
+            if collection.is_archived {
+                return Err(SessionError::Rejected("已归档合集不能新增引用".to_string()));
+            }
+        }
+        let added = store.add_entry(
+            parsed.kind,
+            &parsed.text,
+            make_location(month),
+            &collection_ids,
+            if parsed.kind == JournalEntryKind::Task {
+                event_id
+            } else {
+                None
+            },
+        );
         if added.is_some() {
             Ok(())
         } else {
@@ -62,6 +111,8 @@ pub(crate) fn add_monthly_entry_with(
             month: request.month,
             kind: request.kind,
             raw_text: &request.raw_text,
+            collection_ids: &request.collection_ids,
+            event_id: request.event_id.as_deref(),
         },
         |month| JournalEntryLocation::Monthly { month },
     )
@@ -82,6 +133,8 @@ pub(crate) fn add_future_entry_with(
             month: request.month,
             kind: request.kind,
             raw_text: &request.raw_text,
+            collection_ids: &request.collection_ids,
+            event_id: request.event_id.as_deref(),
         },
         |month| JournalEntryLocation::Future { month },
     )
@@ -200,6 +253,64 @@ pub(crate) fn move_entry_with(
 }
 
 /// Rust batch transaction: every open daily task in the selected month is
+pub(crate) fn set_task_event_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    request: SetTaskEventRequest,
+) -> Result<JournalSnapshot, String> {
+    let entry_id = parse_entry_id(&request.entry_id).map_err(|error| error.to_string())?;
+    let event_id = request
+        .event_id
+        .as_deref()
+        .map(parse_entry_id)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    write_snapshot_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        |store| {
+            let Some(entry) = store.data().entry(entry_id) else {
+                return Err(SessionError::Rejected("条目不存在".to_string()));
+            };
+            if entry.kind != JournalEntryKind::Task {
+                return Err(SessionError::Rejected("只有任务可以归属事件".to_string()));
+            }
+            if entry.is_migration_history()
+                || entry.migrated_from_id.is_some()
+                || entry.state == JournalEntryState::Scheduled
+            {
+                return Err(SessionError::Rejected(
+                    "迁移历史或已计划任务不能修改事件归属".to_string(),
+                ));
+            }
+            if let Some(event_id) = event_id {
+                let valid_event = store
+                    .data()
+                    .entry(event_id)
+                    .is_some_and(|event| event.kind == JournalEntryKind::Event);
+                if !valid_event {
+                    return Err(SessionError::Rejected("归属事件不存在".to_string()));
+                }
+            }
+            if entry.event_id == event_id {
+                return Err(SessionError::Rejected("内容未更改".to_string()));
+            }
+            if !store.set_task_event(entry_id, event_id) {
+                return Err(SessionError::Rejected(
+                    store
+                        .last_save_error()
+                        .unwrap_or("无法更新事件归属")
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
 /// migrated into the next month's monthly log, or the whole batch rolls back.
 pub(crate) fn migrate_month_open_tasks_with(
     session: &JournalSession,
@@ -348,6 +459,19 @@ pub fn migrate_month_open_tasks(
 }
 
 #[tauri::command]
+pub fn set_task_event(
+    state: State<'_, AppState>,
+    request: SetTaskEventRequest,
+) -> Result<JournalSnapshot, String> {
+    set_task_event_with(
+        &state.session,
+        &state.data_directory,
+        state.data_mode,
+        request,
+    )
+}
+
+#[tauri::command]
 pub fn get_month_calendar(
     state: State<'_, AppState>,
     request: MonthCalendarRequest,
@@ -438,6 +562,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: text.to_string(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap()
@@ -457,6 +583,8 @@ mod tests {
                 month: JournalMonth::new(2026, 12),
                 kind: JournalEntryKind::Task,
                 raw_text: "月志目标".into(),
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -484,6 +612,8 @@ mod tests {
                 month: JournalMonth::new(2027, 1),
                 kind: JournalEntryKind::Task,
                 raw_text: "○ 产品发布".into(),
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -510,6 +640,8 @@ mod tests {
                 month: JournalMonth::new(2026, 13),
                 kind: JournalEntryKind::Task,
                 raw_text: "无效月份".into(),
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -523,6 +655,8 @@ mod tests {
                 month: JournalMonth::new(2027, 1),
                 kind: JournalEntryKind::Task,
                 raw_text: "   ".into(),
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -536,6 +670,8 @@ mod tests {
                 month: JournalMonth::new(2027, 1),
                 kind: JournalEntryKind::Task,
                 raw_text: "旧修订".into(),
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -1357,5 +1493,117 @@ mod tests {
         })
         .is_err());
         drop(directory);
+    }
+
+    #[test]
+    fn set_task_event_assigns_unassigns_and_rejects_history_entries() {
+        let (directory, session, _path) = setup(None);
+        let base = snapshot(&session, directory.path());
+        let event_snapshot = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddRapidEntryRequest {
+                expected_revision: base.revision,
+                page_date: base.today.date.clone(),
+                kind: JournalEntryKind::Event,
+                raw_text: "评审会".into(),
+                record_date: None,
+                collection_ids: vec![],
+                event_id: None,
+            },
+        )
+        .unwrap();
+        let event_id = event_snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.kind == JournalEntryKind::Event)
+            .unwrap()
+            .id;
+        let task_snapshot = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddRapidEntryRequest {
+                expected_revision: event_snapshot.revision,
+                page_date: base.today.date.clone(),
+                kind: JournalEntryKind::Task,
+                raw_text: "整理材料".into(),
+                record_date: None,
+                collection_ids: vec![],
+                event_id: None,
+            },
+        )
+        .unwrap();
+        let task_id = task_snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.text == "整理材料")
+            .unwrap()
+            .id;
+        let assigned = set_task_event_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            SetTaskEventRequest {
+                expected_revision: task_snapshot.revision,
+                entry_id: task_id.to_string(),
+                event_id: Some(event_id.to_string()),
+            },
+        )
+        .unwrap();
+        let task = assigned
+            .entries
+            .iter()
+            .find(|entry| entry.id == task_id)
+            .unwrap();
+        assert_eq!(task.event_id, Some(event_id));
+
+        // Reassigning the same event is a no-op error, keeping revision.
+        let error = set_task_event_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            SetTaskEventRequest {
+                expected_revision: assigned.revision,
+                entry_id: task_id.to_string(),
+                event_id: Some(event_id.to_string()),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("内容未更改"), "{error}");
+
+        // Unassigning clears only the task's event link.
+        let cleared = set_task_event_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            SetTaskEventRequest {
+                expected_revision: assigned.revision,
+                entry_id: task_id.to_string(),
+                event_id: None,
+            },
+        )
+        .unwrap();
+        let task = cleared
+            .entries
+            .iter()
+            .find(|entry| entry.id == task_id)
+            .unwrap();
+        assert_eq!(task.event_id, None);
+
+        // Assigning a nonexistent event is rejected.
+        let error = set_task_event_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            SetTaskEventRequest {
+                expected_revision: cleared.revision,
+                entry_id: task_id.to_string(),
+                event_id: Some("00000000-0000-0000-0000-000000000000".into()),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("归属事件不存在"), "{error}");
     }
 }

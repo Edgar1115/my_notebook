@@ -1366,3 +1366,93 @@ button:disabled {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* Stage 2.4: reflection editors, rapid pickers and event assignment */
+.rapid-picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin: 10px 0;
+}
+
+.rapid-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.rapid-picker label {
+  font-size: 0.85em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.rapid-select {
+  min-width: 0;
+  flex: 1;
+}
+
+.inline-collection-creator {
+  margin: 8px 0 12px;
+  padding: 10px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+}
+
+.reflection-editor {
+  margin: 18px 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.reflection-label {
+  display: block;
+  margin: 8px 0 4px;
+  font-weight: 600;
+}
+
+.reflection-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 84px;
+  padding: 10px 12px;
+  font: inherit;
+  line-height: 1.6;
+  color: inherit;
+  background: var(--surface-raised, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.reflection-textarea:disabled {
+  opacity: 0.65;
+}
+
+.reflection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.reflection-status {
+  margin-top: 8px;
+}
+
+.palette-event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.palette-event-button {
+  justify-content: flex-start;
+  text-align: left;
+}

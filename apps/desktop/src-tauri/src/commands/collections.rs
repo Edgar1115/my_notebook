@@ -727,6 +727,8 @@ mod tests {
                 kind: JournalEntryKind::Note,
                 raw_text: "– 被引用的日记".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -1027,6 +1029,8 @@ mod tests {
                 kind: JournalEntryKind::Event,
                 raw_text: "○ 发布会".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();

@@ -16,6 +16,7 @@ import {
   type EntryEditDraft,
   type RapidDraft,
 } from "../../app/uiState";
+import { buildEventOptions } from "./eventOptions";
 import { InlineActionPanel } from "./InlineActionPanel";
 import { JournalEntryRow } from "./JournalEntryRow";
 import { RapidLogPanel } from "./RapidLogPanel";
@@ -113,6 +114,7 @@ export function FutureLog({
     snapshot.collections.map((collection) => [collection.id, collection.name]),
   );
   const writable = snapshot.writable;
+  const eventOptions = buildEventOptions(snapshot.entries, snapshot.collections);
   const controlsDisabled = busy || navBusy;
 
   async function navigateRange(direction: "prev" | "next" | "current") {
@@ -167,6 +169,14 @@ export function FutureLog({
     const entryId = palette?.entryId;
     if (!entryId) return;
     if (await actions.saveCollectionEdit(entryId)) {
+      closePalette();
+    }
+  }
+
+  async function pickEvent(eventId: string | null) {
+    const entryId = palette?.entryId;
+    if (!entryId) return;
+    if (await actions.assignTaskEvent(entryId, eventId)) {
       closePalette();
     }
   }
@@ -242,6 +252,7 @@ export function FutureLog({
                     onSaveEdit={(id) => actions.saveEntryEdit(id)}
                     onReloadEdit={(id) => actions.reloadEntryEdit(id)}
                   onCollections={(id) => openPalette(entry, "collections")}
+                  onAssignEvent={(id) => openPalette(entry, "assignEvent")}
                   onDelete={(id) => void deleteEntry(id)}
                 />
                 {palette?.entryId === entry.id ? (
@@ -261,6 +272,8 @@ export function FutureLog({
                   onCancelCollectionEdit={() => actions.cancelCollectionEdit(entry.id)}
                   onReloadCollectionEdit={() => void actions.reloadCollectionEdit(entry.id)}
                     onCompleteCollections={() => void saveCollections()}
+                    eventOptions={eventOptions}
+                    onPickEvent={(eventId) => void pickEvent(eventId)}
                     onCancel={closePalette}
                     onRetry={retryPalette}
                     onPickDate={(date) =>
@@ -299,6 +312,9 @@ export function FutureLog({
           placeholder={`在 ${monthInfo.title} 记录…`}
           submitLabel="添加到本月"
           inputLabel={`在 ${monthInfo.title} 记录`}
+          collections={snapshot.collections}
+          eventOptions={eventOptions}
+          onCreateCollection={actions.createCollectionForRapid}
         />
       </section>
     );

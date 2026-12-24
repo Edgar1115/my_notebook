@@ -12,7 +12,11 @@ import {
   type DeleteEntryRequest,
   type IndexRequest,
   type IndexView,
+  type ReflectionSaveView,
   type RemoveEntryFromCollectionRequest,
+  type SaveDailyReflectionRequest,
+  type SaveMonthlyReflectionRequest,
+  type SetTaskEventRequest,
   type UpdateCollectionRequest,
   type UpdateEntryCollectionsRequest,
   type UpdateEntryRequest,
@@ -78,6 +82,13 @@ export interface JournalBridge {
   removeEntryFromCollection: (
     request: RemoveEntryFromCollectionRequest,
   ) => Promise<JournalSnapshot>;
+  setTaskEvent: (request: SetTaskEventRequest) => Promise<JournalSnapshot>;
+  saveDailyReflection: (
+    request: SaveDailyReflectionRequest,
+  ) => Promise<ReflectionSaveView>;
+  saveMonthlyReflection: (
+    request: SaveMonthlyReflectionRequest,
+  ) => Promise<ReflectionSaveView>;
   getIndex: (request: IndexRequest) => Promise<IndexView>;
 }
 
@@ -132,5 +143,11 @@ export const tauriJournalBridge: JournalBridge = {
     invoke<JournalSnapshot>(COMMANDS.updateEntryCollections, { request }),
   removeEntryFromCollection: (request) =>
     invoke<JournalSnapshot>(COMMANDS.removeEntryFromCollection, { request }),
+  setTaskEvent: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.setTaskEvent, { request }),
+  saveDailyReflection: (request) =>
+    invoke<ReflectionSaveView>(COMMANDS.saveDailyReflection, { request }),
+  saveMonthlyReflection: (request) =>
+    invoke<ReflectionSaveView>(COMMANDS.saveMonthlyReflection, { request }),
   getIndex: (request) => invoke<IndexView>(COMMANDS.getIndex, { request }),
 };

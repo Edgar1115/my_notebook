@@ -40,7 +40,11 @@ import type {
   IndexItemView,
   IndexRequest,
   IndexView,
+  ReflectionSaveView,
   RemoveEntryFromCollectionRequest,
+  SaveDailyReflectionRequest,
+  SaveMonthlyReflectionRequest,
+  SetTaskEventRequest,
   UpdateCollectionRequest,
   UpdateEntryCollectionsRequest,
   UpdateEntryRequest,
@@ -406,6 +410,19 @@ function makeBridge(initial: JournalSnapshot = baseSnapshot) {
     removeEntryFromCollection: vi.fn(
       async (_request: RemoveEntryFromCollectionRequest) => initial,
     ),
+    setTaskEvent: vi.fn(async (_request: SetTaskEventRequest) => initial),
+    saveDailyReflection: vi.fn(
+      async (_request: SaveDailyReflectionRequest): Promise<ReflectionSaveView> => ({
+        snapshot: initial,
+        outcome: "saved",
+      }),
+    ),
+    saveMonthlyReflection: vi.fn(
+      async (_request: SaveMonthlyReflectionRequest): Promise<ReflectionSaveView> => ({
+        snapshot: initial,
+        outcome: "saved",
+      }),
+    ),
     getIndex: vi.fn(async (request: IndexRequest) =>
       makeIndexView(initial, request.query),
     ),
@@ -554,6 +571,8 @@ describe("stage 2.1 daily log interactions", () => {
         kind: "task",
         rawText: "  • 买牛奶 ",
         recordDate: "2026-12-23",
+        collectionIds: [],
+        eventId: null,
       });
     });
     await waitFor(() => {
@@ -584,6 +603,8 @@ describe("stage 2.1 daily log interactions", () => {
         kind: "event",
         rawText: "○ 客户会议",
         recordDate: "2026-12-25",
+        collectionIds: [],
+        eventId: null,
       });
     });
     expect((await screen.findByRole("status")).textContent).toContain("已记录到 2026-12-25");
@@ -609,6 +630,8 @@ describe("stage 2.1 daily log interactions", () => {
         kind: "note",
         rawText: "只记录想法",
         recordDate: null,
+        collectionIds: [],
+        eventId: null,
       });
     });
   });
@@ -1427,6 +1450,8 @@ describe("stage 2.2 monthly log and calendar", () => {
         month: { year: 2026, month: 12 },
         kind: "event",
         rawText: "○ 评审",
+        collectionIds: [],
+        eventId: null,
       });
     });
     await waitFor(() => {
@@ -1614,6 +1639,8 @@ describe("stage 2.2 future log, inline migration and task transitions", () => {
         month: { year: 2027, month: 1 },
         kind: "task",
         rawText: "○ 客户发布",
+        collectionIds: [],
+        eventId: null,
       });
     });
     await waitFor(() => {
@@ -3353,5 +3380,531 @@ describe("stage 2.3 review follow-up: edit conflicts, drafts and scroll", () => 
       }),
     );
     await waitFor(() => expect(area.scrollTop).toBe(33));
+  });
+});
+
+describe("stage 2.4 reflections, full inline editing, rapid pickers and event assignment", () => {
+  it("saves, retries, discards and preserves per-date daily reflection drafts across dates and tabs", async () => {
+    let latest: JournalSnapshot = { ...baseSnapshot, revision: 7 };
+    const bridge = makeBridge(latest);
+    bridge.loadSnapshot.mockImplementation(async () => latest);
+    bridge.saveDailyReflection.mockImplementation(async (request) => {
+      if (request.text === "今天很专注") {
+        latest = {
+          ...latest,
+          revision: latest.revision + 1,
+          dailyReflections: [
+            {
+              date: request.date,
+              text: request.text,
+              updatedAt: "2026-12-23T02:00:00.000Z",
+            },
+          ],
+        };
+        return { snapshot: latest, outcome: "saved" };
+      }
+      latest = {
+        ...latest,
+        revision: latest.revision + 1,
+        dailyReflections: [
+          {
+            date: request.date,
+            text: request.text,
+            updatedAt: "2026-12-23T03:00:00.000Z",
+          },
+        ],
+      };
+      return { snapshot: latest, outcome: "saved" };
+    });
+    await renderApp(bridge);
+
+    const textarea = screen.getByLabelText("日反思正文") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "今天很专注" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存反思" }));
+    await waitFor(() => expect(bridge.saveDailyReflection).toHaveBeenCalledWith({
+      expectedRevision: 7,
+      date: "2026-12-23",
+      text: "今天很专注",
+    }));
+    expect(await screen.findByText("已保存")).toBeTruthy();
+
+    // Saving unchanged content reports 内容未更改 without a Rust call.
+    fireEvent.click(screen.getByRole("button", { name: "保存反思" }));
+    expect(await screen.findByText("内容未更改")).toBeTruthy();
+    expect(bridge.saveDailyReflection).toHaveBeenCalledTimes(1);
+
+    // Failure keeps the unsaved draft and allows retry from the latest revision.
+    fireEvent.change(textarea, { target: { value: "新的反思草稿" } });
+    bridge.saveDailyReflection.mockRejectedValueOnce(new Error("磁盘写入失败"));
+    fireEvent.click(screen.getByRole("button", { name: "保存反思" }));
+    await waitFor(() =>
+      expect(screen.getByText(/磁盘写入失败；草稿已保留/)).toBeTruthy(),
+    );
+    expect(textarea.value).toBe("新的反思草稿");
+
+    // Per-date drafts survive date navigation and primary-tab switches.
+    fireEvent.click(screen.getByRole("button", { name: "后一天 ›" }));
+    await waitFor(() =>
+      expect(screen.getByText("2026年12月24日 · 星期四")).toBeTruthy(),
+    );
+    const nextTextarea = screen.getByLabelText("日反思正文") as HTMLTextAreaElement;
+    expect(nextTextarea.value).toBe("");
+    fireEvent.change(nextTextarea, { target: { value: "24日草稿" } });
+    const nav = screen.getByRole("navigation", { name: "主导航" });
+    fireEvent.click(within(nav).getByRole("button", { name: "合集" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "日志" }));
+    expect((screen.getByLabelText("日反思正文") as HTMLTextAreaElement).value).toBe(
+      "24日草稿",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "‹ 前一天" }));
+    await waitFor(() =>
+      expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy(),
+    );
+    expect((screen.getByLabelText("日反思正文") as HTMLTextAreaElement).value).toBe(
+      "新的反思草稿",
+    );
+    expect(await screen.findByText("已恢复未保存草稿")).toBeTruthy();
+
+    // Retry succeeds with the refreshed latest revision and clears the draft.
+    fireEvent.click(screen.getByRole("button", { name: "保存反思" }));
+    await waitFor(() =>
+      expect(bridge.saveDailyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 8,
+        date: "2026-12-23",
+        text: "新的反思草稿",
+      }),
+    );
+    await waitFor(() => expect(screen.getByText("已保存")).toBeTruthy());
+
+    // Discard restores the saved content and reports the Swift status.
+    fireEvent.change(screen.getByLabelText("日反思正文"), {
+      target: { value: "会被放弃" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "放弃草稿" }));
+    expect((screen.getByLabelText("日反思正文") as HTMLTextAreaElement).value).toBe(
+      "新的反思草稿",
+    );
+    expect(await screen.findByText("已恢复为已保存内容")).toBeTruthy();
+
+    // Write protection disables the editor and save button.
+    const protectedBridge = makeBridge({
+      ...baseSnapshot,
+      writable: false,
+      readOnly: true,
+      writeProtection: {
+        kind: "legacyMigrationFailed",
+        title: "旧版数据迁移失败",
+        message: "请先处理迁移",
+        canRetryMigration: false,
+      },
+    });
+    cleanup();
+    await renderApp(protectedBridge);
+    expect((screen.getByLabelText("日反思正文") as HTMLTextAreaElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole("button", { name: "保存反思" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("saves monthly review and next focus in one command, preserves legacy hints and per-month drafts", async () => {
+    let latest: JournalSnapshot = {
+      ...baseSnapshot,
+      monthlyReflections: [
+        {
+          month: { year: 2026, month: 12 },
+          review: "已有回顾",
+          nextFocus: "",
+          updatedAt: "2026-12-20T01:00:00.000Z",
+          legacyDetail: {
+            source: "weekly-plans.json",
+            summary: "旧版周复盘",
+            rawJSON: "{}",
+          },
+        },
+      ],
+    };
+    const bridge = makeBridge(latest);
+    bridge.loadSnapshot.mockImplementation(async () => latest);
+    bridge.saveMonthlyReflection.mockImplementation(async (request) => {
+      latest = {
+        ...latest,
+        revision: latest.revision + 1,
+        monthlyReflections: [
+          {
+            month: request.month,
+            review: request.review,
+            nextFocus: request.nextFocus,
+            updatedAt: "2026-12-23T02:00:00.000Z",
+            legacyDetail:
+              request.month.year === 2026 && request.month.month === 12
+                ? {
+                    source: "weekly-plans.json",
+                    summary: "旧版周复盘",
+                    rawJSON: "{}",
+                  }
+                : undefined,
+          },
+        ],
+      };
+      return { snapshot: latest, outcome: "saved" };
+    });
+    await renderApp(bridge);
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+
+    expect(
+      await screen.findByText("含旧版周复盘记录，可编辑后保存"),
+    ).toBeTruthy();
+    const review = screen.getByLabelText("本月回顾") as HTMLTextAreaElement;
+    const focus = screen.getByLabelText("下月重点") as HTMLTextAreaElement;
+    expect(review.value).toBe("已有回顾");
+
+    fireEvent.change(review, { target: { value: "12月回顾草稿" } });
+    fireEvent.change(focus, { target: { value: "1月重点草稿" } });
+    bridge.saveMonthlyReflection.mockRejectedValueOnce(new Error("月度保存失败"));
+    fireEvent.click(screen.getByRole("button", { name: "保存月度反思" }));
+    await waitFor(() =>
+      expect(screen.getByText(/月度保存失败；草稿已保留/)).toBeTruthy(),
+    );
+    expect(review.value).toBe("12月回顾草稿");
+    expect(focus.value).toBe("1月重点草稿");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存月度反思" }));
+    await waitFor(() =>
+      expect(bridge.saveMonthlyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 7,
+        month: { year: 2026, month: 12 },
+        review: "12月回顾草稿",
+        nextFocus: "1月重点草稿",
+      }),
+    );
+    expect(await screen.findByText("已保存")).toBeTruthy();
+
+    // Leaving both fields unchanged reports 内容未更改.
+    fireEvent.click(screen.getByRole("button", { name: "保存月度反思" }));
+    expect(await screen.findByText("内容未更改")).toBeTruthy();
+
+    // Per-month drafts survive month navigation.
+    fireEvent.change(review, { target: { value: "十二月未保存" } });
+    fireEvent.click(screen.getByRole("button", { name: "下个月 ›" }));
+    await waitFor(() =>
+      expect(screen.getByText("2027年1月 · 月日志")).toBeTruthy(),
+    );
+    const januaryReview = screen.getByLabelText("本月回顾") as HTMLTextAreaElement;
+    expect(januaryReview.value).toBe("");
+    fireEvent.change(januaryReview, { target: { value: "一月草稿" } });
+    fireEvent.click(screen.getByRole("button", { name: "‹ 上个月" }));
+    await waitFor(() =>
+      expect(screen.getByText("2026年12月 · 月日志")).toBeTruthy(),
+    );
+    expect((screen.getByLabelText("本月回顾") as HTMLTextAreaElement).value).toBe(
+      "十二月未保存",
+    );
+    expect(await screen.findByText("已恢复未保存草稿")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "放弃草稿" }));
+    expect((screen.getByLabelText("本月回顾") as HTMLTextAreaElement).value).toBe(
+      "12月回顾草稿",
+    );
+    expect(await screen.findByText("已放弃未保存草稿")).toBeTruthy();
+  });
+
+  it("edits full entries inline in monthly, future and collection detail with IME and retry protection", async () => {
+    const ownedEntry: JournalEntry = {
+      id: "owned-1",
+      kind: "note",
+      state: "open",
+      text: "合集原始条目",
+      location: { kind: "collection", collectionId: "collection-1" },
+      collectionIds: [],
+      createdAt: "2026-12-23T01:00:00.000Z",
+      updatedAt: "2026-12-23T01:00:00.000Z",
+    };
+    const monthlyEntry: JournalEntry = {
+      ...ownedEntry,
+      id: "monthly-1",
+      text: "月志条目",
+      location: { kind: "monthly", month: { year: 2026, month: 12 } },
+    };
+    const futureEntry: JournalEntry = {
+      ...ownedEntry,
+      id: "future-1",
+      text: "未来条目",
+      location: { kind: "future", month: { year: 2027, month: 1 } },
+    };
+    const initial: JournalSnapshot = {
+      ...baseSnapshot,
+      entries: [...baseEntries, ownedEntry, monthlyEntry, futureEntry],
+    };
+    const bridge = makeBridge(initial);
+    bridge.loadSnapshot.mockResolvedValue(initial);
+    await renderApp(bridge);
+
+    // Monthly log inline edit: IME Enter does not save, blur saves on retry.
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    fireEvent.click(await screen.findByRole("button", { name: "月志条目" }));
+    const monthlyInput = screen.getByLabelText("编辑条目内容") as HTMLInputElement;
+    fireEvent.change(monthlyInput, { target: { value: "月志新标题" } });
+    bridge.updateEntry.mockRejectedValueOnce(new Error("保存失败"));
+    fireEvent.keyDown(monthlyInput, { key: "Enter", code: "Enter", keyCode: 229 });
+    expect(bridge.updateEntry).not.toHaveBeenCalled();
+    fireEvent.keyDown(monthlyInput, { key: "Enter", code: "Enter" });
+    await waitFor(() => expect(bridge.updateEntry).toHaveBeenCalledTimes(1));
+    expect(monthlyInput.value).toBe("月志新标题");
+    fireEvent.blur(monthlyInput);
+    await waitFor(() => expect(bridge.updateEntry).toHaveBeenCalledTimes(2));
+    expect(bridge.updateEntry).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        entryId: "monthly-1",
+        text: "月志新标题",
+        baseRevision: 7,
+        originalText: "月志条目",
+      }),
+    );
+
+    // Future log inline edit with Escape cancellation.
+    fireEvent.click(screen.getByRole("button", { name: "未来日志" }));
+    fireEvent.click(await screen.findByRole("button", { name: "未来条目" }));
+    const futureInput = screen.getByLabelText("编辑条目内容") as HTMLInputElement;
+    fireEvent.change(futureInput, { target: { value: "不应保存" } });
+    fireEvent.keyDown(futureInput, { key: "Escape", code: "Escape" });
+    expect(screen.queryByLabelText("编辑条目内容")).toBeNull();
+    expect(screen.getByRole("button", { name: "未来条目" })).toBeTruthy();
+
+    // Collection detail inline edit also uses the shared controlled draft.
+    const nav = screen.getByRole("navigation", { name: "主导航" });
+    fireEvent.click(within(nav).getByRole("button", { name: "合集" }));
+    fireEvent.click(
+      within(screen.getByTestId("collection-collection-1")).getByRole("button", {
+        name: "打开",
+      }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "合集原始条目" }));
+    const detailInput = screen.getByLabelText("编辑条目内容") as HTMLInputElement;
+    fireEvent.change(detailInput, { target: { value: "合集条目新标题" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存编辑" }));
+    await waitFor(() =>
+      expect(bridge.updateEntry).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          entryId: "owned-1",
+          text: "合集条目新标题",
+        }),
+      ),
+    );
+  });
+
+  it("selects collections and events in rapid entry, creates collections inline and hides event picker for non-tasks", async () => {
+    const archivedCollection = {
+      id: "collection-archived",
+      name: "旧项目",
+      colorHex: undefined,
+      isArchived: true,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    };
+    const initial: JournalSnapshot = {
+      ...baseSnapshot,
+      collections: [...baseSnapshot.collections, archivedCollection],
+    };
+    const bridge = makeBridge(initial);
+    bridge.loadSnapshot.mockResolvedValue(initial);
+    bridge.addRapidEntry.mockResolvedValueOnce({ ...initial, revision: 9 });
+    await renderApp(bridge);
+
+    const collectionSelect = screen.getByLabelText("条目合集") as HTMLSelectElement;
+    const optionTexts = within(collectionSelect)
+      .getAllByRole("option")
+      .map((option) => option.textContent);
+    expect(optionTexts).toContain("不加入合集");
+    expect(optionTexts).toContain("项目");
+    expect(optionTexts).toContain("＋ 新建合集");
+    expect(optionTexts).not.toContain("旧项目");
+
+    const eventSelect = screen.getByLabelText("归属事件") as HTMLSelectElement;
+    const eventOptionTexts = within(eventSelect)
+      .getAllByRole("option")
+      .map((option) => option.textContent);
+    expect(eventOptionTexts).toContain("不归属事件");
+    expect(eventOptionTexts).toContain("○ 产品评审 · 12月23日");
+
+    fireEvent.change(collectionSelect, { target: { value: "collection-1" } });
+    fireEvent.change(eventSelect, { target: { value: "event-1" } });
+    fireEvent.change(screen.getByLabelText("快速记录内容"), {
+      target: { value: "带归属的任务" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "记录" }));
+    await waitFor(() =>
+      expect(bridge.addRapidEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          rawText: "带归属的任务",
+          collectionIds: ["collection-1"],
+          eventId: "event-1",
+        }),
+      ),
+    );
+    expect(
+      (await screen.findByRole("status")).textContent,
+    ).toContain("已加入合集「项目」 · 已归属事件「产品评审」");
+
+    // Inline creation failure keeps the creator and its input open.
+    const failedCollectionSelect = screen.getByLabelText("条目合集") as HTMLSelectElement;
+    fireEvent.change(failedCollectionSelect, { target: { value: "__create__" } });
+    const nameInput = screen.getByLabelText("新合集名称") as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "新合集" } });
+    bridge.createCollection.mockRejectedValueOnce(new Error("合集名称已存在"));
+    fireEvent.click(screen.getByRole("button", { name: "创建" }));
+    await waitFor(() => expect(screen.getByText("合集名称已存在")).toBeTruthy());
+    expect((screen.getByLabelText("新合集名称") as HTMLInputElement).value).toBe(
+      "新合集",
+    );
+
+    // Successful retry selects the newly created collection and closes the creator.
+    bridge.createCollection.mockResolvedValueOnce({
+      ...initial,
+      revision: 10,
+      collections: [
+        ...initial.collections,
+        {
+          id: "collection-new",
+          name: "新合集",
+          colorHex: undefined,
+          isArchived: false,
+          createdAt: "2026-12-23T02:00:00.000Z",
+          updatedAt: "2026-12-23T02:00:00.000Z",
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "创建" }));
+    await waitFor(() => expect(screen.queryByLabelText("新合集名称")).toBeNull());
+    expect(
+      (screen.getByLabelText("条目合集") as HTMLSelectElement).value,
+    ).toBe("collection-new");
+    expect(bridge.createCollection).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: "新合集", colorHex: null }),
+    );
+
+    fireEvent.change(screen.getByLabelText("快速记录内容"), {
+      target: { value: "新合集任务" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "记录" }));
+    await waitFor(() =>
+      expect(bridge.addRapidEntry).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          rawText: "新合集任务",
+          collectionIds: ["collection-new"],
+          eventId: "event-1",
+        }),
+      ),
+    );
+
+    // Event and note kinds hide the event picker and never send an event id.
+    fireEvent.click(screen.getByRole("button", { name: "○ 事件" }));
+    expect(screen.queryByLabelText("归属事件")).toBeNull();
+    bridge.addRapidEntry.mockResolvedValueOnce({ ...initial, revision: 10 });
+    fireEvent.change(screen.getByLabelText("快速记录内容"), {
+      target: { value: "○ 新事件" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "记录" }));
+    await waitFor(() =>
+      expect(bridge.addRapidEntry).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "event", eventId: null }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "– 笔记" }));
+    expect(screen.queryByLabelText("归属事件")).toBeNull();
+  });
+
+  it("assigns, reassigns and cancels task event ownership through the inline palette", async () => {
+    let latest: JournalSnapshot = { ...baseSnapshot, revision: 7 };
+    const bridge = makeBridge(latest);
+    bridge.loadSnapshot.mockImplementation(async () => latest);
+    bridge.setTaskEvent.mockImplementation(async (request) => {
+      latest = {
+        ...latest,
+        revision: latest.revision + 1,
+        entries: latest.entries.map((entry) =>
+          entry.id === request.entryId
+            ? { ...entry, eventId: request.eventId ?? undefined }
+            : entry,
+        ),
+      };
+      return latest;
+    });
+    await renderApp(bridge);
+
+    const taskRow = screen.getByTestId("entry-task-open");
+    fireEvent.click(within(taskRow).getByRole("button", { name: "归属事件" }));
+    const palette = await screen.findByTestId("inline-palette-task-open");
+    expect(within(palette).getByText("归属事件：「写周报」")).toBeTruthy();
+    expect(
+      within(palette).getByText(
+        "选择一个事件，把这条任务归到它下面；也可以选择「不归属事件」。",
+      ),
+    ).toBeTruthy();
+    expect(
+      within(palette).getByRole("button", { name: "✓ 不归属事件" }),
+    ).toBeTruthy();
+    fireEvent.click(
+      within(palette).getByRole("button", { name: "○ 产品评审 · 12月23日" }),
+    );
+    await waitFor(() =>
+      expect(bridge.setTaskEvent).toHaveBeenCalledWith({
+        expectedRevision: 7,
+        entryId: "task-open",
+        eventId: "event-1",
+      }),
+    );
+    expect(
+      (await screen.findByRole("status")).textContent,
+    ).toContain("已归属事件「产品评审」");
+    await waitFor(() =>
+      expect(screen.queryByTestId("inline-palette-task-open")).toBeNull(),
+    );
+    expect(
+      within(screen.getByTestId("entry-task-open")).getByText(/归属事件：○ 产品评审/),
+    ).toBeTruthy();
+
+    // Reopening shows the current event and selecting the same one is a no-op.
+    fireEvent.click(
+      within(screen.getByTestId("entry-task-open")).getByRole("button", {
+        name: "归属事件",
+      }),
+    );
+    const currentPalette = await screen.findByTestId("inline-palette-task-open");
+    expect(
+      within(currentPalette).getByText(
+        "当前归属：○ 产品评审 · 12月23日。选择其他事件可改归属，或选择「不归属事件」取消归属。",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(
+      within(currentPalette).getByRole("button", {
+        name: "✓ ○ 产品评审 · 12月23日",
+      }),
+    );
+    expect(await screen.findByText("该任务已归属此事件")).toBeTruthy();
+    expect(bridge.setTaskEvent).toHaveBeenCalledTimes(1);
+
+    // Cancelling ownership clears only the task link and closes the palette.
+    fireEvent.click(
+      within(screen.getByTestId("entry-task-open")).getByRole("button", {
+        name: "归属事件",
+      }),
+    );
+    const unassignPalette = await screen.findByTestId("inline-palette-task-open");
+    fireEvent.click(within(unassignPalette).getByRole("button", { name: "不归属事件" }));
+    await waitFor(() =>
+      expect(bridge.setTaskEvent).toHaveBeenLastCalledWith({
+        expectedRevision: 8,
+        entryId: "task-open",
+        eventId: null,
+      }),
+    );
+    expect(
+      (await screen.findByRole("status")).textContent,
+    ).toContain("已取消事件归属");
+    await waitFor(() =>
+      expect(screen.queryByTestId("inline-palette-task-open")).toBeNull(),
+    );
   });
 });

@@ -1,11 +1,14 @@
 import {
+  useId,
   useRef,
+  useState,
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
 } from "react";
-import type { JournalEntryKind } from "@desktodo/contracts";
+import type { JournalCollection, JournalEntryKind } from "@desktodo/contracts";
 import type { RapidDraft } from "../../app/uiState";
+import type { EventOption } from "./eventOptions";
 import type { RapidLogSubmission } from "./types";
 
 const KINDS: { kind: JournalEntryKind; label: string }[] = [
@@ -44,6 +47,10 @@ export function RapidLogPanel({
   placeholder = "写下一件事、事件或笔记…",
   submitLabel = "记录",
   inputLabel = "快速记录内容",
+  collections = [],
+  eventOptions = [],
+  excludeCollectionId = null,
+  onCreateCollection,
 }: {
   pageDate: string;
   draft: RapidDraft;
@@ -56,11 +63,37 @@ export function RapidLogPanel({
   placeholder?: string;
   submitLabel?: string;
   inputLabel?: string;
+  collections?: JournalCollection[];
+  eventOptions?: EventOption[];
+  excludeCollectionId?: string | null;
+  onCreateCollection?: (
+    name: string,
+  ) => Promise<{ collectionId?: string; error?: string }>;
 }) {
   const compositionRef = useRef(false);
-  const controlsDisabled = disabled || busy;
+  const collectionSelectId = useId();
+  const eventSelectId = useId();
+  const [creatingCollection, setCreatingCollection] = useState(false);
+  const [newCollectionName, setNewCollectionName] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [creatingBusy, setCreatingBusy] = useState(false);
+  const controlsDisabled = disabled || busy || creatingBusy;
   const recordDateValue = draft.recordDate || pageDate;
   const kind = showKindSelector ? draft.kind : "task";
+  const selectableCollections = collections.filter(
+    (collection) =>
+      !collection.isArchived && collection.id !== excludeCollectionId,
+  );
+  const selectedCollectionId = selectableCollections.some(
+    (collection) => collection.id === draft.collectionId,
+  )
+    ? draft.collectionId
+    : null;
+  const selectedEventId =
+    kind === "task" &&
+    eventOptions.some((option) => option.id === draft.eventId)
+      ? draft.eventId
+      : null;
 
   async function submitDraft() {
     if (controlsDisabled) return;
@@ -72,7 +105,35 @@ export function RapidLogPanel({
         showRecordDate && kind !== "note"
           ? draft.recordDate || pageDate || null
           : null,
+      collectionIds: selectedCollectionId ? [selectedCollectionId] : [],
+      eventId: kind === "task" ? selectedEventId : null,
     });
+  }
+
+  async function createCollection(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (creatingBusy || disabled) return;
+    if (!onCreateCollection) {
+      setCreateError("无法创建合集");
+      return;
+    }
+    setCreatingBusy(true);
+    setCreateError(null);
+    try {
+      const result = await onCreateCollection(newCollectionName);
+      if (result.collectionId) {
+        onDraftChange({ collectionId: result.collectionId });
+        setCreatingCollection(false);
+        setNewCollectionName("");
+        setCreateError(null);
+      } else {
+        setCreateError(result.error ?? "创建合集失败");
+      }
+    } catch (error: unknown) {
+      setCreateError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCreatingBusy(false);
+    }
   }
 
   function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
@@ -123,6 +184,116 @@ export function RapidLogPanel({
             onChange={(event) => onDraftChange({ recordDate: event.target.value })}
           />
         </div>
+      ) : null}
+
+      <div className="rapid-picker-row">
+        <div className="rapid-picker">
+          <label htmlFor={collectionSelectId}>合集</label>
+          <select
+            id={collectionSelectId}
+            className="date-picker rapid-select"
+            aria-label="条目合集"
+            value={
+              creatingCollection
+                ? "__create__"
+                : (selectedCollectionId ?? "")
+            }
+            disabled={controlsDisabled}
+            onChange={(event) => {
+              const value = event.target.value;
+              if (value === "__create__") {
+                setCreatingCollection(true);
+                setNewCollectionName("");
+                setCreateError(null);
+                return;
+              }
+              setCreatingCollection(false);
+              setCreateError(null);
+              onDraftChange({ collectionId: value || null });
+            }}
+          >
+            <option value="">不加入合集</option>
+            {selectableCollections.map((collection) => (
+              <option key={collection.id} value={collection.id}>
+                {collection.name}
+              </option>
+            ))}
+            {onCreateCollection ? <option value="__create__">＋ 新建合集</option> : null}
+          </select>
+        </div>
+        {kind === "task" ? (
+          <div className="rapid-picker">
+            <label htmlFor={eventSelectId}>归属事件</label>
+            <select
+              id={eventSelectId}
+              className="date-picker rapid-select"
+              aria-label="归属事件"
+              value={selectedEventId ?? ""}
+              disabled={controlsDisabled}
+              onChange={(event) =>
+                onDraftChange({ eventId: event.target.value || null })
+              }
+            >
+              <option value="">不归属事件</option>
+              {eventOptions.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.title}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
+      </div>
+
+      {creatingCollection ? (
+        <form
+          className="inline-collection-creator"
+          aria-label="新建合集"
+          onSubmit={(event) => void createCollection(event)}
+          noValidate
+        >
+          <div className="rapid-input-bar">
+            <input
+              className="rapid-input"
+              type="text"
+              aria-label="新合集名称"
+              placeholder="新合集名称"
+              value={newCollectionName}
+              disabled={creatingBusy || disabled}
+              autoFocus
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(event) => {
+                setNewCollectionName(event.target.value);
+                setCreateError(null);
+              }}
+            />
+            <button
+              type="submit"
+              className="pill-button prominent"
+              disabled={creatingBusy || disabled}
+            >
+              创建
+            </button>
+            <button
+              type="button"
+              className="pill-button"
+              disabled={creatingBusy}
+              onClick={() => {
+                setCreatingCollection(false);
+                setNewCollectionName("");
+                setCreateError(null);
+              }}
+            >
+              取消
+            </button>
+          </div>
+          {createError ? (
+            <p className="inline-error" role="alert">
+              {createError}
+            </p>
+          ) : null}
+        </form>
       ) : null}
 
       <form className="rapid-form" onSubmit={handleFormSubmit} noValidate>

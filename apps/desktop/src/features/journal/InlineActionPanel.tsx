@@ -6,12 +6,14 @@ import type {
   TaskActionOptionsView,
 } from "@desktodo/contracts";
 import type { CollectionEditDraft } from "../../app/uiState";
+import type { EventOption } from "./eventOptions";
 import type { InlineAction } from "./types";
 
 function paletteTitle(action: InlineAction, entry: JournalEntry): string {
   if (action === "migrate") return `迁移未完成任务：「${entry.text}」`;
   if (action === "plan") return `计划到未来日志：「${entry.text}」`;
   if (action === "collections") return `加入或移出合集：「${entry.text}」`;
+  if (action === "assignEvent") return `归属事件：「${entry.text}」`;
   return `移动记录：「${entry.text}」`;
 }
 
@@ -35,6 +37,8 @@ export function InlineActionPanel({
   onPickMonthly,
   onPickFuture,
   onCompleteCollections,
+  eventOptions = [],
+  onPickEvent,
 }: {
   entry: JournalEntry;
   action: InlineAction;
@@ -55,6 +59,8 @@ export function InlineActionPanel({
   onPickMonthly: (month: JournalMonth) => void;
   onPickFuture: (month: JournalMonth) => void;
   onCompleteCollections?: (collectionIds: string[]) => void | Promise<void>;
+  eventOptions?: EventOption[];
+  onPickEvent?: (eventId: string | null) => void;
 }) {
   const [pickedDate, setPickedDate] = useState<string | null>(null);
   const [pickedMonthIndex, setPickedMonthIndex] = useState<number | null>(null);
@@ -114,12 +120,19 @@ export function InlineActionPanel({
 
   const controlsDisabled = disabled || busy;
   const title = paletteTitle(action, entry);
+  const currentEvent = eventOptions.find((option) => option.id === entry.eventId);
   const hint =
     action === "plan"
       ? "选择未来日志的月份；原记录标记为已计划（<）并保留链接。"
       : action === "collections"
         ? "点击合集勾选或取消；点击「完成」或框外保存本次合集编辑。合集仅引用同一条记录，不会复制内容。"
-        : "选择目标日期，或按月份归入月日志 / 未来日志。";
+        : action === "assignEvent"
+          ? currentEvent
+            ? `当前归属：${currentEvent.title}。选择其他事件可改归属，或选择「不归属事件」取消归属。`
+            : eventOptions.length === 0
+              ? "还没有事件可供归属；请先在日志中记录一条 ○ 事件。"
+              : "选择一个事件，把这条任务归到它下面；也可以选择「不归属事件」。"
+          : "选择目标日期，或按月份归入月日志 / 未来日志。";
   const dateButtonLabel =
     action === "move" ? "移到所选日期" : "迁移到所选日期";
   const monthlyButtonLabel =
@@ -143,7 +156,46 @@ export function InlineActionPanel({
       <p className="palette-title">{title}</p>
       <p className="palette-hint">{hint}</p>
 
-      {action === "collections" ? (
+      {action === "assignEvent" ? (
+        <>
+          <div className="palette-event-list" role="group" aria-label="选择归属事件">
+            {eventOptions.length > 0 ? (
+              <button
+                type="button"
+                className={`pill-button palette-event-button${!entry.eventId ? " active" : ""}`}
+                disabled={controlsDisabled}
+                onClick={() => onPickEvent?.(null)}
+              >
+                {entry.eventId ? "不归属事件" : "✓ 不归属事件"}
+              </button>
+            ) : null}
+            {eventOptions.map((option) => {
+              const selected = option.id === entry.eventId;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  className={`pill-button palette-event-button${selected ? " active" : ""}`}
+                  disabled={controlsDisabled}
+                  onClick={() => onPickEvent?.(option.id)}
+                >
+                  {selected ? `✓ ${option.title}` : option.title}
+                </button>
+              );
+            })}
+          </div>
+          <div className="palette-actions">
+            <button
+              type="button"
+              className="pill-button"
+              disabled={busy}
+              onClick={onCancel}
+            >
+              取消
+            </button>
+          </div>
+        </>
+      ) : action === "collections" ? (
         <>
           {collectionDraft?.conflict ? (
             <div className="edit-conflict" role="alert">

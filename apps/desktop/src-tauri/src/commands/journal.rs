@@ -52,7 +52,21 @@ pub(crate) fn add_rapid_entry_with(
         kind,
         raw_text,
         record_date,
+        collection_ids,
+        event_id,
     } = request;
+    let collection_ids: Vec<Uuid> = collection_ids
+        .iter()
+        .map(|raw| {
+            Uuid::parse_str(raw)
+                .map_err(|_| SessionError::Rejected("合集编号无效".to_string()).to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let event_id = event_id
+        .as_deref()
+        .map(parse_entry_id)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     write_snapshot_with(session, data_directory, mode, expected_revision, |store| {
         let page_date = LocalDate::from_iso(&page_date)
             .filter(LocalDate::is_valid)
@@ -69,12 +83,36 @@ pub(crate) fn add_rapid_entry_with(
         };
         let parsed = parse_rapid_log(&raw_text, kind)
             .ok_or_else(|| SessionError::Rejected("请输入有效内容".to_string()))?;
+        if let Some(event_id) = event_id {
+            if parsed.kind != JournalEntryKind::Task {
+                return Err(SessionError::Rejected("只有任务可以归属事件".to_string()));
+            }
+            let valid_event = store
+                .data()
+                .entry(event_id)
+                .is_some_and(|entry| entry.kind == JournalEntryKind::Event);
+            if !valid_event {
+                return Err(SessionError::Rejected("归属事件不存在".to_string()));
+            }
+        }
+        for &collection_id in &collection_ids {
+            let Some(collection) = store.data().collection(collection_id) else {
+                return Err(SessionError::Rejected("合集不存在".to_string()));
+            };
+            if collection.is_archived {
+                return Err(SessionError::Rejected("已归档合集不能新增引用".to_string()));
+            }
+        }
         let added = store.add_entry(
             parsed.kind,
             &parsed.text,
             JournalEntryLocation::Daily { date: target_date },
-            &[],
-            None,
+            &collection_ids,
+            if parsed.kind == JournalEntryKind::Task {
+                event_id
+            } else {
+                None
+            },
         );
         if added.is_some() {
             Ok(())
@@ -302,6 +340,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "  写   周报  ".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -330,6 +370,8 @@ mod tests {
                 kind: JournalEntryKind::Event,
                 raw_text: "○ 产品评审".into(),
                 record_date: Some("2026-12-25".into()),
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -357,6 +399,8 @@ mod tests {
                 kind: JournalEntryKind::Note,
                 raw_text: "– 一个想法".into(),
                 record_date: Some("2026-12-30".into()),
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -384,6 +428,8 @@ mod tests {
                 kind: JournalEntryKind::Note,
                 raw_text: "• 前缀覆盖为任务".into(),
                 record_date: Some("2026-12-26".into()),
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -413,6 +459,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "   ".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -427,6 +475,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "日期无效".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -453,6 +503,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "任务一".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -511,6 +563,8 @@ mod tests {
                 kind: JournalEntryKind::Note,
                 raw_text: "待删除笔记".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -607,6 +661,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "不应写入".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -683,6 +739,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "覆盖外部内容".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -716,6 +774,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "重载后新增".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -746,6 +806,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "只读拒绝".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -926,6 +988,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "写入失败的草稿".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap_err();
@@ -952,6 +1016,8 @@ mod tests {
                 kind: JournalEntryKind::Task,
                 raw_text: "恢复后写入".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();
@@ -960,5 +1026,105 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.text == "恢复后写入"));
+    }
+
+    #[test]
+    fn rapid_entry_accepts_collection_and_event_assignment_with_validation() {
+        use crate::commands::collections::create_collection_with;
+        use desktodo_contracts::CreateCollectionRequest;
+        let (directory, session, _path, mode) = setup(None);
+        let first = snapshot(&session, directory.path(), mode);
+        let created = create_collection_with(
+            &session,
+            directory.path(),
+            mode,
+            CreateCollectionRequest {
+                expected_revision: first.revision,
+                name: "项目".into(),
+                color_hex: None,
+            },
+        )
+        .unwrap();
+        let collection_id = created.collections[0].id;
+        let event_snapshot = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            AddRapidEntryRequest {
+                expected_revision: created.revision,
+                page_date: "2026-12-23".into(),
+                kind: JournalEntryKind::Event,
+                raw_text: "启动会".into(),
+                record_date: None,
+                collection_ids: vec![],
+                event_id: None,
+            },
+        )
+        .unwrap();
+        let event_id = event_snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.kind == JournalEntryKind::Event)
+            .unwrap()
+            .id;
+        let added = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            AddRapidEntryRequest {
+                expected_revision: event_snapshot.revision,
+                page_date: "2026-12-23".into(),
+                kind: JournalEntryKind::Task,
+                raw_text: "准备材料".into(),
+                record_date: None,
+                collection_ids: vec![collection_id.to_string()],
+                event_id: Some(event_id.to_string()),
+            },
+        )
+        .unwrap();
+        let task = added
+            .entries
+            .iter()
+            .find(|entry| entry.text == "准备材料")
+            .unwrap();
+        assert_eq!(task.collection_ids, vec![collection_id]);
+        assert_eq!(task.event_id, Some(event_id));
+
+        let error = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            AddRapidEntryRequest {
+                expected_revision: added.revision,
+                page_date: "2026-12-23".into(),
+                kind: JournalEntryKind::Note,
+                raw_text: "笔记不能归属".into(),
+                record_date: None,
+                collection_ids: vec![],
+                event_id: Some(event_id.to_string()),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("只有任务可以归属事件"), "{error}");
+
+        let error = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            AddRapidEntryRequest {
+                expected_revision: added.revision,
+                page_date: "2026-12-23".into(),
+                kind: JournalEntryKind::Task,
+                raw_text: "不存在的合集".into(),
+                record_date: None,
+                collection_ids: vec!["00000000-0000-0000-0000-000000000000".to_string()],
+                event_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("合集不存在") || error.contains("无效"),
+            "{error}"
+        );
     }
 }

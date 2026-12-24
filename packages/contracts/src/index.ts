@@ -108,6 +108,8 @@ export interface AddRapidEntryRequest {
   kind: JournalEntryKind;
   rawText: string;
   recordDate: string | null;
+  collectionIds: string[];
+  eventId: string | null;
 }
 export interface ToggleTaskCompletionRequest {
   expectedRevision: number;
@@ -122,12 +124,16 @@ export interface AddMonthlyEntryRequest {
   month: JournalMonth;
   kind: JournalEntryKind;
   rawText: string;
+  collectionIds: string[];
+  eventId: string | null;
 }
 export interface AddFutureEntryRequest {
   expectedRevision: number;
   month: JournalMonth;
   kind: JournalEntryKind;
   rawText: string;
+  collectionIds: string[];
+  eventId: string | null;
 }
 export interface CancelEntryRequest {
   expectedRevision: number;
@@ -245,6 +251,27 @@ export interface UpdateEntryCollectionsRequest {
   baseRevision: number;
   originalCollectionIds: string[];
 }
+export interface SetTaskEventRequest {
+  expectedRevision: number;
+  entryId: string;
+  eventId: string | null;
+}
+export interface SaveDailyReflectionRequest {
+  expectedRevision: number;
+  date: string;
+  text: string;
+}
+export interface SaveMonthlyReflectionRequest {
+  expectedRevision: number;
+  month: JournalMonth;
+  review: string;
+  nextFocus: string;
+}
+export type ReflectionSaveStatus = "saved" | "unchanged";
+export interface ReflectionSaveView {
+  snapshot: JournalSnapshot;
+  outcome: ReflectionSaveStatus;
+}
 export interface RemoveEntryFromCollectionRequest {
   expectedRevision: number;
   entryId: string;
@@ -337,4 +364,7 @@ export const COMMANDS = {
   updateEntryCollections: "update_entry_collections",
   removeEntryFromCollection: "remove_entry_from_collection",
   getIndex: "get_index",
+  saveDailyReflection: "save_daily_reflection",
+  saveMonthlyReflection: "save_monthly_reflection",
+  setTaskEvent: "set_task_event",
 } as const;

@@ -122,6 +122,7 @@ export function JournalEntryRow({
   onPlan,
   onMove,
   onCollections,
+  onAssignEvent,
   onRemoveFromCollection,
   onDelete,
   deleteLabel = "删除",
@@ -149,6 +150,7 @@ export function JournalEntryRow({
   onPlan?: (entryId: string) => void;
   onMove?: (entryId: string) => void;
   onCollections?: (entryId: string) => void;
+  onAssignEvent?: (entryId: string) => void;
   onRemoveFromCollection?: (entryId: string) => void;
   onDelete: (entryId: string) => void;
   deleteLabel?: string;
@@ -189,6 +191,14 @@ export function JournalEntryRow({
     (entry.state === "completed" || entry.state === "cancelled") &&
     !entry.migratedToId;
   const canMove = Boolean(onMove) && !isMigrationHistory;
+  const archivedTaskState =
+    entry.state === "migrated" || entry.state === "scheduled";
+  const canUseCollections = !archivedTaskState && !entry.migratedToId;
+  const canAssignEvent =
+    entry.kind === "task" &&
+    !archivedTaskState &&
+    !entry.migratedToId &&
+    !entry.migratedFromId;
   const editing = Boolean(editDraft);
 
   function startEditing() {
@@ -418,7 +428,7 @@ export function JournalEntryRow({
               移到
             </button>
           ) : null}
-          {onCollections ? (
+          {onCollections && canUseCollections ? (
             <button
               type="button"
               className="pill-button"
@@ -426,6 +436,16 @@ export function JournalEntryRow({
               onClick={() => onCollections(entry.id)}
             >
               合集
+            </button>
+          ) : null}
+          {onAssignEvent && canAssignEvent ? (
+            <button
+              type="button"
+              className="pill-button"
+              disabled={disabled}
+              onClick={() => onAssignEvent(entry.id)}
+            >
+              归属事件
             </button>
           ) : null}
           {onRemoveFromCollection ? (

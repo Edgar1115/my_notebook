@@ -36,6 +36,9 @@ pub const COMMAND_UPDATE_ENTRY: &str = "update_entry";
 pub const COMMAND_UPDATE_ENTRY_COLLECTIONS: &str = "update_entry_collections";
 pub const COMMAND_REMOVE_ENTRY_FROM_COLLECTION: &str = "remove_entry_from_collection";
 pub const COMMAND_GET_INDEX: &str = "get_index";
+pub const COMMAND_SAVE_DAILY_REFLECTION: &str = "save_daily_reflection";
+pub const COMMAND_SAVE_MONTHLY_REFLECTION: &str = "save_monthly_reflection";
+pub const COMMAND_SET_TASK_EVENT: &str = "set_task_event";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +95,8 @@ pub struct AddRapidEntryRequest {
     pub kind: JournalEntryKind,
     pub raw_text: String,
     pub record_date: Option<String>,
+    pub collection_ids: Vec<String>,
+    pub event_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,6 +120,8 @@ pub struct AddMonthlyEntryRequest {
     pub month: JournalMonth,
     pub kind: JournalEntryKind,
     pub raw_text: String,
+    pub collection_ids: Vec<String>,
+    pub event_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -124,6 +131,8 @@ pub struct AddFutureEntryRequest {
     pub month: JournalMonth,
     pub kind: JournalEntryKind,
     pub raw_text: String,
+    pub collection_ids: Vec<String>,
+    pub event_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -458,6 +467,45 @@ pub struct UpdateEntryCollectionsRequest {
     pub collection_ids: Vec<String>,
     pub base_revision: u64,
     pub original_collection_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetTaskEventRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+    pub event_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveDailyReflectionRequest {
+    pub expected_revision: u64,
+    pub date: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveMonthlyReflectionRequest {
+    pub expected_revision: u64,
+    pub month: JournalMonth,
+    pub review: String,
+    pub next_focus: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReflectionSaveStatus {
+    Saved,
+    Unchanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflectionSaveView {
+    pub snapshot: JournalSnapshot,
+    pub outcome: ReflectionSaveStatus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -805,6 +853,8 @@ pub fn generate_typescript_contract() -> String {
         "  kind: JournalEntryKind;",
         "  rawText: string;",
         "  recordDate: string | null;",
+        "  collectionIds: string[];",
+        "  eventId: string | null;",
         "}",
         "export interface ToggleTaskCompletionRequest {",
         "  expectedRevision: number;",
@@ -819,12 +869,16 @@ pub fn generate_typescript_contract() -> String {
         "  month: JournalMonth;",
         "  kind: JournalEntryKind;",
         "  rawText: string;",
+        "  collectionIds: string[];",
+        "  eventId: string | null;",
         "}",
         "export interface AddFutureEntryRequest {",
         "  expectedRevision: number;",
         "  month: JournalMonth;",
         "  kind: JournalEntryKind;",
         "  rawText: string;",
+        "  collectionIds: string[];",
+        "  eventId: string | null;",
         "}",
         "export interface CancelEntryRequest {",
         "  expectedRevision: number;",
@@ -942,6 +996,27 @@ pub fn generate_typescript_contract() -> String {
         "  baseRevision: number;",
         "  originalCollectionIds: string[];",
         "}",
+        "export interface SetTaskEventRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "  eventId: string | null;",
+        "}",
+        "export interface SaveDailyReflectionRequest {",
+        "  expectedRevision: number;",
+        "  date: string;",
+        "  text: string;",
+        "}",
+        "export interface SaveMonthlyReflectionRequest {",
+        "  expectedRevision: number;",
+        "  month: JournalMonth;",
+        "  review: string;",
+        "  nextFocus: string;",
+        "}",
+        "export type ReflectionSaveStatus = \"saved\" | \"unchanged\";",
+        "export interface ReflectionSaveView {",
+        "  snapshot: JournalSnapshot;",
+        "  outcome: ReflectionSaveStatus;",
+        "}",
         "export interface RemoveEntryFromCollectionRequest {",
         "  expectedRevision: number;",
         "  entryId: string;",
@@ -1034,6 +1109,9 @@ pub fn generate_typescript_contract() -> String {
         "  updateEntryCollections: \"update_entry_collections\",",
         "  removeEntryFromCollection: \"remove_entry_from_collection\",",
         "  getIndex: \"get_index\",",
+        "  saveDailyReflection: \"save_daily_reflection\",",
+        "  saveMonthlyReflection: \"save_monthly_reflection\",",
+        "  setTaskEvent: \"set_task_event\",",
         "} as const;",
         "",
     ]
@@ -1440,6 +1518,8 @@ mod tests {
             month: JournalMonth::new(2026, 12),
             kind: JournalEntryKind::Task,
             raw_text: "• 月志".into(),
+            collection_ids: vec![],
+            event_id: None,
         })
         .unwrap();
         assert_eq!(request["expectedRevision"], 2);
@@ -1528,6 +1608,8 @@ mod tests {
             kind: JournalEntryKind::Task,
             raw_text: "• 写周报".into(),
             record_date: Some("2026-12-24".into()),
+            collection_ids: vec![],
+            event_id: None,
         })
         .unwrap();
         assert_eq!(add["expectedRevision"], 3);
@@ -1703,5 +1785,88 @@ mod tests {
                 "title",
             ])
         );
+    }
+
+    #[test]
+    fn stage24_rapid_reflection_and_event_contracts_serialize_as_swift_fields() {
+        let rapid = serde_json::to_value(AddRapidEntryRequest {
+            expected_revision: 1,
+            page_date: "2026-12-23".into(),
+            kind: JournalEntryKind::Task,
+            raw_text: "任务".into(),
+            record_date: None,
+            collection_ids: vec!["collection-1".into()],
+            event_id: Some("event-1".into()),
+        })
+        .unwrap();
+        assert_eq!(rapid["collectionIds"], serde_json::json!(["collection-1"]));
+        assert_eq!(rapid["eventId"], "event-1");
+        let monthly = serde_json::to_value(AddMonthlyEntryRequest {
+            expected_revision: 2,
+            month: JournalMonth::new(2026, 12),
+            kind: JournalEntryKind::Event,
+            raw_text: "事件".into(),
+            collection_ids: vec![],
+            event_id: None,
+        })
+        .unwrap();
+        assert_eq!(monthly["collectionIds"], serde_json::json!([]));
+        assert!(monthly.as_object().unwrap().contains_key("eventId"));
+        let future = serde_json::to_value(AddFutureEntryRequest {
+            expected_revision: 3,
+            month: JournalMonth::new(2027, 1),
+            kind: JournalEntryKind::Note,
+            raw_text: "笔记".into(),
+            collection_ids: vec![],
+            event_id: None,
+        })
+        .unwrap();
+        assert!(future.as_object().unwrap().contains_key("collectionIds"));
+        assert!(future.as_object().unwrap().contains_key("eventId"));
+
+        let set_event = serde_json::to_value(SetTaskEventRequest {
+            expected_revision: 4,
+            entry_id: "entry-1".into(),
+            event_id: None,
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&set_event),
+            strings(&["entryId", "eventId", "expectedRevision"])
+        );
+        assert!(set_event["eventId"].is_null());
+
+        let daily_reflection = serde_json::to_value(SaveDailyReflectionRequest {
+            expected_revision: 5,
+            date: "2026-12-23".into(),
+            text: "日反思".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&daily_reflection),
+            strings(&["date", "expectedRevision", "text"])
+        );
+        let monthly_reflection = serde_json::to_value(SaveMonthlyReflectionRequest {
+            expected_revision: 6,
+            month: JournalMonth::new(2026, 12),
+            review: "本月回顾".into(),
+            next_focus: "下月重点".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&monthly_reflection),
+            strings(&["expectedRevision", "month", "nextFocus", "review"])
+        );
+        assert_eq!(
+            serde_json::to_value(ReflectionSaveStatus::Saved).unwrap(),
+            serde_json::json!("saved")
+        );
+        assert_eq!(
+            serde_json::to_value(ReflectionSaveStatus::Unchanged).unwrap(),
+            serde_json::json!("unchanged")
+        );
+        assert_eq!(COMMAND_SAVE_DAILY_REFLECTION, "save_daily_reflection");
+        assert_eq!(COMMAND_SAVE_MONTHLY_REFLECTION, "save_monthly_reflection");
+        assert_eq!(COMMAND_SET_TASK_EVENT, "set_task_event");
     }
 }

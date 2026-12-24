@@ -452,7 +452,11 @@ impl JournalData {
         let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
             return false;
         };
-        if self.entries[index].kind != JournalEntryKind::Task {
+        if self.entries[index].kind != JournalEntryKind::Task
+            || self.entries[index].is_migration_history()
+            || self.entries[index].migrated_from_id.is_some()
+            || self.entries[index].state == JournalEntryState::Scheduled
+        {
             return false;
         }
         if let Some(event_id) = event_id {

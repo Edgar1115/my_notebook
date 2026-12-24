@@ -1,6 +1,6 @@
 # 跨平台迁移准备与架构设计
 
-> 状态：阶段 0 数据安全修复已完成并推送 `codex/cross-platform-prep`（`9029e4f`）；阶段 1 已完成并推送 `codex/cross-platform-core`（`99b7b25`）；阶段 2.0 已在 `codex/cross-platform-ui` 完成写入安全基础并补充审查收尾提交（`f9ce42c`）；阶段 2.1 已完成主窗口、壳层导航、日记日期切换、快速记录、条目列表、完成任务/删除、写保护与失败反馈、修订号校验与命令层注册，其收尾修复已独立提交 `14c34a9`；阶段 2.2 已完成月日志、月度日历、月度查询与任务展示、未来日志月份卡片/范围管理、行内任务操作面板、批量迁移与双向关联，其审查收尾修复已独立提交 `a1cc4dc`；阶段 2.3 已完成合集管理与索引迁移（合集 CRUD/归档/删除确认、详情快速记录与行内编辑、引用与原子内联编辑、移出引用保留原记录、索引搜索与同窗口跳转、状态保留），阶段 2.4 尚未开始。
+> 状态：阶段 0 数据安全修复已完成并推送 `codex/cross-platform-prep`（`9029e4f`）；阶段 1 已完成并推送 `codex/cross-platform-core`（`99b7b25`）；阶段 2.0 已在 `codex/cross-platform-ui` 完成写入安全基础并补充审查收尾提交（`f9ce42c`）；阶段 2.1 已完成主窗口、壳层导航、日记日期切换、快速记录、条目列表、完成任务/删除、写保护与失败反馈、修订号校验与命令层注册，其收尾修复已独立提交 `14c34a9`；阶段 2.2 已完成月日志、月度日历、月度查询与任务展示、未来日志月份卡片/范围管理、行内任务操作面板、批量迁移与双向关联，其审查收尾修复已独立提交 `a1cc4dc`；阶段 2.3 已完成合集管理与索引迁移（合集 CRUD/归档/删除确认、详情快速记录与行内编辑、引用与原子内联编辑、移出引用保留原记录、索引搜索与同窗口跳转、状态保留），其审查收尾已独立提交 `e2cdf30`（编辑基准冲突检测、迁移链类型与删除目标保护、合集详情引用面板与独立滚动）；阶段 2.4 已完成日/月反思编辑、统一完整行内条目编辑、快速记录合集/事件选择与内联创建合集、任务归属事件行内面板及删除事件解除归属，并作为独立提交保留；阶段 2.5 及以后尚未开始。
 >
 > 保留现有 Swift 项目完整可运行；不直接修改 `main`；不引入 SQLite、云同步、账户系统或移动端适配；不恢复已移除的番茄钟/周期任务/分类统计业务；不覆盖 Swift 原始用户数据目录。
 >
@@ -83,7 +83,7 @@
 
 ### 1.7 阶段 2.1 主界面与快速记录实现
 
-- **同一窗口壳层**：`apps/desktop/src/App.tsx` 使用紧凑纸面布局（`styles.css`），登录后显示大号日期 masthead、今日/合集/索引状态、一级标签「日志/合集/索引」（`⌘`/`Ctrl+1/2/3`）与页脚摘要；所有页面在当前窗口内切换，无额外窗口。合集、索引、月日志、未来日志仅显示占位页，不提前迁移。
+- **同一窗口壳层**：`apps/desktop/src/App.tsx` 使用紧凑纸面布局（`styles.css`），登录后显示大号日期 masthead、今日/合集/索引状态、一级标签「日志/合集/索引」（`⌘`/`Ctrl+1/2/3`）与页脚摘要；所有页面在当前窗口内切换，无额外窗口。阶段 2.1 当时合集、索引、月日志、未来日志仅显示占位页，后续阶段 2.2–2.4 已完成迁移。
 - **日记页**：`features/journal/DailyLog.tsx` 显示「日记」、图例、长日期、`‹ 前一天 / 今天 / 后一天 ›` 与 date 输入；日期切换调用 Rust `shift_local_date` 返回校验后的日期、星期与长日期标签。`groupDailyEntries` 复刻 Swift 的事件分组（事件顶层、归属任务二级缩进并带强调边框），详情显示合集引用、归属事件、迁移双向关联、旧版摘要与事件归属任务汇总。
 - **快速记录**：`RapidLogPanel.tsx` 选择默认类型（任务/事件/笔记）、动态说明与可选记录日期（笔记隐藏并固定记录到当前日记）；提交原始文本给 Rust `add_rapid_entry`，由 `parse_rapid_log` 完成前缀/符号解析、空白规范化和空内容拒绝；任务/事件可按记录日期写入其他日记。输入框监听 `compositionstart/end`，Enter 在 `isComposing`/`keyCode 229` 时忽略，避免 macOS/Windows/Linux 中文输入法确认候选时误提交；失败保留草稿并显示红色反馈，成功清空。
 - **条目操作**：任务行提供「完成/重开」与「删除」，删除使用行内二次确认（`删除这条记录？` + `「文本」删除后无法恢复。`，取消/删除按钮）。写保护或只读预览时 `snapshot.writable=false`，上述按钮、快速记录输入与类型/日期选择禁用；写保护横幅展示 `title：message`，按 `canRetryMigration` 调用 `retry_migration` 或 `reload_journal`。
@@ -117,6 +117,18 @@
 - **合集界面**：`features/journal/Collections.tsx` 实现列表/详情、名称校验、行内确认删除、归档恢复、详情快速记录、行内标题编辑（叉/勾、Enter/Esc、失焦提交、失败保留草稿）与引用移出；`JournalEntryRow.tsx` 增加「合集」「移出合集」操作；`InlineActionPanel.tsx` 增加合集勾选面板与框外保存，`useInlinePalette.ts` 对合集动作跳过目标日期选项加载；`uiState.ts` 保存合集选中项、表单草稿、合集快速记录草稿与索引查询。
 - **索引**：`IndexView::from_data` 映射 Rust Core `JournalIndexItem`，`IndexTargetView` 支持 daily/monthly/future/collection（`collectionId` camelCase）；`IndexPage.tsx` 跟踪已加载查询避免旧结果配新摘要，按月份分组展示，`App.tsx` 的 `jumpToIndexTarget` 在同一窗口设置目标日期/月份/合集并把目标页滚动归零，同时保留其他页面独立状态。
 - **验证**：本地 `cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets`（84 项）、Swift `swift test`（49 项）、`.build/debug/DeskTodo --self-test`（351 项）、前端 `vitest`（45 项）与 Vite 构建、Tauri debug 构建、独立临时目录启动及真实 Tauri WebView 合集/索引冒烟均通过；Windows/Linux 与三平台最终结果以本次 `codex/cross-platform-ui` 推送的 GitHub Actions 实际记录为准。
+
+### 1.10 阶段 2.3 审查收尾与阶段 2.4 反思、完整行内编辑、快速记录与事件归属
+
+- **阶段 2.3 审查收尾（`e2cdf30`）**：
+  - 契约 `UpdateEntryRequest`/`UpdateEntryCollectionsRequest`/`UpdateCollectionRequest` 增加 `baseRevision` 与原始字段（`originalText`/`originalCollectionIds`/`originalName`/`originalColorHex`）；Rust 命令在 `JournalSession` 锁内比较当前值与基准原始字段检测同字段外部修改并返回「编辑冲突」，无关字段与外部颜色变化安全合并；前后端在外部修改或后台刷新时设置冲突状态并提供「重新载入」（重放基准并保留草稿）与「重试」。
+  - `JournalData::update_entry` 对迁移链（`is_migration_history` 或 `migrated_from_id`）拒绝类型修改；`delete_entry` 清理指向被删目标的 `migrated_to_id` 并把历史任务归一为 `Migrated`，同时清除反向链接与任务事件关联；核心与命令层回归覆盖链一致性、跨重启与合法未来移动。
+  - 合集详情接入引用编辑面板（排除归属合集自身、保留已归档历史引用、原子事务）并区分「移出合集」与「删除原始记录」；`uiState.ts` 统一保存条目标题编辑草稿、合集引用草稿、重命名表单基准/冲突、日/月反思草稿及合集列表与每个详情独立滚动键。
+- **反思命令与模型**：新增 `commands/reflections.rs`，注册 `save_daily_reflection`、`save_monthly_reflection`；请求携带 `expectedRevision`，响应 `ReflectionSaveView { snapshot, outcome: "saved" | "unchanged" }`。日反思按日期保存/清空；月度反思在同一 Rust 调用提交 `review` 与 `nextFocus`，两项全空时移除记录，编辑已有月度记录时保留 `legacyDetail`，保存失败回滚且修订号不变；前端 `ReflectionEditors.tsx` 按日期/月份从 `uiState` 恢复未保存草稿，展示已保存/内容未更改/失败（草稿已保留）/放弃/写保护等状态，保存后快照刷新月历活动标记与索引。
+- **完整行内条目编辑**：`JournalEntryRow.tsx` 完全由 `entryEdits` 草稿控制，日记、月日志、未来日志、合集详情统一支持点击标题编辑、叉/勾确认取消、Enter 保存、Esc 取消、失焦保存、IME 组合态保护及失败/冲突重试；保存仍调用 Rust `update_entry` 并由核心执行迁移历史限制。
+- **快速记录选择器与内联建合集**：`RapidLogPanel.tsx` 新增「合集」与任务专属「归属事件」选择器；合集下拉仅活动合集并含「＋ 新建合集」内联表单（调用 Rust `create_collection`，失败保留名称与错误，成功自动选中新合集）；事件下拉由 `eventOptions.ts` 生成 Swift 一致标题（`○ 文本 · M月D日/年月月志/年月未来志/合集「…」`），事件/笔记隐藏选择器。`RapidLogPanel` 提交 `collectionIds` 与 `eventId`；日记 `add_rapid_entry`、月/未来 `add_calendar_entry_with`、合集详情 `add_collection_entry_with` 均在 Rust 校验合集存在且未归档、事件存在且仅任务可归属，并原子写入引用与事件归属；成功反馈按 Swift 组合提示。
+- **任务归属事件面板**：`InlineActionPanel.tsx` 增加 `assignEvent` 分支（当前归属提示、事件列表、取消归属、空事件/取消按钮），`JournalEntryRow.tsx` 在非迁移历史/非已计划任务上显示「归属事件」；新增 `set_task_event_with` 与契约 `SetTaskEventRequest`，核心 `JournalData::set_task_event` 拒绝非任务、迁移历史/迁移链与已计划任务并校验目标事件存在；前端相同归属作为无操作提示，改归属/取消归属成功反馈并关闭面板；删除事件时核心解除任务 `eventId` 且保留任务，`DailyLog` 分组与详情即时更新。
+- **验证**：本地 macOS `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（96 项）、前端 `tsc --noEmit`、Vitest（56 项）、Vite 构建、Tauri debug 构建、`swift test`（49 项）、`--self-test`（351 项）均通过；独立 `/tmp` 数据目录真实 Tauri WebView 冒烟 `ok=true`，覆盖日/月反思保存与写失败重试、跨日期/月份草稿恢复与放弃、内联创建合集、快速记录合集/事件选择、任务归属/取消与删除事件解除归属、外部编辑冲突重新载入/重试、合集列表 `180→180` 与详情 `320→320` 独立滚动恢复、合集详情引用其他活动合集，并校验 `journal.json` 持久化与旧版 `legacyDetail` 保留；Windows/Linux 与三平台 CI 以推送后 GitHub Actions 记录为准。
 
 ## 2. 数据兼容方案
 
@@ -288,9 +300,10 @@ desktop-stickyNote/
 - 已完成月日志与月份切换、月度日历及日期跳转、月日志快速记录、月度待办查询、批量迁移事务；未来日志月份卡片、范围切换与快速记录；行内任务操作面板、完成/取消/重开/迁移/计划/移到未来，及迁移来源/目标双向关联维护。
 - 所有写入校验 `expectedRevision`；切换页面保留日期/月份/锚点/草稿/滚动位置；保存失败保留草稿与操作状态；不提前开发阶段 2.3 完整合集管理。
 
-### 阶段 2.3–2.6：后续界面交互迁移与验收（未开始）
+### 阶段 2.3–2.6：后续界面交互迁移与验收
 按功能切片迁移，每个切片独立提交，先补契约测试再迁移 UI：
-1. 合集页、合集内联批量编辑、合集引用、索引搜索与目标跳转（阶段 2.3）。
+1. 合集页、合集内联批量编辑、合集引用、索引搜索与目标跳转（阶段 2.3，已完成并含 `e2cdf30` 审查收尾）。
+2. 日/月度反思编辑、统一完整行内条目编辑、快速记录合集/事件选择与内联建合集、任务归属事件与删除事件解除归属（阶段 2.4，已完成并独立提交）。
 7. 窗口自由缩放/多显示器几何、75%–200% 全局字体缩放、始终置顶、托盘、快捷键、单实例与后台行为。
 8. 全量对照验收后再考虑把新应用作为默认入口；Swift 应用保留为回归参照。
 
@@ -321,9 +334,9 @@ swift test
 - 共享 `fixtures/` 与 `fixtures/compat/cross-language-v1.json`：
   - Swift `CrossLanguageCompatibilityTests`（3 项）与 Rust `cross_language_compat.rs`（3 项）解码同一 manifest，分别断言：`v1-full.json` 的 UUID、毫秒 UTC 时间戳、任务/笔记/事件状态、合集引用、事件归属、迁移双链、日/月反思与 `legacyDetail.rawJSON` 历史内容完全一致；`todos-v1.json` + `weekly-plans-v1.json` 的导入数量、合集名称、迁移条目状态/位置/引用/只读摘要与原始 JSON 摘要一致；9 个失败/恢复样本（版本、未知字段、3 个未知枚举、3 个结构不兼容、损坏语法）的加载状态、`lastLoadIssue`、写保护类型、普通写入拒绝、原字节不变/损坏唯一备份一致。
   - 更细的往返、部分迁移重试、首次迁移失败锁、磁盘恢复重载、月度反思冲突合并与幂等测试同时存在于 Swift 与 Rust 各自测试中，读取同一组 fixture。
-- 契约：`desktodo-contracts` 的 6 项 Rust 测试校验提交的 `packages/contracts/src/index.ts` 与 Rust DTO 生成的 TypeScript 一致，验证 `JournalSnapshot` camelCase、`readOnly`/`dataMode`/`writable`/`revision`/`today`/`corruptBackupFileName`、`JournalDataMode`、`externalModification`、全部枚举、阶段 2.1/2.2 请求与视图 DTO、批量/迁移结果 DTO 与共享 fixture 字段表面。
-- 前端：34 项 Vitest 测试覆盖主窗口/标签与快捷键、日记条目分组、快速记录提交/类型/记录日期/失败保留/过期修订号刷新重试、IME 组合态 Enter 防护、完成任务/重开/取消/迁移/计划/移到未来、删除确认与取消、日期切换、月日志月份切换与日历、未来日志月份卡片与范围切换、行内操作面板（迁移目标、计划日期、移到未来、失败保留）、批量迁移、草稿与页面状态保持、写保护/只读禁用、迁移错误/部分失败/损坏备份/loadIssue 提示、跨午夜/激活日期刷新保留历史日期、迁移重试/重载、加载失败重试与字体缩放/外观接口；`bridge/journal.ts` 只调用 Rust 命令，React 不含快速记录解析等业务规则副本。
-- 阶段 2.1/2.2 命令层与前端验证（仅 macOS 本地）：Rust workspace 合计 75 项（`desktodo-desktop` 命令层 21 项，含阶段 2.1 符号解析/空白规范化/类型覆盖/记录日期、过期修订号拒绝、重启恢复、写保护拒绝、外部修改与重载恢复、只读拒绝、迁移重试、日期跨月跨年闰日；同锁快照与外部修改回归、启动迁移报告与部分失败/待重试/未阻止普通写入、路径符号链接与 `..` 回归、测试模式目录隔离；阶段 2.2 月/未来快速记录与修订号校验、取消/重开/迁移/移到未来状态流转与双向关联、批量任务迁移单次提交/过期拒绝/整体回滚、月历/未来范围/任务操作选项；`desktodo-storage-json` 37 项含同锁 `write/batch` 快照与锁保持回归；`desktodo-core` 11 项含月度未完成任务范围；`desktodo-contracts` 6 项；Unix 专属权限测试在 Windows 跳过）；`cargo clippy --workspace --all-targets -- -D warnings`、前端 34 项 Vitest、TypeScript 检查、Vite 生产构建与 `tauri:build:debug` 通过；使用独立临时目录 `DESKTODO_TAURI_MODE=test` 启动确认紧凑主窗口渲染且仅产生 `journal.json`、`instance.lock`、`journal.lock`，不触碰 Swift 用户数据。`swift test`（49 项）与 `--self-test`（351 项）在 Swift 实现未改动的前提下继续执行通过；Windows/Linux 与三平台完整结果以 GitHub Actions 对当前提交的实际记录为准，不在本地预先标记通过。
+- 契约：`desktodo-contracts` 的 8 项 Rust 测试校验提交的 `packages/contracts/src/index.ts` 与 Rust DTO 生成的 TypeScript 一致，验证 `JournalSnapshot` camelCase、`readOnly`/`dataMode`/`writable`/`revision`/`today`/`corruptBackupFileName`、`JournalDataMode`、`externalModification`、全部枚举、阶段 2.1–2.4 请求与视图 DTO（含编辑基准字段、反思保存与状态、任务事件归属、快速记录合集/事件）、批量/迁移结果 DTO 与共享 fixture 字段表面。
+- 前端：56 项 Vitest 测试覆盖主窗口/标签与快捷键、日记条目分组、快速记录提交/类型/记录日期/失败保留/过期修订号刷新重试、IME 组合态 Enter 防护、完成任务/重开/取消/迁移/计划/移到未来、删除确认与取消、日期切换、月日志月份切换与日历、未来日志月份卡片与范围切换、行内操作面板（迁移目标、计划日期、移到未来、失败保留）、批量迁移、草稿与页面状态保持、写保护/只读禁用、迁移错误/部分失败/损坏备份/loadIssue 提示、跨午夜/激活日期刷新保留历史日期、迁移重试/重载、加载失败重试与字体缩放/外观接口；`bridge/journal.ts` 只调用 Rust 命令，React 不含快速记录解析等业务规则副本。
+- 阶段 2.1–2.4 命令层与前端验证（仅 macOS 本地）：Rust workspace 合计 96 项（`desktodo-desktop` 34 项，含阶段 2.1 符号解析/空白规范化/类型覆盖/记录日期、过期修订号拒绝、重启恢复、写保护拒绝、外部修改与重载恢复、只读拒绝、迁移重试、日期跨月跨年闰日；阶段 2.2 月/未来快速记录与修订号校验、取消/重开/迁移/移到未来状态流转与双向关联、批量任务迁移单次提交/过期拒绝/整体回滚、月历/未来范围/任务操作选项；阶段 2.3 合集 CRUD/归档/删除、引用原子编辑、编辑冲突与迁移历史保护、事件删除解除归属；阶段 2.4 日/月反思保存/未修改/清空/过期版本/旧版保留、快速记录合集与事件校验、任务事件归属/取消/历史限制/删除事件保留任务；`desktodo-storage-json` 37 项含同锁 `write/batch` 快照与锁保持回归；`desktodo-core` 17 项含迁移历史、事件归属与旧版月度复盘回归；`desktodo-contracts` 8 项；Unix 专属权限测试在 Windows 跳过）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、前端 56 项 Vitest、TypeScript 检查、Vite 生产构建与 `tauri:build:debug` 通过；使用独立临时目录 `DESKTODO_TAURI_MODE=test` 启动确认紧凑主窗口渲染且仅产生 `journal.json`、`instance.lock`、`journal.lock`，不触碰 Swift 用户数据；阶段 2.4 真实 Tauri WebView 冒烟报告 `ok=true`，验证反思草稿恢复与写失败重试、内联建合集、事件归属/删除解除、外部编辑冲突、列表/详情独立滚动 `180/320` 恢复与合集详情引用。`swift test`（49 项）与 `--self-test`（351 项）在 Swift 实现未改动的前提下继续执行通过；Windows/Linux 与三平台完整结果以 GitHub Actions 对当前提交的实际记录为准，不在本地预先标记通过。
 
 ### 6.3 界面验收清单
 

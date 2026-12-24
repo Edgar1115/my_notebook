@@ -7,6 +7,7 @@ import type {
 } from "../../app/uiState";
 import type { InlineAction, JournalActions } from "./types";
 import { JournalEntryRow } from "./JournalEntryRow";
+import { buildEventOptions } from "./eventOptions";
 import { InlineActionPanel } from "./InlineActionPanel";
 import { RapidLogPanel } from "./RapidLogPanel";
 import { useInlinePalette } from "./useInlinePalette";
@@ -315,6 +316,7 @@ export function Collections({
     );
     const detailEntries = collectionEntries(snapshot, selected.id);
     const todayMonth = monthFromDate(snapshot.today.date);
+    const eventOptions = buildEventOptions(snapshot.entries, snapshot.collections);
 
     function openPalette(entry: JournalEntry, action: InlineAction) {
       togglePalette(entry, action, {
@@ -333,6 +335,14 @@ export function Collections({
       const entryId = palette?.entryId;
       if (!entryId) return;
       if (await actions.saveCollectionEdit(entryId)) {
+        closePalette();
+      }
+    }
+
+    async function pickEvent(eventId: string | null) {
+      const entryId = palette?.entryId;
+      if (!entryId) return;
+      if (await actions.assignTaskEvent(entryId, eventId)) {
         closePalette();
       }
     }
@@ -420,6 +430,10 @@ export function Collections({
           showRecordDate={false}
           placeholder="在合集中添加条目…"
           onSubmit={(input) => actions.addCollectionEntry(selected.id, input)}
+          collections={snapshot.collections}
+          eventOptions={eventOptions}
+          excludeCollectionId={selected.id}
+          onCreateCollection={actions.createCollectionForRapid}
         />
 
         {detailEntries.length === 0 ? (
@@ -452,6 +466,7 @@ export function Collections({
                     onMigrate={() => openPalette(entry, "migrate")}
                     onPlan={() => openPalette(entry, "plan")}
                     onCollections={() => openPalette(entry, "collections")}
+                    onAssignEvent={() => openPalette(entry, "assignEvent")}
                     deleteLabel="删除原始记录"
                     deleteConfirmTitle="删除原始记录？"
                     deleteConfirmDetail={`「${entry.text}」将从原日志永久删除，无法恢复；若只想取消在本合集的引用，请使用「移出合集」。`}
@@ -486,6 +501,8 @@ export function Collections({
                   onCancelCollectionEdit={() => actions.cancelCollectionEdit(entry.id)}
                   onReloadCollectionEdit={() => void actions.reloadCollectionEdit(entry.id)}
                   onCompleteCollections={() => void saveCollections()}
+                  eventOptions={eventOptions}
+                  onPickEvent={(eventId) => void pickEvent(eventId)}
                       onCancel={closePalette}
                       onRetry={retryPalette}
                       onPickDate={(date) =>

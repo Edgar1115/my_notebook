@@ -925,3 +925,105 @@ fn deleting_event_unbinds_assigned_tasks_without_removing_tasks() {
     assert!(journal.entry(note.id).is_some());
     assert!(journal.entry(event.id).is_none());
 }
+
+#[test]
+fn event_assignment_respects_migration_history_and_scheduled_tasks() {
+    let mut journal = empty();
+    let day = LocalDate::new(2026, 12, 23);
+    let next_day = LocalDate::new(2026, 12, 24);
+    let future = JournalEntryLocation::Future {
+        month: JournalMonth::new(2027, 1),
+    };
+    let t0 = at(2026, 12, 23, 12);
+    let event = journal
+        .add_entry(
+            JournalEntryKind::Event,
+            "启动会",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let scheduled = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "合法未来任务",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert!(journal.move_entry(scheduled.id, future.clone(), t0));
+    assert_eq!(
+        journal.entry(scheduled.id).unwrap().state,
+        JournalEntryState::Scheduled
+    );
+    assert!(!journal.set_task_event(scheduled.id, Some(event.id), t0));
+    assert_eq!(journal.entry(scheduled.id).unwrap().event_id, None);
+
+    let migrated = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "已迁移任务",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let target = journal
+        .migrate_entry(
+            migrated.id,
+            JournalEntryLocation::Daily { date: next_day },
+            t0,
+        )
+        .unwrap();
+    // Open migration target is part of the chain and cannot be reassigned.
+    assert!(!journal.set_task_event(target.id, Some(event.id), t0));
+    assert_eq!(journal.entry(target.id).unwrap().event_id, None);
+    assert_eq!(
+        journal.entry(migrated.id).unwrap().state,
+        JournalEntryState::Migrated
+    );
+}
+
+#[test]
+fn editing_monthly_reflection_preserves_legacy_detail() {
+    let mut journal = empty();
+    let month = JournalMonth::new(2026, 12);
+    let t0 = at(2026, 12, 23, 12);
+    let legacy = JournalLegacyDetail::new(
+        "weekly-plans.json",
+        "旧版周复盘摘要",
+        Some("{\"week\":1}".to_string()),
+    );
+    journal
+        .monthly_reflections
+        .push(JournalMonthlyReflection::new(
+            month,
+            "旧版复盘",
+            "",
+            t0,
+            Some(legacy.clone()),
+        ));
+    assert_eq!(
+        journal.save_monthly_reflection(month, "新版回顾", "新版重点", t0),
+        JournalSaveOutcome::Saved
+    );
+    let saved = journal.monthly_reflection(month).unwrap();
+    assert_eq!(saved.review, "新版回顾");
+    assert_eq!(saved.next_focus, "新版重点");
+    assert_eq!(saved.legacy_detail, Some(legacy));
+    // Editing back to the stored text is a no-op and keeps the legacy record.
+    assert_eq!(
+        journal.save_monthly_reflection(month, "新版回顾", "新版重点", t0),
+        JournalSaveOutcome::Unchanged
+    );
+    assert!(journal
+        .monthly_reflection(month)
+        .unwrap()
+        .legacy_detail
+        .is_some());
+}

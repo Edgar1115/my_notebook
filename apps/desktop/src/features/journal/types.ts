@@ -23,9 +23,21 @@ export interface RapidLogSubmission {
   kind: JournalEntryKind;
   rawText: string;
   recordDate: string | null;
+  collectionIds: string[];
+  eventId: string | null;
 }
 
-export type InlineAction = "migrate" | "plan" | "move" | "collections";
+export interface ReflectionSaveResult {
+  outcome: "saved" | "unchanged" | "failed";
+  message?: string;
+}
+
+export type InlineAction =
+  | "migrate"
+  | "plan"
+  | "move"
+  | "collections"
+  | "assignEvent";
 
 /**
  * High-level journal operations supplied by App. Each mutation validates the
@@ -92,5 +104,25 @@ export interface JournalActions {
     collectionId: string,
     input: RapidLogSubmission,
   ) => Promise<boolean>;
+  createCollectionForRapid: (
+    name: string,
+  ) => Promise<{ collectionId?: string; error?: string }>;
+  assignTaskEvent: (
+    entryId: string,
+    eventId: string | null,
+  ) => Promise<boolean>;
+  setDailyReflectionDraft: (date: string, text: string) => void;
+  clearDailyReflectionDraft: (date: string) => void;
+  saveDailyReflection: (date: string, text: string) => Promise<ReflectionSaveResult>;
+  setMonthlyReflectionDraft: (
+    month: JournalMonth,
+    patch: { review?: string; nextFocus?: string },
+  ) => void;
+  clearMonthlyReflectionDraft: (month: JournalMonth) => void;
+  saveMonthlyReflection: (
+    month: JournalMonth,
+    review: string,
+    nextFocus: string,
+  ) => Promise<ReflectionSaveResult>;
   loadIndex: (request: IndexRequest) => Promise<IndexView>;
 }

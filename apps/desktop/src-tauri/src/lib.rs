@@ -91,6 +91,9 @@ pub fn run() {
             commands::planning::get_month_calendar,
             commands::planning::get_future_range,
             commands::planning::get_task_action_options,
+            commands::planning::set_task_event,
+            commands::reflections::save_daily_reflection,
+            commands::reflections::save_monthly_reflection,
             commands::collections::create_collection,
             commands::collections::update_collection,
             commands::collections::archive_collection,
@@ -214,6 +217,8 @@ mod tests {
                 kind: desktodo_core::JournalEntryKind::Task,
                 raw_text: "普通写入不阻断迁移".into(),
                 record_date: None,
+                collection_ids: vec![],
+                event_id: None,
             },
         )
         .unwrap();

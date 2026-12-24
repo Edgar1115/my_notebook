@@ -8,6 +8,13 @@ export interface RapidDraft {
   text: string;
   kind: JournalEntryKind;
   recordDate: string;
+  collectionId: string | null;
+  eventId: string | null;
+}
+
+export interface MonthlyReflectionDraft {
+  review: string;
+  nextFocus: string;
 }
 
 export interface CollectionFormState {
@@ -46,6 +53,8 @@ export interface JournalUiState {
   collectionForm: CollectionFormState | null;
   indexQuery: string;
   drafts: Record<string, RapidDraft>;
+  dailyReflectionDrafts: Record<string, string>;
+  monthlyReflectionDrafts: Record<string, MonthlyReflectionDraft>;
   entryEdits: Record<string, EntryEditDraft>;
   collectionEdits: Record<string, CollectionEditDraft>;
   scrollPositions: Record<string, number>;
@@ -69,6 +78,18 @@ export type JournalUiAction =
   | { type: "setIndexQuery"; query: string }
   | { type: "updateDraft"; scope: string; patch: Partial<RapidDraft> }
   | { type: "clearDraftIfSubmitted"; scope: string; submittedText: string }
+  | { type: "setDailyReflectionDraft"; date: string; text: string }
+  | { type: "clearDailyReflectionDraft"; date: string; submittedText?: string }
+  | {
+      type: "setMonthlyReflectionDraft";
+      month: JournalMonth;
+      patch: Partial<MonthlyReflectionDraft>;
+    }
+  | {
+      type: "clearMonthlyReflectionDraft";
+      month: JournalMonth;
+      submitted?: MonthlyReflectionDraft;
+    }
   | {
       type: "beginEntryEdit";
       entryId: string;
@@ -147,6 +168,8 @@ export const EMPTY_RAPID_DRAFT: RapidDraft = {
   text: "",
   kind: "task",
   recordDate: "",
+  collectionId: null,
+  eventId: null,
 };
 
 export function selectDraft(state: JournalUiState, scope: string): RapidDraft {
@@ -164,6 +187,8 @@ export function createInitialUiState(): JournalUiState {
     collectionForm: null,
     indexQuery: "",
     drafts: {},
+    dailyReflectionDrafts: {},
+    monthlyReflectionDrafts: {},
     entryEdits: {},
     collectionEdits: {},
     scrollPositions: {},
@@ -262,6 +287,8 @@ export function journalUiReducer(
         current.text === next.text &&
         current.kind === next.kind &&
         current.recordDate === next.recordDate &&
+        current.collectionId === next.collectionId &&
+        current.eventId === next.eventId &&
         state.drafts[action.scope]
       ) {
         return state;
@@ -281,6 +308,66 @@ export function journalUiReducer(
           [action.scope]: { ...current, text: "" },
         },
       };
+    }
+    case "setDailyReflectionDraft": {
+      if (state.dailyReflectionDrafts[action.date] === action.text) return state;
+      return {
+        ...state,
+        dailyReflectionDrafts: {
+          ...state.dailyReflectionDrafts,
+          [action.date]: action.text,
+        },
+      };
+    }
+    case "clearDailyReflectionDraft": {
+      const current = state.dailyReflectionDrafts[action.date];
+      if (current === undefined) return state;
+      if (
+        action.submittedText !== undefined &&
+        current !== action.submittedText
+      ) {
+        return state;
+      }
+      const next = { ...state.dailyReflectionDrafts };
+      delete next[action.date];
+      return { ...state, dailyReflectionDrafts: next };
+    }
+    case "setMonthlyReflectionDraft": {
+      const month = monthKey(action.month);
+      const current = state.monthlyReflectionDrafts[month] ?? {
+        review: "",
+        nextFocus: "",
+      };
+      const next = { ...current, ...action.patch };
+      if (
+        state.monthlyReflectionDrafts[month] &&
+        current.review === next.review &&
+        current.nextFocus === next.nextFocus
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        monthlyReflectionDrafts: {
+          ...state.monthlyReflectionDrafts,
+          [month]: next,
+        },
+      };
+    }
+    case "clearMonthlyReflectionDraft": {
+      const month = monthKey(action.month);
+      const current = state.monthlyReflectionDrafts[month];
+      if (current === undefined) return state;
+      if (
+        action.submitted &&
+        (current.review !== action.submitted.review ||
+          current.nextFocus !== action.submitted.nextFocus)
+      ) {
+        return state;
+      }
+      const next = { ...state.monthlyReflectionDrafts };
+      delete next[month];
+      return { ...state, monthlyReflectionDrafts: next };
     }
     case "beginEntryEdit": {
       if (state.entryEdits[action.entryId]) return state;

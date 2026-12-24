@@ -44,7 +44,7 @@ export function useInlinePalette(
     request: TaskActionOptionsRequest,
   ) {
     const seq = ++requestSeq.current;
-    if (action === "collections") {
+    if (action === "collections" || action === "assignEvent") {
       setPalette({
         entryId,
         action,

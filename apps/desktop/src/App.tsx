@@ -28,6 +28,7 @@ import {
   dailyDraftScope,
   futureDraftScope,
   monthFromDate,
+  monthKey,
   monthlyDraftScope,
   selectDraft,
   useJournalUiState,
@@ -109,6 +110,33 @@ function uniqueStrings(values: string[]): string[] {
 
 function normalizeSingleLine(raw: string): string {
   return raw.split(/\s+/).filter(Boolean).join(" ");
+}
+
+function rapidNoticeParts(
+  snapshot: JournalSnapshot,
+  collectionIds: string[],
+  eventId: string | null,
+  excludeCollectionId?: string | null,
+): string[] {
+  const parts: string[] = [];
+  for (const collectionId of new Set(collectionIds)) {
+    if (collectionId === excludeCollectionId) continue;
+    const collection = snapshot.collections.find(
+      (item) => item.id === collectionId,
+    );
+    if (collection) parts.push(`已加入合集「${collection.name}」`);
+  }
+  if (eventId) {
+    const event = snapshot.entries.find(
+      (entry) => entry.id === eventId && entry.kind === "event",
+    );
+    if (event) parts.push(`已归属事件「${event.text}」`);
+  }
+  return parts;
+}
+
+function noticeFeedback(parts: string[]): Feedback | null {
+  return parts.length > 0 ? { tone: "info", text: parts.join(" · ") } : null;
 }
 
 function sameIdSet(lhs: string[], rhs: string[]): boolean {
@@ -603,6 +631,8 @@ export function App({
         kind: input.kind,
         rawText: input.rawText,
         recordDate: input.recordDate,
+        collectionIds: input.collectionIds,
+        eventId: input.eventId,
       });
       applySnapshot(next, seq);
       dispatch({
@@ -612,11 +642,11 @@ export function App({
       });
       const targetDate =
         input.kind === "note" ? pageDate : (input.recordDate ?? pageDate);
-      setFeedback(
-        targetDate !== pageDate
-          ? { tone: "info", text: `已记录到 ${targetDate}` }
-          : null,
-      );
+      const parts = [
+        ...(targetDate !== pageDate ? [`已记录到 ${targetDate}`] : []),
+        ...rapidNoticeParts(current, input.collectionIds, input.eventId),
+      ];
+      setFeedback(noticeFeedback(parts));
       return true;
     } catch (error: unknown) {
       setFeedback({ tone: "error", text: errorMessage(error) });
@@ -644,8 +674,8 @@ export function App({
         collectionId,
         kind: input.kind,
         rawText: input.rawText,
-        collectionIds: [],
-        eventId: null,
+        collectionIds: input.collectionIds,
+        eventId: input.eventId,
       });
       applySnapshot(next, seq);
       dispatch({
@@ -653,7 +683,11 @@ export function App({
         scope,
         submittedText: input.rawText,
       });
-      setFeedback(null);
+      setFeedback(
+        noticeFeedback(
+          rapidNoticeParts(current, input.collectionIds, input.eventId, collectionId),
+        ),
+      );
       return true;
     } catch (error: unknown) {
       setFeedback({ tone: "error", text: errorMessage(error) });
@@ -818,13 +852,18 @@ export function App({
         },
       ),
     addMonthlyEntry: async (month: JournalMonth, input: RapidLogSubmission) => {
-      const accepted = await runMutation((expectedRevision) =>
-        bridge.addMonthlyEntry({
-          expectedRevision,
-          month,
-          kind: input.kind,
-          rawText: input.rawText,
-        }),
+      const before = snapshotRef.current;
+      const accepted = await runMutation(
+        (expectedRevision) =>
+          bridge.addMonthlyEntry({
+            expectedRevision,
+            month,
+            kind: input.kind,
+            rawText: input.rawText,
+            collectionIds: input.collectionIds,
+            eventId: input.eventId,
+          }),
+        { feedback: null },
       );
       if (accepted) {
         dispatch({
@@ -832,17 +871,29 @@ export function App({
           scope: monthlyDraftScope(month),
           submittedText: input.rawText,
         });
+        setFeedback(
+          before
+            ? noticeFeedback(
+                rapidNoticeParts(before, input.collectionIds, input.eventId),
+              )
+            : null,
+        );
       }
       return accepted;
     },
     addFutureEntry: async (month: JournalMonth, input: RapidLogSubmission) => {
-      const accepted = await runMutation((expectedRevision) =>
-        bridge.addFutureEntry({
-          expectedRevision,
-          month,
-          kind: input.kind,
-          rawText: input.rawText,
-        }),
+      const before = snapshotRef.current;
+      const accepted = await runMutation(
+        (expectedRevision) =>
+          bridge.addFutureEntry({
+            expectedRevision,
+            month,
+            kind: input.kind,
+            rawText: input.rawText,
+            collectionIds: input.collectionIds,
+            eventId: input.eventId,
+          }),
+        { feedback: null },
       );
       if (accepted) {
         dispatch({
@@ -850,6 +901,13 @@ export function App({
           scope: futureDraftScope(month),
           submittedText: input.rawText,
         });
+        setFeedback(
+          before
+            ? noticeFeedback(
+                rapidNoticeParts(before, input.collectionIds, input.eventId),
+              )
+            : null,
+        );
       }
       return accepted;
     },
@@ -1166,6 +1224,141 @@ export function App({
         },
       ),
     addCollectionEntry: handleAddCollectionEntry,
+    createCollectionForRapid: async (name) => {
+      const current = snapshotRef.current;
+      if (!current) return { error: "无法创建合集" };
+      if (busyRef.current) return { error: "正在处理其他操作，请稍后重试" };
+      busyRef.current = true;
+      setBusy(true);
+      const seq = nextRequestSeq();
+      try {
+        const next = await bridge.createCollection({
+          expectedRevision: current.revision,
+          name,
+          colorHex: null,
+        });
+        applySnapshot(next, seq);
+        const existingIds = new Set(
+          current.collections.map((collection) => collection.id),
+        );
+        const created = next.collections.find(
+          (collection) => !existingIds.has(collection.id),
+        );
+        if (!created) return { error: "创建合集失败" };
+        setFeedback({
+          tone: "info",
+          text: `已创建合集：${normalizeSingleLine(created.name)}`,
+        });
+        return { collectionId: created.id };
+      } catch (error: unknown) {
+        const message = errorMessage(error);
+        await resyncSnapshot();
+        return { error: message };
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    },
+    assignTaskEvent: async (entryId, eventId) => {
+      const current = snapshotRef.current;
+      if (!current || busyRef.current) return false;
+      const entry = current.entries.find((item) => item.id === entryId);
+      if (!entry) return false;
+      const currentEventId = entry.eventId ?? null;
+      if (currentEventId === eventId) {
+        setFeedback({
+          tone: "info",
+          text: currentEventId
+            ? "该任务已归属此事件"
+            : "该任务尚未归属任何事件",
+        });
+        return true;
+      }
+      const event = eventId
+        ? current.entries.find(
+            (item) => item.id === eventId && item.kind === "event",
+          )
+        : null;
+      return runMutation(
+        (expectedRevision) =>
+          bridge.setTaskEvent({ expectedRevision, entryId, eventId }),
+        {
+          feedback: eventId
+            ? {
+                tone: "info",
+                text: `已归属事件「${event?.text ?? ""}」`,
+              }
+            : { tone: "info", text: "已取消事件归属" },
+        },
+      );
+    },
+    setDailyReflectionDraft: (date, text) =>
+      dispatch({ type: "setDailyReflectionDraft", date, text }),
+    clearDailyReflectionDraft: (date) =>
+      dispatch({ type: "clearDailyReflectionDraft", date }),
+    saveDailyReflection: async (date, text) => {
+      const current = snapshotRef.current;
+      if (!current || busyRef.current) {
+        return { outcome: "failed", message: "正在处理其他操作，请稍后重试" };
+      }
+      busyRef.current = true;
+      setBusy(true);
+      const seq = nextRequestSeq();
+      try {
+        const view = await bridge.saveDailyReflection({
+          expectedRevision: current.revision,
+          date,
+          text,
+        });
+        applySnapshot(view.snapshot, seq);
+        dispatch({ type: "clearDailyReflectionDraft", date, submittedText: text });
+        setFeedback(null);
+        return { outcome: view.outcome };
+      } catch (error: unknown) {
+        const message = errorMessage(error);
+        await resyncSnapshot();
+        return { outcome: "failed", message };
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    },
+    setMonthlyReflectionDraft: (month, patch) =>
+      dispatch({ type: "setMonthlyReflectionDraft", month, patch }),
+    clearMonthlyReflectionDraft: (month) =>
+      dispatch({ type: "clearMonthlyReflectionDraft", month }),
+    saveMonthlyReflection: async (month, review, nextFocus) => {
+      const current = snapshotRef.current;
+      if (!current || busyRef.current) {
+        return { outcome: "failed", message: "正在处理其他操作，请稍后重试" };
+      }
+      busyRef.current = true;
+      setBusy(true);
+      const seq = nextRequestSeq();
+      try {
+        const view = await bridge.saveMonthlyReflection({
+          expectedRevision: current.revision,
+          month,
+          review,
+          nextFocus,
+        });
+        applySnapshot(view.snapshot, seq);
+        dispatch({
+          type: "clearMonthlyReflectionDraft",
+          month,
+          submitted: { review, nextFocus },
+        });
+        setFeedback(null);
+        return { outcome: view.outcome };
+      } catch (error: unknown) {
+        const message = errorMessage(error);
+        await resyncSnapshot();
+        return { outcome: "failed", message };
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    },
     loadIndex: (request) => bridge.getIndex(request),
   };
 
@@ -1330,6 +1523,23 @@ export function App({
                 onSelectDate={(date) => void requestDate(date, 0)}
                 onGoToday={() => void requestDate(snapshot.today.date, 0)}
                 onSubmitRapid={handleAddRapid}
+                reflectionDraft={ui.dailyReflectionDrafts[dailyDate.date]}
+                onReflectionChange={(text) =>
+                  dispatch({
+                    type: "setDailyReflectionDraft",
+                    date: dailyDate.date,
+                    text,
+                  })
+                }
+                onReflectionClear={() =>
+                  dispatch({
+                    type: "clearDailyReflectionDraft",
+                    date: dailyDate.date,
+                  })
+                }
+                onSaveReflection={(text) =>
+                  actions.saveDailyReflection(dailyDate.date, text)
+                }
               />
             ) : journalMode === "monthly" ? (
               <MonthlyLog
@@ -1354,6 +1564,29 @@ export function App({
                 }}
                 onOpenDaily={openDailyFromMonthly}
                 onContentReady={markContentReady}
+                reflectionDraft={
+                  ui.monthlyReflectionDrafts[monthKey(monthlyMonth)]
+                }
+                onReflectionChange={(patch) =>
+                  dispatch({
+                    type: "setMonthlyReflectionDraft",
+                    month: monthlyMonth,
+                    patch,
+                  })
+                }
+                onReflectionClear={() =>
+                  dispatch({
+                    type: "clearMonthlyReflectionDraft",
+                    month: monthlyMonth,
+                  })
+                }
+                onSaveReflection={(review, nextFocus) =>
+                  actions.saveMonthlyReflection(
+                    monthlyMonth,
+                    review,
+                    nextFocus,
+                  )
+                }
               />
             ) : (
               <FutureLog

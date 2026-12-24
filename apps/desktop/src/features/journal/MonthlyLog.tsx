@@ -12,17 +12,21 @@ import {
   monthFromDate,
   type CollectionEditDraft,
   type EntryEditDraft,
+  type MonthlyReflectionDraft,
   type RapidDraft,
 } from "../../app/uiState";
+import { buildEventOptions } from "./eventOptions";
 import { InlineActionPanel } from "./InlineActionPanel";
 import { JournalEntryRow } from "./JournalEntryRow";
 import { MonthCalendar } from "./MonthCalendar";
 import { RapidLogPanel } from "./RapidLogPanel";
+import { MonthlyReflectionEditor } from "./ReflectionEditors";
 import type {
   Feedback,
   InlineAction,
   JournalActions,
   RapidLogSubmission,
+  ReflectionSaveResult,
 } from "./types";
 import { useInlinePalette } from "./useInlinePalette";
 
@@ -56,6 +60,10 @@ export function MonthlyLog({
   onChangeMonth,
   onOpenDaily,
   onContentReady,
+  reflectionDraft,
+  onReflectionChange,
+  onReflectionClear,
+  onSaveReflection,
 }: {
   snapshot: JournalSnapshot;
   month: JournalMonth;
@@ -69,6 +77,13 @@ export function MonthlyLog({
   onChangeMonth: (month: JournalMonth) => void;
   onOpenDaily: (date: LocalDateView) => void;
   onContentReady?: (key: string) => void;
+  reflectionDraft: MonthlyReflectionDraft | undefined;
+  onReflectionChange: (patch: Partial<MonthlyReflectionDraft>) => void;
+  onReflectionClear: () => void;
+  onSaveReflection: (
+    review: string,
+    nextFocus: string,
+  ) => Promise<ReflectionSaveResult>;
 }) {
   const [calendar, setCalendar] = useState<MonthCalendarView | null>(null);
   const [calendarError, setCalendarError] = useState<string | null>(null);
@@ -128,6 +143,12 @@ export function MonthlyLog({
     snapshot.collections.map((collection) => [collection.id, collection.name]),
   );
   const writable = snapshot.writable;
+  const eventOptions = buildEventOptions(snapshot.entries, snapshot.collections);
+  const savedReflection = snapshot.monthlyReflections.find(
+    (reflection) =>
+      reflection.month.year === month.year &&
+      reflection.month.month === month.month,
+  );
   const controlsDisabled = busy || navBusy;
 
   async function navigateMonth(direction: "prev" | "next" | "current") {
@@ -191,6 +212,14 @@ export function MonthlyLog({
     }
   }
 
+  async function pickEvent(eventId: string | null) {
+    const entryId = palette?.entryId;
+    if (!entryId) return;
+    if (await actions.assignTaskEvent(entryId, eventId)) {
+      closePalette();
+    }
+  }
+
   async function pickDestination(
     destination: EntryDestination,
     action: InlineAction,
@@ -231,6 +260,7 @@ export function MonthlyLog({
                     onSaveEdit={(id) => actions.saveEntryEdit(id)}
                     onReloadEdit={(id) => actions.reloadEntryEdit(id)}
           onCollections={(id) => openPalette(entry, "collections")}
+          onAssignEvent={(id) => openPalette(entry, "assignEvent")}
           onDelete={(id) => void deleteEntry(id)}
         />
         {palette?.entryId === entry.id ? (
@@ -250,6 +280,8 @@ export function MonthlyLog({
                   onCancelCollectionEdit={() => actions.cancelCollectionEdit(entry.id)}
                   onReloadCollectionEdit={() => void actions.reloadCollectionEdit(entry.id)}
             onCompleteCollections={() => void saveCollections()}
+            eventOptions={eventOptions}
+            onPickEvent={(eventId) => void pickEvent(eventId)}
             onCancel={closePalette}
             onRetry={retryPalette}
             onPickDate={(date) =>
@@ -344,6 +376,9 @@ export function MonthlyLog({
         showRecordDate={false}
         placeholder="添加月日志条目…"
         inputLabel="月日志快速记录内容"
+        collections={snapshot.collections}
+        eventOptions={eventOptions}
+        onCreateCollection={actions.createCollectionForRapid}
       />
 
       {feedback ? (
@@ -393,6 +428,20 @@ export function MonthlyLog({
           )}
         </div>
       )}
+
+      <MonthlyReflectionEditor
+        month={month}
+        savedReview={savedReflection?.review ?? ""}
+        savedNextFocus={savedReflection?.nextFocus ?? ""}
+        draft={reflectionDraft}
+        hasLegacyDetail={Boolean(savedReflection?.legacyDetail)}
+        writable={writable}
+        busy={busy}
+        writeProtectionTitle={snapshot.writeProtection?.title}
+        onChange={onReflectionChange}
+        onClearDraft={onReflectionClear}
+        onSave={onSaveReflection}
+      />
     </section>
   );
 }
