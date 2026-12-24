@@ -214,7 +214,7 @@ export function JournalEntryRow({
   }
 
   async function saveEditing() {
-    if (!editDraft || !onSaveEdit || savingEdit || busy) return;
+    if (!editDraft || !onSaveEdit || savingEdit || busy || !writable) return;
     if (compositionRef.current) return;
     setSavingEdit(true);
     try {
@@ -245,6 +245,7 @@ export function JournalEntryRow({
           <div
             className="entry-edit"
             onBlur={(event) => {
+              if (!writable) return;
               const next = event.relatedTarget as Node | null;
               if (next && event.currentTarget.contains(next)) return;
               if (compositionRef.current) return;

@@ -932,7 +932,7 @@ export function App({
     saveEntryEdit: async (entryId) => {
       const draft = uiRef.current.entryEdits[entryId];
       const current = snapshotRef.current;
-      if (!draft || !current || busyRef.current) return false;
+      if (!draft || !current || busyRef.current || !current.writable) return false;
       const entry = current.entries.find((item) => item.id === entryId);
       if (!entry) {
         dispatch({
@@ -1047,7 +1047,7 @@ export function App({
     saveCollectionEdit: async (entryId) => {
       const draft = uiRef.current.collectionEdits[entryId];
       const current = snapshotRef.current;
-      if (!draft || !current || busyRef.current) return false;
+      if (!draft || !current || busyRef.current || !current.writable) return false;
       const entry = current.entries.find((item) => item.id === entryId);
       if (!entry) {
         dispatch({

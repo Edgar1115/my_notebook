@@ -3138,6 +3138,14 @@ describe("stage 2.3 review follow-up: edit conflicts, drafts and scroll", () => 
     const input = screen.getByLabelText("编辑条目内容");
     await waitFor(() => expect(input).toHaveProperty("disabled", true));
     expect(input).toHaveProperty("value", "写保护前标题草稿");
+    // Blur while protected must not submit or clear the edit draft.
+    fireEvent.blur(input);
+    await Promise.resolve();
+    expect(bridge.updateEntry).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("编辑条目内容")).toHaveProperty(
+      "value",
+      "写保护前标题草稿",
+    );
     // Only an explicit cancel clears the draft while protected.
     expect(screen.getByRole("button", { name: "取消编辑" })).toHaveProperty(
       "disabled",
