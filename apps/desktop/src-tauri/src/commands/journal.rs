@@ -1,14 +1,16 @@
 use crate::AppState;
 use desktodo_contracts::JournalSnapshot;
-use desktodo_storage_json::JournalStore;
 use tauri::State;
 
-/// Read-only command used by the minimal stage 1 preview. There are deliberately
-/// no mutation commands in the Tauri shell yet.
+/// Read-only command used by the preview shell. Formal mutation commands are
+/// deliberately not registered in stage 2.0 until write-safety tests pass and
+/// are verified before UI editing features land.
 #[tauri::command]
 pub fn get_journal_snapshot(state: State<'_, AppState>) -> Result<JournalSnapshot, String> {
-    let journal_path = state.data_directory.join("journal.json");
-    let mut store = JournalStore::new(journal_path);
-    store.load();
-    Ok(JournalSnapshot::from_store(&store, &state.data_directory))
+    let data_directory = state.data_directory.clone();
+    let mode = state.data_mode;
+    state
+        .session
+        .snapshot(|store| JournalSnapshot::from_store_with_mode(store, &data_directory, mode))
+        .map_err(|error| error.to_string())
 }

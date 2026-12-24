@@ -1,7 +1,7 @@
 use crate::{JournalLoadState, JournalStore};
 use chrono::{DateTime, Utc};
 use desktodo_core::{
-    decode_legacy_todos, decode_legacy_weekly, JournalMigrationPendingSource,
+    decode_legacy_todos_in_zone, decode_legacy_weekly_in_zone, JournalMigrationPendingSource,
     JournalMigrationSource, JournalMigrationState,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -129,6 +129,12 @@ pub fn migrate_if_needed(
     store: &mut JournalStore,
 ) -> JournalMigrationReport {
     let mut report = JournalMigrationReport::default();
+    if store.is_read_only() {
+        let message = "只读预览模式不会运行迁移、创建备份或修改日志文件".to_string();
+        report.error = Some(message.clone());
+        report.issues = vec![message];
+        return report;
+    }
     if *store.load_state() == JournalLoadState::NotLoaded {
         store.load();
     } else if store
@@ -143,6 +149,15 @@ pub fn migrate_if_needed(
         let _ = store.reload_journal_from_disk_if_present();
     }
     if !store.can_run_legacy_migration() {
+        return report;
+    }
+    if !store.ensure_write_ready() {
+        let message = store
+            .last_save_error()
+            .unwrap_or("日志当前不可写入")
+            .to_string();
+        report.error = Some(message.clone());
+        report.issues = vec![message];
         return report;
     }
 
@@ -310,7 +325,12 @@ pub fn migrate_if_needed(
     if attempted_names.contains(&TODOS_FILE_NAME.to_string()) {
         match fs::read(data_directory.join(TODOS_FILE_NAME)) {
             Ok(bytes) => {
-                match decode_legacy_todos(&bytes, &mut work_data, timestamp, store.offset_minutes) {
+                match decode_legacy_todos_in_zone(
+                    &bytes,
+                    &mut work_data,
+                    timestamp,
+                    &store.local_zone,
+                ) {
                     Ok(result) => {
                         issues.extend(result.issues);
                         report.imported_todos = result.imported_todos as i64;
@@ -345,8 +365,12 @@ pub fn migrate_if_needed(
     if attempted_names.contains(&WEEKLY_PLANS_FILE_NAME.to_string()) {
         match fs::read(data_directory.join(WEEKLY_PLANS_FILE_NAME)) {
             Ok(bytes) => {
-                match decode_legacy_weekly(&bytes, &mut work_data, timestamp, store.offset_minutes)
-                {
+                match decode_legacy_weekly_in_zone(
+                    &bytes,
+                    &mut work_data,
+                    timestamp,
+                    &store.local_zone,
+                ) {
                     Ok(result) => {
                         issues.extend(result.issues);
                         report.imported_occurrences = result.imported_occurrences as i64;

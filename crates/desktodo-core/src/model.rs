@@ -1,6 +1,67 @@
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Offset, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::str::FromStr;
 use uuid::Uuid;
+
+/// Calendar time zone used whenever a UTC timestamp becomes a `LocalDate`
+/// (legacy todo import, index fallback, collection deletion, etc.).
+///
+/// `System` delegates to the operating system's local zone rules (including
+/// historical DST transitions); `Named` exposes the bundled IANA database for
+/// deterministic tests; `FixedOffset` preserves the original test API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalTimeZone {
+    FixedOffset(i32),
+    Named(Tz),
+    System,
+}
+
+impl LocalTimeZone {
+    pub const fn fixed(offset_minutes: i32) -> Self {
+        Self::FixedOffset(offset_minutes)
+    }
+
+    pub fn named(name: &str) -> Result<Self, String> {
+        Tz::from_str(name)
+            .map(Self::Named)
+            .map_err(|_| format!("未知时区：{name}"))
+    }
+
+    pub const fn system() -> Self {
+        Self::System
+    }
+
+    pub fn local_date(&self, value: &DateTime<Utc>) -> LocalDate {
+        match self {
+            Self::FixedOffset(offset_minutes) => LocalDate::from_timestamp(value, *offset_minutes),
+            Self::Named(zone) => {
+                let local = value.with_timezone(zone);
+                LocalDate::new(local.year(), local.month(), local.day())
+            }
+            Self::System => {
+                let local = value.with_timezone(&Local);
+                LocalDate::new(local.year(), local.month(), local.day())
+            }
+        }
+    }
+
+    /// Offset in minutes at the given UTC instant, respecting DST when a named
+    /// or system zone is used.
+    pub fn offset_minutes_at(&self, value: &DateTime<Utc>) -> i32 {
+        match self {
+            Self::FixedOffset(offset_minutes) => *offset_minutes,
+            Self::Named(zone) => {
+                let local = value.with_timezone(zone);
+                local.offset().fix().local_minus_utc() / 60
+            }
+            Self::System => {
+                let local = value.with_timezone(&Local);
+                local.offset().fix().local_minus_utc() / 60
+            }
+        }
+    }
+}
 
 /// Timestamp format used by the Swift implementation: UTC ISO-8601 with
 /// exactly three fractional millisecond digits.
@@ -173,6 +234,10 @@ impl LocalDate {
             month: local.month(),
             day: local.day(),
         }
+    }
+
+    pub fn from_timestamp_in_zone(value: &DateTime<Utc>, zone: &LocalTimeZone) -> Self {
+        zone.local_date(value)
     }
 
     pub fn from_iso(iso: &str) -> Option<Self> {
@@ -579,10 +644,25 @@ pub fn local_date_from_timestamp(value: &DateTime<Utc>, offset_minutes: i32) -> 
     LocalDate::from_timestamp(value, offset_minutes)
 }
 
+/// Format a timestamp as local `yyyy-MM-dd` using timezone rules (including DST).
+pub fn local_date_from_timestamp_in_zone(value: &DateTime<Utc>, zone: &LocalTimeZone) -> LocalDate {
+    zone.local_date(value)
+}
+
 /// Returns `true` when a timestamp falls in the given month using the supplied
 /// fixed UTC offset.
 pub fn timestamp_in_month(value: &DateTime<Utc>, month: JournalMonth, offset_minutes: i32) -> bool {
     let date = LocalDate::from_timestamp(value, offset_minutes);
+    date.year == month.year && date.month == month.month
+}
+
+/// Returns `true` when a timestamp falls in the given month in `zone`.
+pub fn timestamp_in_month_in_zone(
+    value: &DateTime<Utc>,
+    month: JournalMonth,
+    zone: &LocalTimeZone,
+) -> bool {
+    let date = zone.local_date(value);
     date.year == month.year && date.month == month.month
 }
 

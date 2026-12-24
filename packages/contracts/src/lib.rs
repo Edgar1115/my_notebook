@@ -2,7 +2,7 @@ use desktodo_core::{
     JournalCollection, JournalDailyReflection, JournalEntry, JournalMigrationState,
     JournalMonthlyReflection,
 };
-use desktodo_storage_json::{JournalLoadState, JournalStore, WriteProtectionKind};
+use desktodo_storage_json::{DataMode, JournalLoadState, JournalStore, WriteProtectionKind};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -17,6 +17,26 @@ pub struct WriteProtectionView {
     pub can_retry_migration: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JournalDataMode {
+    Production,
+    Demo,
+    Test,
+    ReadOnlyPreview,
+}
+
+impl From<DataMode> for JournalDataMode {
+    fn from(mode: DataMode) -> Self {
+        match mode {
+            DataMode::Production => Self::Production,
+            DataMode::Demo => Self::Demo,
+            DataMode::Test => Self::Test,
+            DataMode::ReadOnlyPreview => Self::ReadOnlyPreview,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalSnapshot {
@@ -25,6 +45,8 @@ pub struct JournalSnapshot {
     pub load_state: String,
     pub load_issue: Option<String>,
     pub write_protection: Option<WriteProtectionView>,
+    pub read_only: bool,
+    pub data_mode: JournalDataMode,
     pub entries: Vec<JournalEntry>,
     pub collections: Vec<JournalCollection>,
     pub daily_reflections: Vec<JournalDailyReflection>,
@@ -53,14 +75,23 @@ fn protection_kind_name(kind: WriteProtectionKind) -> &'static str {
         WriteProtectionKind::UnknownEnumValue => "unknownEnumValue",
         WriteProtectionKind::IncompatibleStructure => "incompatibleStructure",
         WriteProtectionKind::CorruptBackupFailed => "corruptBackupFailed",
+        WriteProtectionKind::ExternalModification => "externalModification",
     }
 }
 
 impl JournalSnapshot {
     pub fn from_store(store: &JournalStore, data_directory: &Path) -> Self {
+        Self::from_store_with_mode(store, data_directory, DataMode::Production)
+    }
+
+    pub fn from_store_with_mode(
+        store: &JournalStore,
+        data_directory: &Path,
+        mode: DataMode,
+    ) -> Self {
         Self {
             data_directory: data_directory.to_string_lossy().to_string(),
-            file_exists: data_directory.join("journal.json").exists(),
+            file_exists: store.file_exists(),
             load_state: load_state_name(store.load_state()).to_string(),
             load_issue: store.last_load_issue().map(ToString::to_string),
             write_protection: store
@@ -71,6 +102,8 @@ impl JournalSnapshot {
                     message: protection.message,
                     can_retry_migration: protection.can_retry_migration,
                 }),
+            read_only: store.is_read_only(),
+            data_mode: mode.into(),
             entries: store.entries().to_vec(),
             collections: store.collections().to_vec(),
             daily_reflections: store.daily_reflections().to_vec(),
@@ -171,7 +204,13 @@ pub fn generate_typescript_contract() -> String {
         "  | \"unknownField\"",
         "  | \"unknownEnumValue\"",
         "  | \"incompatibleStructure\"",
-        "  | \"corruptBackupFailed\";",
+        "  | \"corruptBackupFailed\"",
+        "  | \"externalModification\";",
+        "export type JournalDataMode =",
+        "  | \"production\"",
+        "  | \"demo\"",
+        "  | \"test\"",
+        "  | \"readOnlyPreview\";",
         "export interface WriteProtectionView {",
         "  kind: WriteProtectionKind;",
         "  title: string;",
@@ -184,6 +223,8 @@ pub fn generate_typescript_contract() -> String {
         "  loadState: JournalLoadState;",
         "  loadIssue: string | null;",
         "  writeProtection: WriteProtectionView | null;",
+        "  readOnly: boolean;",
+        "  dataMode: JournalDataMode;",
         "  entries: JournalEntry[];",
         "  collections: JournalCollection[];",
         "  dailyReflections: JournalDailyReflection[];",
@@ -201,6 +242,41 @@ pub fn generate_typescript_contract() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use desktodo_core::{JournalEntryKind, JournalEntryState};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn fixture(path: &str) -> Vec<u8> {
+        fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures")
+                .join(path),
+        )
+        .unwrap()
+    }
+
+    fn temp_directory(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "desktodo-contract-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn object_keys(value: &serde_json::Value) -> BTreeSet<String> {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    }
+
+    fn strings(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
 
     #[test]
     fn typescript_contract_matches_generated_output() {
@@ -216,11 +292,9 @@ mod tests {
 
     #[test]
     fn snapshot_serializes_camel_case_and_protection_fields() {
-        let directory =
-            std::env::temp_dir().join(format!("desktodo-contract-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = temp_directory("protected");
         let stored = directory.join("journal.json");
-        std::fs::write(&stored, b"{\"version\":1}").unwrap();
+        fs::write(&stored, b"{\"version\":1}").unwrap();
         let mut store = JournalStore::with_offset(&stored, 0);
         store.load();
         let snapshot = JournalSnapshot::from_store(&store, &directory);
@@ -228,7 +302,248 @@ mod tests {
         assert_eq!(value["loadState"], "incompatibleStructure");
         assert_eq!(value["writeProtection"]["kind"], "incompatibleStructure");
         assert_eq!(value["writeProtection"]["canRetryMigration"], false);
+        assert_eq!(value["readOnly"], false);
+        assert_eq!(value["dataMode"], "production");
         assert!(value["entries"].is_array());
-        std::fs::remove_dir_all(directory).ok();
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn fixture_snapshot_matches_generated_typescript_surface() {
+        let directory = temp_directory("fixture");
+        let stored = directory.join("journal.json");
+        fs::write(&stored, fixture("journal/v1-full.json")).unwrap();
+        let mut store = JournalStore::with_offset(&stored, 0);
+        store.load();
+        let snapshot = JournalSnapshot::from_store_with_mode(&store, &directory, DataMode::Test);
+        let value = serde_json::to_value(&snapshot).unwrap();
+
+        assert_eq!(
+            object_keys(&value),
+            strings(&[
+                "collections",
+                "dailyReflections",
+                "dataDirectory",
+                "dataMode",
+                "entries",
+                "fileExists",
+                "loadIssue",
+                "loadState",
+                "migrationState",
+                "monthlyReflections",
+                "readOnly",
+                "writeProtection",
+            ])
+        );
+        assert_eq!(value["loadState"], "loaded");
+        assert_eq!(value["fileExists"], true);
+        assert_eq!(value["readOnly"], false);
+        assert_eq!(value["dataMode"], "test");
+        assert!(value["writeProtection"].is_null());
+        assert_eq!(value["entries"].as_array().unwrap().len(), 7);
+
+        let mut location_kinds = BTreeSet::new();
+        for entry in value["entries"].as_array().unwrap() {
+            let location = &entry["location"];
+            let kind = location["kind"].as_str().unwrap();
+            location_kinds.insert(kind.to_string());
+            match kind {
+                "daily" => assert_eq!(object_keys(location), strings(&["date", "kind"])),
+                "monthly" | "future" => {
+                    assert_eq!(object_keys(location), strings(&["kind", "month"]));
+                    assert_eq!(object_keys(&location["month"]), strings(&["month", "year"]));
+                }
+                "collection" => {
+                    assert_eq!(object_keys(location), strings(&["collectionId", "kind"]))
+                }
+                other => panic!("unexpected location kind {other}"),
+            }
+        }
+        assert_eq!(
+            location_kinds,
+            strings(&["collection", "daily", "future", "monthly"])
+        );
+
+        let entries = value["entries"].as_array().unwrap();
+        let note = entries
+            .iter()
+            .find(|entry| entry["id"] == "44444444-4444-4444-8444-444444444444")
+            .unwrap();
+        assert_eq!(
+            object_keys(note),
+            strings(&[
+                "collectionIds",
+                "createdAt",
+                "id",
+                "kind",
+                "location",
+                "state",
+                "text",
+                "updatedAt",
+            ]),
+            "empty optional entry fields must be omitted"
+        );
+        let assigned_task = entries
+            .iter()
+            .find(|entry| entry["id"] == "33333333-3333-4333-8333-333333333333")
+            .unwrap();
+        assert_eq!(
+            assigned_task["eventId"],
+            "22222222-2222-4222-8222-222222222222"
+        );
+        let migrated_source = entries
+            .iter()
+            .find(|entry| entry["id"] == "55555555-5555-4555-8555-555555555555")
+            .unwrap();
+        assert_eq!(migrated_source["state"], "migrated");
+        assert_eq!(
+            migrated_source["migratedToId"],
+            "66666666-6666-4666-8666-666666666666"
+        );
+        let migrated_target = entries
+            .iter()
+            .find(|entry| entry["id"] == "66666666-6666-4666-8666-666666666666")
+            .unwrap();
+        assert_eq!(
+            migrated_target["migratedFromId"],
+            "55555555-5555-4555-8555-555555555555"
+        );
+        let legacy = entries
+            .iter()
+            .find(|entry| entry["id"] == "88888888-8888-4888-8888-888888888888")
+            .unwrap();
+        assert_eq!(
+            object_keys(&legacy["legacyDetail"]),
+            strings(&["rawJSON", "source", "summary"])
+        );
+        assert!(legacy["legacyDetail"]["rawJSON"]
+            .as_str()
+            .unwrap()
+            .contains("\"effectiveSeconds\":1680"));
+        let monthly = &value["monthlyReflections"][0];
+        assert_eq!(
+            object_keys(monthly),
+            strings(&["legacyDetail", "month", "nextFocus", "review", "updatedAt"])
+        );
+        assert_eq!(
+            object_keys(&monthly["legacyDetail"]),
+            strings(&["rawJSON", "source", "summary"])
+        );
+        assert_eq!(
+            monthly["month"],
+            serde_json::json!({"month": 12, "year": 2026})
+        );
+
+        let ts = generate_typescript_contract();
+        for key in object_keys(&value) {
+            assert!(
+                ts.contains(&format!("  {key}:")) || ts.contains(&format!("  {key}?:")),
+                "TypeScript contract missing JournalSnapshot field {key}"
+            );
+        }
+        for mode in [
+            DataMode::Production,
+            DataMode::Demo,
+            DataMode::Test,
+            DataMode::ReadOnlyPreview,
+        ] {
+            let dto: JournalDataMode = mode.into();
+            let raw = serde_json::to_value(dto).unwrap();
+            assert!(
+                ts.contains(&format!("\"{}\"", raw.as_str().unwrap())),
+                "TypeScript contract missing data mode {raw}"
+            );
+        }
+        let load_states = [
+            JournalLoadState::NotLoaded,
+            JournalLoadState::Missing,
+            JournalLoadState::Loaded,
+            JournalLoadState::RecoveredFromCorruption {
+                backup_file_name: None,
+                writes_blocked: false,
+            },
+            JournalLoadState::UnsupportedVersion(99),
+            JournalLoadState::UnknownField("x".into()),
+            JournalLoadState::UnknownEnumValue("x".into()),
+            JournalLoadState::IncompatibleStructure("x".into()),
+        ];
+        for state in &load_states {
+            assert!(ts.contains(&format!("\"{}\"", load_state_name(state))));
+        }
+        let protection_kinds = [
+            WriteProtectionKind::LegacyMigrationFailed,
+            WriteProtectionKind::UnsupportedVersion,
+            WriteProtectionKind::UnknownField,
+            WriteProtectionKind::UnknownEnumValue,
+            WriteProtectionKind::IncompatibleStructure,
+            WriteProtectionKind::CorruptBackupFailed,
+            WriteProtectionKind::ExternalModification,
+        ];
+        for kind in protection_kinds {
+            assert!(ts.contains(&format!("\"{}\"", protection_kind_name(kind))));
+        }
+        for kind in [
+            JournalEntryKind::Task,
+            JournalEntryKind::Event,
+            JournalEntryKind::Note,
+        ] {
+            assert!(ts.contains(&format!(
+                "\"{}\"",
+                serde_json::to_value(kind).unwrap().as_str().unwrap()
+            )));
+        }
+        for state in [
+            JournalEntryState::Open,
+            JournalEntryState::Completed,
+            JournalEntryState::Cancelled,
+            JournalEntryState::Migrated,
+            JournalEntryState::Scheduled,
+        ] {
+            assert!(ts.contains(&format!(
+                "\"{}\"",
+                serde_json::to_value(state).unwrap().as_str().unwrap()
+            )));
+        }
+        assert_eq!(ts.matches("export interface JournalSnapshot").count(), 1);
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn readonly_and_external_modification_contracts_are_serialized() {
+        let directory = temp_directory("readonly");
+        let stored = directory.join("journal.json");
+        fs::write(&stored, fixture("journal/v1-full.json")).unwrap();
+        let mut readonly = JournalStore::with_offset(&stored, 0).with_read_only(true);
+        readonly.load();
+        let value = serde_json::to_value(JournalSnapshot::from_store_with_mode(
+            &readonly,
+            &directory,
+            DataMode::ReadOnlyPreview,
+        ))
+        .unwrap();
+        assert_eq!(value["readOnly"], true);
+        assert_eq!(value["dataMode"], "readOnlyPreview");
+        assert!(value["writeProtection"].is_null());
+
+        let mut writable = JournalStore::with_offset(&stored, 0);
+        writable.load();
+        let external = fixture("journal/v1-pending-migration.json");
+        fs::write(&stored, &external).unwrap();
+        let day = desktodo_core::LocalDate::new(2026, 12, 23);
+        assert!(writable
+            .add_entry(
+                JournalEntryKind::Note,
+                "过期内存不得覆盖",
+                desktodo_core::JournalEntryLocation::Daily { date: day },
+                &[],
+                None,
+            )
+            .is_none());
+        assert_eq!(fs::read(&stored).unwrap(), external);
+        let value =
+            serde_json::to_value(JournalSnapshot::from_store(&writable, &directory)).unwrap();
+        assert_eq!(value["writeProtection"]["kind"], "externalModification");
+        assert!(generate_typescript_contract().contains("\"externalModification\""));
+        fs::remove_dir_all(directory).ok();
     }
 }

@@ -5,7 +5,8 @@ pub mod service;
 pub mod validation;
 
 pub use legacy::{
-    decode_legacy_todos, decode_legacy_weekly, LegacyError, LegacyTodosResult, LegacyWeeklyResult,
+    decode_legacy_todos, decode_legacy_todos_in_zone, decode_legacy_weekly,
+    decode_legacy_weekly_in_zone, LegacyError, LegacyTodosResult, LegacyWeeklyResult,
 };
 pub use model::*;
 pub use rapid_log::{parse_rapid_log, RapidLogInput};

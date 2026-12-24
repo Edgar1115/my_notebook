@@ -10,6 +10,7 @@ desktodo-core = { path = "../desktodo-core" }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+fs4.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

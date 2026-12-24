@@ -4,7 +4,7 @@
 
 从日记的快速记录出发，用月日志、未来日志、合集、反思与自动索引把零散记录串成可回顾的笔记系统。旧版待办与周计划数据会在首次启动时无损迁入，并保留原文件和备份。
 
-> 阶段 1 已在独立分支建立 Rust + Tauri 2 + React + TypeScript 工程骨架与只读迁移预览，不替换、不删除现有 Swift 应用，也不触碰 Swift 用户数据目录；详见下方「跨平台阶段 1」与 [docs/cross-platform-architecture.md](docs/cross-platform-architecture.md)。
+> 阶段 1 已在 `codex/cross-platform-core` 建立 Rust + Tauri 2 + React + TypeScript 工程骨架与只读预览；阶段 2.0 已在独立分支 `codex/cross-platform-ui` 完成业务写入安全基础（单实例 `JournalSession`、串行事务、进程间锁、NotLoaded/外部修改写保护、数据模式隔离、只读预览、契约与时区兼容测试），尚未开始界面数据编辑。不替换、不删除现有 Swift 应用，也不触碰 Swift 用户数据目录；详见下方「跨平台阶段 2.0」与 [docs/cross-platform-architecture.md](docs/cross-platform-architecture.md)。
 
 ![Desk Todo 日记](docs/journal-daily.png)
 
@@ -48,35 +48,41 @@
 
 要求：macOS 13 及以上，已安装 Xcode 或 Swift 工具链。
 
-## 跨平台阶段 1（Rust 核心、存储与 Tauri 只读预览）
+## 跨平台阶段 2.0（业务写入安全基础）
 
-当前分支保留完整可构建的 Swift 实现，同时新增 Cargo Workspace 与 pnpm Workspace：
+阶段 1 已在 `codex/cross-platform-core` 完成 Rust 核心/存储/契约、共享跨语言兼容测试与 Tauri 只读预览；阶段 2.0 从该分支创建独立分支 `codex/cross-platform-ui`，保留 Swift 项目与 `main` 分支不变。
 
-- `crates/desktodo-core`：条目/任务状态、日期/月份、快速记录解析、任务与事件归属、合集引用、迁移双链、日/月反思、索引搜索、旧版数据转换、月度反思冲突合并（业务规则唯一权威）。
-- `crates/desktodo-storage-json`：与 Swift 兼容的 `journal.json` 读取/原子保存、版本/未知字段/未知枚举/结构不兼容写保护、损坏备份、回滚、部分迁移重试、首次迁移失败锁与备份。
-- `packages/contracts`：Rust DTO 生成并校验 TypeScript 契约。
-- `apps/desktop`：Tauri 2 + React + TypeScript 最小可运行应用，仅通过 `get_journal_snapshot` 只读展示测试日志；没有写入命令、SQLite、云同步、账户、番茄钟、周期调度或移动端适配。
+- `crates/desktodo-core`：条目/任务状态、日期/月份、快速记录解析、任务与事件归属、合集引用、迁移双链、日/月反思、索引搜索、旧版数据转换、月度反思冲突合并（业务规则唯一权威）；新增 `LocalTimeZone`（固定偏移、IANA 命名时区、系统时区），让历史时间转换、索引回退月份、合集删除迁移日期与旧版待办迁移按真实时区/DST 规则换算。
+- `crates/desktodo-storage-json`：与 Swift 兼容的 `journal.json` 读取/原子保存、版本/未知字段/未知枚举/结构不兼容写保护、损坏备份、回滚、部分迁移重试、首次迁移失败锁与备份；新增应用级唯一 `JournalSession`（Mutex 串行加载/快照/写入/迁移），可写会话持有生命周期单实例锁 `instance.lock` 与每次操作进程间锁 `journal.lock`（`fs4`）；NotLoaded 拒绝写入；通过磁盘字节指纹检测外部修改，禁止使用过期内存状态覆盖新内容；只读预览不创建目录/锁/备份、不写入、不迁移。
+- `packages/contracts`：Rust DTO 生成并校验 TypeScript 契约，新增 `JournalDataMode`、`readOnly`、`dataMode` 与写保护类型 `externalModification`，并以共享 fixture 校验字段/枚举表面。
+- `apps/desktop`：Tauri 2 + React + TypeScript 当前仍只读展示；Tauri managed state 持有唯一 `Arc<JournalSession>`，按正式/Demo/测试/只读预览隔离目录与播种策略；当前只注册 `get_journal_snapshot`，没有正式数据修改命令、SQLite、云同步、账户、番茄钟、周期调度或移动端适配。
 
 Tauri 应用的数据目录与 Swift 完全隔离：
 
-- 未设置 `DESKTODO_TAURI_DATA_DIR` 时，首次启动只在 Tauri 自己的应用数据目录（标识 `com.desktodo.tauri`，位于系统通用应用数据目录下，而非 `DeskTodo/`）写入 `fixtures/journal/v1-full.json` 的测试副本，之后只读展示，不覆盖 Swift 数据。
-- 设置 `DESKTODO_TAURI_DATA_DIR=/path/to/test-dir` 时完全使用该目录，不自动播种样例；可先复制 `fixtures/journal/v1-full.json` 为 `journal.json` 再启动。
+- `production`（默认）：使用 Tauri 自己的应用数据目录（标识 `com.desktodo.tauri`，位于系统通用应用数据目录下，而非 `DeskTodo/`），只创建目录与锁文件，**从不播种测试样例**。
+- `demo`：设置 `DESKTODO_TAURI_MODE=demo`，使用同级独立目录 `com.desktodo.tauri-demo`，仅在 `journal.json` 不存在时写入一次 `fixtures/journal/v1-full.json` 示例；不允许再用 `DESKTODO_TAURI_DATA_DIR` 重定向。
+- `test`：设置 `DESKTODO_TAURI_MODE=test` 且必须提供显式 `DESKTODO_TAURI_DATA_DIR=/path/to/test-dir`（只提供 `DESKTODO_TAURI_DATA_DIR` 时自动视为 test），不播种示例。
+- `readonly`：设置 `DESKTODO_TAURI_MODE=readonly` 且必须提供显式 `DESKTODO_TAURI_DATA_DIR=/path/to/preview-dir`；纯只读预览不创建目录、不创建锁文件、不写文件、不备份、不迁移，也不删除原文件。
+- `production`/`demo` 模式与显式 `DESKTODO_TAURI_DATA_DIR` 混用会被拒绝；所有模式都不会读写 Swift 的 `~/Library/Application Support/DeskTodo/` 真实用户数据目录。
+- 阶段 2.0 尚未注册任何正式数据修改命令；待写入安全回归测试通过并确认后，再在阶段 2.1+ 注册修改命令与迁移界面。
 
 本地开发命令：
 
 ```bash
 cargo test --workspace --all-targets
+swift test
+.build/debug/DeskTodo --self-test
 pnpm install --frozen-lockfile
 pnpm --filter desktop-sticky-note test
 pnpm --filter desktop-sticky-note build
 pnpm --filter desktop-sticky-note tauri:build:debug
-# 使用独立目录预览（示例）：
+# 纯只读预览（示例，不创建锁或备份）：
 mkdir -p /tmp/desktodo-tauri-preview
 cp fixtures/journal/v1-full.json /tmp/desktodo-tauri-preview/journal.json
-DESKTODO_TAURI_DATA_DIR=/tmp/desktodo-tauri-preview target/debug/desktodo-desktop
+DESKTODO_TAURI_MODE=readonly DESKTODO_TAURI_DATA_DIR=/tmp/desktodo-tauri-preview target/debug/desktodo-desktop
 ```
 
-阶段 1 不迁移现有 Swift 界面；后续界面交互对齐、平台适配与打包将在审查后按阶段 2/3 进行。
+阶段 2.0 只完成业务写入安全基础，界面交互迁移（阶段 2.1–2.6）尚未开始，待本阶段审查确认后按功能切片推进。
 
 ## 怎么用
 
@@ -312,21 +318,27 @@ swift test
 .build/debug/DeskTodo --self-test
 ```
 
-- 单元测试：46 项（26 项子弹日记核心、迁移与跨语言 manifest 兼容测试 + 20 项布局几何测试），覆盖日期/月份模型、快速记录解析、状态与迁移、新增条目可选合集引用（忽略归属合集重复、拒绝无效或归档合集）、任务可选归属事件（仅任务可归到事件、校验无效/非事件目标、改归属与取消、迁移保留归属、改类型/删除事件自动解除、持久化往返）、合集引用/删除、反思、派生索引/搜索、失败回滚、共享 fixtures 完整加载与旧版未识别字段保留、旧数据迁移与备份/损坏文件、空日志不隐式创建、版本不支持/未知字段/未知枚举值/结构不兼容写保护及原文件字节不变、未知枚举和结构不兼容不进入损坏备份、损坏备份不覆盖旧备份、首次迁移备份失败禁止写入且重启/重试后解除保护、迁移重试前从磁盘重新载入用户恢复的日志而不覆盖、部分迁移只重试失败来源且不重复导入、同月月度反思冲突合并保留用户内容及重复重试不重复追加、旧版空占位恢复、重复迁移幂等、窗口几何。
+- 单元测试：49 项（26 项子弹日记核心、迁移与跨语言 manifest 兼容测试 + 20 项布局几何测试 + 3 项时区/DST 兼容测试），覆盖日期/月份模型、快速记录解析、状态与迁移、新增条目可选合集引用（忽略归属合集重复、拒绝无效或归档合集）、任务可选归属事件（仅任务可归到事件、校验无效/非事件目标、改归属与取消、迁移保留归属、改类型/删除事件自动解除、持久化往返）、合集引用/删除、反思、派生索引/搜索、失败回滚、共享 fixtures 完整加载与旧版未识别字段保留、旧数据迁移与备份/损坏文件、空日志不隐式创建、版本不支持/未知字段/未知枚举值/结构不兼容写保护及原文件字节不变、未知枚举和结构不兼容不进入损坏备份、损坏备份不覆盖旧备份、首次迁移备份失败禁止写入且重启/重试后解除保护、迁移重试前从磁盘重新载入用户恢复的日志而不覆盖、部分迁移只重试失败来源且不重复导入、同月月度反思冲突合并保留用户内容及重复重试不重复追加、旧版空占位恢复、重复迁移幂等、窗口几何。
 - 交互自测：351 项真实视图/控件交互检查，覆盖写保护横幅持续显示、重新载入/重新尝试迁移入口、保护状态下快速记录/反思/合集/未来日志修改控件禁用而窗口与页签仍可操作、原文件字节不变、缺少必要字段的日志进入结构不兼容写保护且保留原文件，以及快速记录输入文字在输入框内上下居中、合集列表默认收起新建表单并点击展开与取消收起、快速记录与符号解析、日记任务/事件记录日期选择与笔记隐藏日期后即时重排、所有新增入口的可选合集选择与引用写入、合集下拉菜单「＋ 新建合集」内联表单（空名称/重名校验、创建并选中、取消与错误收起、未来日志月份卡片同步）、任务归属事件选择器（切换类型显隐、新建事件自动刷新、提交保存与反馈、今日记录按事件分组与二级任务缩进、未归属任务/笔记/跨日归属任务保持顶层、完成状态与取消归属后的分组同步、不归属选项、行内面板改归属与取消、日/月/未来/合集详情入口覆盖、全部行内操作面板紧贴所点条目下方展开并保持滚动位置不变，再次点击同一操作按钮可收起、合集面板勾选后点击完成或面板外才保存编辑、取消丢弃未完成改动、操作按钮悬停样式不会残留）、完成/取消/重开、点击标题直接行内编辑与叉/勾按钮确认/取消、点击编辑框外直接退出并保存有效修改、编辑时标题字号与操作按钮行及任务框高度保持不变、删除确认、迁移到日期/月日志/未来日志及双向关联、日/月反思草稿跨日期跨页面保留、保存失败重试/放弃、月历跳转与月度批量迁移、未来日志添加/移动/范围导航、合集创建校验/重命名/归档/删除/引用与移出、快速记录类型说明动态更新、索引搜索与多目标跳转、日记反思框内滚轮透传外层滚动、滚动位置恢复、旧版迁移条目只读详情展示、普通 App/Dock 激活策略、置顶/关闭/重新打开/字体快捷键与设置持久化，以及 75%–200% 字体、多种窗口宽高下全部页面与内联面板的布局重叠、溢出与文字截断检查。
 
-### 跨平台工程（阶段 1，本地 macOS 已实际执行）
+### 跨平台工程（阶段 2.0，本地 macOS 已实际执行）
 
 ```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
-pnpm install --frozen-lockfile
+swift test
+.build/debug/DeskTodo --self-test
 pnpm --filter desktop-sticky-note test
 pnpm --filter desktop-sticky-note build
 pnpm --filter desktop-sticky-note tauri:build:debug
 ```
 
-- Rust workspace：22 项测试通过（`desktodo-core` 5、`desktodo-storage-json` 10 + 跨语言 manifest 3、`desktodo-contracts` 2、`desktodo-desktop` 2）。
-- 前端：3 项 Vitest 只读展示/写保护/桥接失败测试通过，TypeScript 检查与 Vite 生产构建通过。
-- Tauri：debug 非打包构建成功；已在独立临时目录以 `DESKTODO_TAURI_DATA_DIR` 启动冒烟，进程保持运行且 `journal.json` SHA-256 前后不变。
-- 跨语言兼容：Swift 与 Rust 均读取 `fixtures/compat/cross-language-v1.json`，对同一完整日志、旧版迁移结果与 9 个失败/恢复样本断言同等语义与字节保护。
-- CI：`.github/workflows/ci.yml` 配置 macOS（Swift + Rust + 前端 + Tauri）、Windows（Rust + 前端 + Tauri）、Linux（Rust + 前端 + Tauri）。本地开发会话只能直接执行 macOS 命令；Windows/Linux 与完整三平台结果以 GitHub Actions 实际运行记录为准，不在本地预先标记通过。Tauri 交互界面仅做只读快照展示，尚未做真实窗口像素级人工验收。
+- Rust workspace：50 项测试通过（`desktodo-core` 核心 5 + 时区 5 = 10；`desktodo-storage-json` 基础 fixture 10 + 跨语言 manifest 3 + `safety_regressions` 9 + `session_safety` 9 = 31；`desktodo-contracts` 4；`desktodo-desktop` 数据路径模式 5），`cargo fmt` 与 Clippy `-D warnings` 通过。
+- 写入安全回归覆盖：NotLoaded 拒绝所有直接修改并保留已有文件；只读预览对有效/损坏/缺失日志不创建目录、锁、备份且不写入、不迁移；磁盘外部修改/创建/删除后拒绝过期内存覆盖且保留新字节；迁移遇外部修改在创建备份前拒绝；单实例锁阻止第二个可写实例、释放后可重新打开；操作锁竞争阻止加载/快照/写入/迁移；4 线程并发写入 20 条合集无丢失；并发迁移仅执行一次；会话迁移重载外部日志；写保护日志拒绝会话写入。
+- 时区兼容：`desktodo-core` 与 `desktodo-storage-json` 覆盖 UTC 日期跨日/跨年、午夜边界、纽约/柏林/悉尼的夏令时开始/结束偏移切换、固定偏移与命名时区差异、系统时区、旧版待办迁移、索引回退月份与合集删除日期；Swift `TimeZoneCompatibilityTests`（3 项）用 `Calendar.weeklyPlan(timeZone:)` 对同一批午夜/跨日/DST/旧版迁移/合集日期断言一致语义；`swift test` 共 49 项通过（23 项核心/迁移/跨语言 manifest + 20 项布局 + 3 项时区）。
+- Swift `--self-test`：351 项真实 AppKit 视图交互与布局检查通过，确认原 Swift 界面未被破坏。
+- 跨语言兼容：Swift 与 Rust 仍共同读取 `fixtures/compat/cross-language-v1.json`，对同一完整日志、旧版迁移结果与 9 个失败/恢复样本断言同等语义与字节保护。
+- 契约与前端：`desktodo-contracts` 4 项测试校验生成的 `packages/contracts/src/index.ts`、`JournalSnapshot` camelCase 字段、`readOnly`/`dataMode`、全部枚举与 fixture 表面以及 `externalModification` 序列化；前端 4 项 Vitest 覆盖完整只读展示、未知枚举写保护、只读预览外部修改写保护与桥接失败，TypeScript 检查与 Vite 生产构建通过；`bridge/journal.ts` 只调用只读 `get_journal_snapshot`。
+- Tauri：debug 非打包构建成功；使用独立临时目录和 `DESKTODO_TAURI_MODE=readonly` 启动冒烟，进程保持运行，`journal.json` SHA-256 前后不变，目录未产生锁文件或备份（仅保留测试重定向日志文件）。
+- CI：`.github/workflows/ci.yml` 配置 macOS（Swift + Rust + 前端 + Tauri）、Windows（Rust + 前端 + Tauri）、Linux（Rust + 前端 + Tauri）。本会话本地只能直接执行 macOS 命令；Windows/Linux 运行结果以 GitHub Actions 对 `codex/cross-platform-ui` 当前提交的实际记录为准，不在本地预先标记通过。Tauri 交互界面仍只做只读快照展示，尚未进入真实窗口像素级人工验收。

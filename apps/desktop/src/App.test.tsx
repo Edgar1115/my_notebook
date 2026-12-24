@@ -11,6 +11,8 @@ const fullSnapshot: JournalSnapshot = {
   loadState: "loaded",
   loadIssue: null,
   writeProtection: null,
+  readOnly: false,
+  dataMode: "test",
   entries: [
     {
       id: "22222222-2222-4222-8222-222222222222",
@@ -136,6 +138,30 @@ describe("read-only journal preview", () => {
     expect(screen.getByText("只读预览不会修改原文件")).toBeTruthy();
     expect(screen.getByText("测试日志中暂无条目")).toBeTruthy();
     expect(screen.getByText(/unknownEnumValue/)).toBeTruthy();
+  });
+
+  it("shows external modification protection in read-only preview mode", async () => {
+    const externalSnapshot: JournalSnapshot = {
+      ...fullSnapshot,
+      readOnly: true,
+      dataMode: "readOnlyPreview",
+      writeProtection: {
+        kind: "externalModification",
+        title: "日志已在外部修改",
+        message: "检测到磁盘上的日志已被外部修改，已禁止使用过期内存状态写入",
+        canRetryMigration: false,
+      },
+    };
+    render(<App loadSnapshot={async () => externalSnapshot} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("日志已在外部修改")).toBeTruthy();
+    });
+    expect(
+      screen.getByText("检测到磁盘上的日志已被外部修改，已禁止使用过期内存状态写入"),
+    ).toBeTruthy();
+    expect(screen.getByText("只读预览不会修改原文件")).toBeTruthy();
+    expect(document.querySelectorAll("button").length).toBe(0);
   });
 
   it("shows a readable failure state when the bridge rejects", async () => {

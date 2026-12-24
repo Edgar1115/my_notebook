@@ -205,6 +205,10 @@ impl JournalData {
     }
 
     pub fn index_items(&self, query: &str, offset_minutes: i32) -> Vec<JournalIndexItem> {
+        self.index_items_in_zone(query, &LocalTimeZone::fixed(offset_minutes))
+    }
+
+    pub fn index_items_in_zone(&self, query: &str, zone: &LocalTimeZone) -> Vec<JournalIndexItem> {
         let mut items: Vec<JournalIndexItem> = Vec::new();
         for entry in &self.entries {
             let target = JournalIndexTarget::from(&entry.location);
@@ -230,7 +234,7 @@ impl JournalData {
                 }
             };
             let month = entry.location.month().unwrap_or_else(|| {
-                let date = LocalDate::from_timestamp(&entry.created_at, offset_minutes);
+                let date = zone.local_date(&entry.created_at);
                 JournalMonth::from_date(date)
             });
             let mut search_parts: Vec<String> =
@@ -740,6 +744,15 @@ impl JournalData {
     /// Deletes a collection. Entries owned by it move to the daily log of
     /// their creation date; references from other logs/collections are removed.
     pub fn delete_collection(&mut self, id: Uuid, now: DateTime<Utc>, offset_minutes: i32) -> bool {
+        self.delete_collection_in_zone(id, now, &LocalTimeZone::fixed(offset_minutes))
+    }
+
+    pub fn delete_collection_in_zone(
+        &mut self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        zone: &LocalTimeZone,
+    ) -> bool {
         let Some(collection_index) = self
             .collections
             .iter()
@@ -750,7 +763,7 @@ impl JournalData {
         self.collections.remove(collection_index);
         for entry in &mut self.entries {
             if entry.location == (JournalEntryLocation::Collection { collection_id: id }) {
-                let date = LocalDate::from_timestamp(&entry.created_at, offset_minutes);
+                let date = zone.local_date(&entry.created_at);
                 entry.location = JournalEntryLocation::Daily { date };
                 entry.updated_at = now;
             }

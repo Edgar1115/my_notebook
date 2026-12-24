@@ -84,7 +84,13 @@ export type WriteProtectionKind =
   | "unknownField"
   | "unknownEnumValue"
   | "incompatibleStructure"
-  | "corruptBackupFailed";
+  | "corruptBackupFailed"
+  | "externalModification";
+export type JournalDataMode =
+  | "production"
+  | "demo"
+  | "test"
+  | "readOnlyPreview";
 export interface WriteProtectionView {
   kind: WriteProtectionKind;
   title: string;
@@ -97,6 +103,8 @@ export interface JournalSnapshot {
   loadState: JournalLoadState;
   loadIssue: string | null;
   writeProtection: WriteProtectionView | null;
+  readOnly: boolean;
+  dataMode: JournalDataMode;
   entries: JournalEntry[];
   collections: JournalCollection[];
   dailyReflections: JournalDailyReflection[];

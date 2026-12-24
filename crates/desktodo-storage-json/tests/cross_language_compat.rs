@@ -173,6 +173,7 @@ fn protection_name(kind: WriteProtectionKind) -> &'static str {
         WriteProtectionKind::UnknownEnumValue => "unknownEnumValue",
         WriteProtectionKind::IncompatibleStructure => "incompatibleStructure",
         WriteProtectionKind::CorruptBackupFailed => "corruptBackupFailed",
+        WriteProtectionKind::ExternalModification => "externalModification",
     }
 }
 

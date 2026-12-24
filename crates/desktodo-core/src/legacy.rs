@@ -82,8 +82,17 @@ fn parse_version(root: &Value, file: &'static str) -> Result<i64, LegacyError> {
 pub fn decode_legacy_todos(
     data: &[u8],
     journal: &mut JournalData,
-    _now: DateTime<Utc>,
+    now: DateTime<Utc>,
     offset_minutes: i32,
+) -> Result<LegacyTodosResult, LegacyError> {
+    decode_legacy_todos_in_zone(data, journal, now, &LocalTimeZone::fixed(offset_minutes))
+}
+
+pub fn decode_legacy_todos_in_zone(
+    data: &[u8],
+    journal: &mut JournalData,
+    _now: DateTime<Utc>,
+    zone: &LocalTimeZone,
 ) -> Result<LegacyTodosResult, LegacyError> {
     let root: Value = serde_json::from_slice(data).map_err(|_| LegacyError::InvalidFormat)?;
     let _ = parse_version(&root, TODOS_FILE)?;
@@ -105,7 +114,7 @@ pub fn decode_legacy_todos(
             issues.push("待办中有空白标题记录，原文件与备份已保留".to_string());
             continue;
         }
-        let created = LocalDate::from_timestamp(&item.created_at, offset_minutes);
+        let created = zone.local_date(&item.created_at);
         let raw = raw_items
             .get(index)
             .and_then(raw_json)
@@ -113,7 +122,7 @@ pub fn decode_legacy_todos(
         let mut summary = format!("旧版待办 · 创建于 {}", created.iso());
         if item.is_done {
             if let Some(completed_at) = item.completed_at {
-                let completed = LocalDate::from_timestamp(&completed_at, offset_minutes);
+                let completed = zone.local_date(&completed_at);
                 summary.push_str(&format!(" · 完成于 {}", completed.iso()));
             } else {
                 summary.push_str(" · 已完成");
@@ -456,7 +465,16 @@ pub fn decode_legacy_weekly(
     data: &[u8],
     journal: &mut JournalData,
     now: DateTime<Utc>,
-    _offset_minutes: i32,
+    offset_minutes: i32,
+) -> Result<LegacyWeeklyResult, LegacyError> {
+    decode_legacy_weekly_in_zone(data, journal, now, &LocalTimeZone::fixed(offset_minutes))
+}
+
+pub fn decode_legacy_weekly_in_zone(
+    data: &[u8],
+    journal: &mut JournalData,
+    now: DateTime<Utc>,
+    _zone: &LocalTimeZone,
 ) -> Result<LegacyWeeklyResult, LegacyError> {
     let root: Value = serde_json::from_slice(data).map_err(|_| LegacyError::InvalidFormat)?;
     let _ = parse_version(&root, WEEKLY_FILE)?;

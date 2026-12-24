@@ -1,9 +1,11 @@
 mod migration;
+mod session;
 
 pub use migration::{
     has_legacy_files, migrate_if_needed, JournalMigrationReport, TODOS_FILE_NAME,
     WEEKLY_PLANS_FILE_NAME,
 };
+pub use session::{DataMode, JournalSession, SessionError};
 
 use chrono::{DateTime, Utc};
 use desktodo_core::*;
@@ -39,6 +41,7 @@ pub enum WriteProtectionKind {
     UnknownEnumValue,
     IncompatibleStructure,
     CorruptBackupFailed,
+    ExternalModification,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,31 +52,71 @@ pub struct JournalWriteProtection {
     pub can_retry_migration: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DiskState {
+    Missing,
+    Present { len: u64, hash: u64 },
+    Unreadable,
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    // FNV-1a is only used to detect external mutations between load/save;
+    // no persistence or security property depends on this digest.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn disk_state(path: &Path) -> DiskState {
+    match fs::read(path) {
+        Ok(bytes) => DiskState::Present {
+            len: bytes.len() as u64,
+            hash: hash_bytes(&bytes),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskState::Missing,
+        Err(_) => DiskState::Unreadable,
+    }
+}
+
+fn disk_state_from_bytes(bytes: &[u8]) -> DiskState {
+    DiskState::Present {
+        len: bytes.len() as u64,
+        hash: hash_bytes(bytes),
+    }
+}
+
 struct StoreSnapshot {
     data: JournalData,
     migration_failure_message: Option<String>,
 }
 
 /// JSON-backed journal storage. All mutations are synchronous and atomic;
-/// failed writes restore the previous in-memory snapshot.
+/// failed writes restore the previous in-memory snapshot. The store also
+/// refuses writes before `load()` and whenever the journal on disk changed
+/// outside this instance.
 pub struct JournalStore {
     pub(crate) file_path: PathBuf,
-    pub(crate) offset_minutes: i32,
+    pub(crate) local_zone: LocalTimeZone,
     clock: Clock,
     pub(crate) data: JournalData,
     pub(crate) load_state: JournalLoadState,
     pub(crate) last_load_issue: Option<String>,
     pub(crate) last_save_error: Option<String>,
     writes_blocked: bool,
+    read_only: bool,
+    disk_state: Option<DiskState>,
+    external_conflict_message: Option<String>,
     pub(crate) migration_failure_message: Option<String>,
 }
 
 impl JournalStore {
-    /// Default store uses the system local UTC offset, matching Swift's
-    /// `Calendar.weeklyPlan()` default timezone behavior.
+    /// Default store uses the operating system's local time zone rules,
+    /// matching Swift's `Calendar.weeklyPlan()` default timezone behavior.
     pub fn new(file_path: impl Into<PathBuf>) -> Self {
-        let offset = chrono::Local::now().offset().local_minus_utc() / 60;
-        Self::with_clock(file_path, offset, Arc::new(Utc::now))
+        Self::with_clock_and_zone(file_path, LocalTimeZone::system(), Arc::new(Utc::now))
     }
 
     pub fn with_offset(file_path: impl Into<PathBuf>, offset_minutes: i32) -> Self {
@@ -81,17 +124,55 @@ impl JournalStore {
     }
 
     pub fn with_clock(file_path: impl Into<PathBuf>, offset_minutes: i32, clock: Clock) -> Self {
+        Self::with_clock_and_zone(file_path, LocalTimeZone::fixed(offset_minutes), clock)
+    }
+
+    pub fn with_zone(file_path: impl Into<PathBuf>, zone: LocalTimeZone) -> Self {
+        Self::with_clock_and_zone(file_path, zone, Arc::new(Utc::now))
+    }
+
+    pub fn with_clock_and_zone(
+        file_path: impl Into<PathBuf>,
+        local_zone: LocalTimeZone,
+        clock: Clock,
+    ) -> Self {
         Self {
             file_path: file_path.into(),
-            offset_minutes,
+            local_zone,
             clock,
             data: JournalData::default(),
             load_state: JournalLoadState::NotLoaded,
             last_load_issue: None,
             last_save_error: None,
             writes_blocked: false,
+            read_only: false,
+            disk_state: None,
+            external_conflict_message: None,
             migration_failure_message: None,
         }
+    }
+
+    /// Read-only preview mode never creates, modifies, locks or backs up any
+    /// file on disk (including corruption backups and migration files).
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn local_zone(&self) -> &LocalTimeZone {
+        &self.local_zone
+    }
+
+    pub fn file_path(&self) -> &Path {
+        &self.file_path
+    }
+
+    pub fn file_exists(&self) -> bool {
+        self.file_path.exists()
     }
 
     pub fn now(&self) -> DateTime<Utc> {
@@ -139,6 +220,14 @@ impl JournalStore {
     }
 
     pub fn write_protection(&self) -> Option<JournalWriteProtection> {
+        if let Some(message) = &self.external_conflict_message {
+            return Some(JournalWriteProtection {
+                kind: WriteProtectionKind::ExternalModification,
+                title: "日志已在外部修改".to_string(),
+                message: message.clone(),
+                can_retry_migration: false,
+            });
+        }
         if let Some(message) = &self.migration_failure_message {
             return Some(JournalWriteProtection {
                 kind: WriteProtectionKind::LegacyMigrationFailed,
@@ -185,14 +274,20 @@ impl JournalStore {
             JournalLoadState::RecoveredFromCorruption {
                 writes_blocked: true,
                 ..
-            } => Some(JournalWriteProtection {
-                kind: WriteProtectionKind::CorruptBackupFailed,
-                title: "日志损坏且备份失败".to_string(),
-                message: self.last_load_issue.clone().unwrap_or_else(|| {
-                    "无法备份损坏的日志文件，已禁止写入以保护原文件。".to_string()
-                }),
-                can_retry_migration: false,
-            }),
+            } => {
+                if self.read_only {
+                    None
+                } else {
+                    Some(JournalWriteProtection {
+                        kind: WriteProtectionKind::CorruptBackupFailed,
+                        title: "日志损坏且备份失败".to_string(),
+                        message: self.last_load_issue.clone().unwrap_or_else(|| {
+                            "无法备份损坏的日志文件，已禁止写入以保护原文件。".to_string()
+                        }),
+                        can_retry_migration: false,
+                    })
+                }
+            }
             _ => {
                 if self.writes_blocked {
                     Some(JournalWriteProtection {
@@ -211,10 +306,16 @@ impl JournalStore {
     }
 
     pub fn is_writable(&self) -> bool {
-        self.write_protection().is_none()
+        !self.read_only
+            && *self.load_state() != JournalLoadState::NotLoaded
+            && !self.writes_blocked
+            && self.write_protection().is_none()
     }
 
     pub fn can_run_legacy_migration(&self) -> bool {
+        if self.read_only {
+            return false;
+        }
         match &self.load_state {
             JournalLoadState::NotLoaded | JournalLoadState::Missing | JournalLoadState::Loaded => {
                 true
@@ -243,19 +344,62 @@ impl JournalStore {
         true
     }
 
+    /// True when `journal.json` no longer matches the bytes observed by the
+    /// latest `load()` or successful save. Used to prevent stale writes.
+    pub fn has_external_change(&self) -> bool {
+        match &self.disk_state {
+            Some(expected) => *expected != disk_state(&self.file_path),
+            None => false,
+        }
+    }
+
+    pub(crate) fn ensure_write_ready(&mut self) -> bool {
+        if self.read_only {
+            self.last_save_error = Some("只读预览模式禁止修改日志文件".to_string());
+            return false;
+        }
+        if self.load_state == JournalLoadState::NotLoaded {
+            self.last_save_error =
+                Some("日志尚未加载，禁止直接修改或覆盖已有日志；请先调用 load()".to_string());
+            return false;
+        }
+        let Some(expected) = self.disk_state.as_ref() else {
+            self.last_save_error = Some("日志尚未加载，禁止写入".to_string());
+            return false;
+        };
+        let current = disk_state(&self.file_path);
+        if *expected == current {
+            true
+        } else {
+            let message =
+                "检测到磁盘上的日志已被外部修改，已禁止使用过期内存状态写入；请重新载入日志"
+                    .to_string();
+            self.external_conflict_message = Some(message.clone());
+            self.last_save_error = Some(message);
+            false
+        }
+    }
+
     pub fn load(&mut self) {
         self.last_load_issue = None;
         self.last_save_error = None;
         self.writes_blocked = false;
+        self.external_conflict_message = None;
         self.migration_failure_message = None;
+        self.disk_state = None;
         self.data = JournalData::default();
         let bytes = match fs::read(&self.file_path) {
-            Ok(bytes) => bytes,
+            Ok(bytes) => {
+                self.disk_state = Some(disk_state_from_bytes(&bytes));
+                bytes
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.disk_state = Some(DiskState::Missing);
                 self.load_state = JournalLoadState::Missing;
                 return;
             }
             Err(_) => {
+                self.disk_state = Some(disk_state(&self.file_path));
                 self.recover_from_corrupt_file("无法读取文件");
                 return;
             }
@@ -350,15 +494,19 @@ impl JournalStore {
 
     /// Creates the initial empty journal only for a genuinely fresh directory.
     pub fn initialize_empty_journal_if_needed(&mut self) -> bool {
-        if self.load_state != JournalLoadState::Missing
+        if self.read_only
+            || self.load_state != JournalLoadState::Missing
             || self.write_protection().is_some()
-            || self.file_path.exists()
         {
+            return false;
+        }
+        if !self.ensure_write_ready() {
             return false;
         }
         match self.persist() {
             Ok(()) => {
                 self.load_state = JournalLoadState::Loaded;
+                self.disk_state = Some(disk_state(&self.file_path));
                 self.last_load_issue = None;
                 self.last_save_error = None;
                 true
@@ -372,6 +520,10 @@ impl JournalStore {
 
     fn recover_from_corrupt_file(&mut self, reason: &str) {
         self.data = JournalData::default();
+        if self.read_only {
+            self.write_protection_after_readonly_corruption(reason);
+            return;
+        }
         let stamp = self.now().timestamp();
         let base = self
             .file_path
@@ -416,6 +568,19 @@ impl JournalStore {
                 ));
             }
         }
+        self.disk_state = Some(disk_state(&self.file_path));
+    }
+
+    fn write_protection_after_readonly_corruption(&mut self, reason: &str) {
+        self.writes_blocked = true;
+        self.load_state = JournalLoadState::RecoveredFromCorruption {
+            backup_file_name: None,
+            writes_blocked: true,
+        };
+        self.last_load_issue = Some(format!(
+            "日志文件损坏（{reason}）；只读预览模式不会创建备份、修改或删除原文件"
+        ));
+        self.disk_state = Some(disk_state(&self.file_path));
     }
 
     fn snapshot(&self) -> StoreSnapshot {
@@ -431,6 +596,9 @@ impl JournalStore {
     }
 
     fn persist(&self) -> Result<(), String> {
+        if self.read_only {
+            return Err("只读预览模式禁止创建或修改日志文件".to_string());
+        }
         let file = JournalFile {
             version: CURRENT_VERSION,
             entries: self.data.entries.clone(),
@@ -461,6 +629,10 @@ impl JournalStore {
     }
 
     fn commit(&mut self, previous: StoreSnapshot, allows_migration_write: bool) -> bool {
+        if !self.ensure_write_ready() {
+            self.restore(previous);
+            return false;
+        }
         if !allows_migration_write {
             if let Some(protection) = self.write_protection() {
                 self.restore(previous);
@@ -477,6 +649,7 @@ impl JournalStore {
                 if allows_migration_write {
                     self.migration_failure_message = None;
                 }
+                self.disk_state = Some(disk_state(&self.file_path));
                 self.last_save_error = None;
                 true
             }
@@ -664,8 +837,8 @@ impl JournalStore {
     pub fn delete_collection(&mut self, id: Uuid) -> bool {
         let before = self.snapshot();
         let now = self.now();
-        let offset = self.offset_minutes;
-        if !self.data.delete_collection(id, now, offset) {
+        let zone = self.local_zone.clone();
+        if !self.data.delete_collection_in_zone(id, now, &zone) {
             return false;
         }
         self.commit(before, false)
@@ -759,7 +932,7 @@ impl JournalStore {
     }
 
     pub fn index_items(&self, query: &str) -> Vec<JournalIndexItem> {
-        self.data.index_items(query, self.offset_minutes)
+        self.data.index_items_in_zone(query, &self.local_zone)
     }
 }
 

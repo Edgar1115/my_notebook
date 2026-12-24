@@ -16,6 +16,7 @@ tauri-build = { version = "=2.8.1", features = [] }
 tauri = { version = "=2.13.1", features = [] }
 serde.workspace = true
 serde_json.workspace = true
+chrono.workspace = true
 desktodo-core = { path = "../../../crates/desktodo-core" }
 desktodo-storage-json = { path = "../../../crates/desktodo-storage-json" }
 desktodo-contracts = { path = "../../../packages/contracts" }
