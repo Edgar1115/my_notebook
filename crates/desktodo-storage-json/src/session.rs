@@ -2,7 +2,8 @@ use crate::{
     migrate_if_needed, Clock, JournalLoadState, JournalMigrationReport, JournalStore,
     WriteProtectionKind,
 };
-use desktodo_core::LocalTimeZone;
+use chrono::{DateTime, Utc};
+use desktodo_core::{JournalData, LocalTimeZone};
 use fs4::{FileExt, TryLockError};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,8 @@ pub enum SessionError {
     ExternalModification(String),
     #[error("{0}")]
     WriteProtected(String),
+    #[error("界面数据已过期（当前修订号 {actual}，提交修订号 {expected}），请重新载入后再操作")]
+    StaleRevision { expected: u64, actual: u64 },
     #[error("文件系统错误：{0}")]
     Io(#[from] std::io::Error),
     #[error("存储错误：{0}")]
@@ -104,6 +107,15 @@ fn try_lock(file: &File, busy_error: SessionError) -> Result<(), SessionError> {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(busy_error),
         Err(TryLockError::Error(error)) => Err(SessionError::Io(error)),
+    }
+}
+
+fn ensure_revision(store: &JournalStore, expected: u64) -> Result<(), SessionError> {
+    let actual = store.revision();
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(SessionError::StaleRevision { expected, actual })
     }
 }
 
@@ -207,23 +219,45 @@ impl JournalSession {
     /// Read-only inspection under the same serialization barrier. If the
     /// disk changed externally or the store was never loaded, reload first so
     /// the snapshot never presents stale memory after a detected external edit.
-    pub fn snapshot<T>(
-        &self,
-        inspect: impl FnOnce(&mut JournalStore) -> T,
-    ) -> Result<T, SessionError> {
+    /// The callback receives an immutable store reference and cannot mutate
+    /// journal data.
+    pub fn snapshot<T>(&self, inspect: impl FnOnce(&JournalStore) -> T) -> Result<T, SessionError> {
         let mut store = self.lock_store();
         let _guard = self.acquire_operation_lock()?;
         if *store.load_state() == JournalLoadState::NotLoaded || store.has_external_change() {
             store.load();
         }
-        Ok(inspect(&mut store))
+        Ok(inspect(&store))
     }
 
-    /// Serialized write transaction. The store must have been loaded first;
-    /// external disk changes and compatibility write protection are rejected
-    /// before the closure can modify anything.
+    fn prepare_write(
+        &self,
+        store: &mut JournalStore,
+        expected_revision: u64,
+    ) -> Result<(), SessionError> {
+        if *store.load_state() == JournalLoadState::NotLoaded {
+            return Err(SessionError::NotLoaded);
+        }
+        if !store.ensure_write_ready() {
+            return Err(session_write_error(store));
+        }
+        ensure_revision(store, expected_revision)?;
+        if let Some(protection) = store.write_protection() {
+            return Err(SessionError::WriteProtected(format!(
+                "{}：{}",
+                protection.title, protection.message
+            )));
+        }
+        Ok(())
+    }
+
+    /// Single-write boundary: the closure must attempt exactly one atomic
+    /// store mutation (one `JournalStore::*` mutation call). Each successful
+    /// call commits once and increments the data revision once. Multi-step
+    /// changes must use `batch` instead so they commit together or roll back.
     pub fn write<T>(
         &self,
+        expected_revision: u64,
         operation: impl FnOnce(&mut JournalStore) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
         if self.read_only {
@@ -231,19 +265,43 @@ impl JournalSession {
         }
         let mut store = self.lock_store();
         let _guard = self.acquire_operation_lock()?;
-        if *store.load_state() == JournalLoadState::NotLoaded {
-            return Err(SessionError::NotLoaded);
+        self.prepare_write(&mut store, expected_revision)?;
+        operation(&mut store)
+    }
+
+    /// Batch transaction boundary: the closure edits a working copy of
+    /// `JournalData` using core business rules and returns an error to abort.
+    /// On success the store performs one atomic commit (one revision bump);
+    /// on closure error, protection failure, external change or save failure
+    /// every in-memory change is rolled back and the revision is unchanged.
+    pub fn batch<T>(
+        &self,
+        expected_revision: u64,
+        operation: impl FnOnce(&mut JournalData, DateTime<Utc>) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        if self.read_only {
+            return Err(SessionError::ReadOnly);
         }
-        if !store.ensure_write_ready() {
+        let mut store = self.lock_store();
+        let _guard = self.acquire_operation_lock()?;
+        self.prepare_write(&mut store, expected_revision)?;
+        let before = store.snapshot();
+        let before_data = store.data.clone();
+        let now = store.now();
+        let result = match operation(&mut store.data, now) {
+            Ok(result) => result,
+            Err(error) => {
+                store.restore(before);
+                return Err(error);
+            }
+        };
+        if store.data == before_data {
+            return Ok(result);
+        }
+        if !store.commit(before, false) {
             return Err(session_write_error(&store));
         }
-        if let Some(protection) = store.write_protection() {
-            return Err(SessionError::WriteProtected(format!(
-                "{}：{}",
-                protection.title, protection.message
-            )));
-        }
-        operation(&mut store)
+        Ok(result)
     }
 
     /// Serialized legacy migration transaction. Read-only preview never runs

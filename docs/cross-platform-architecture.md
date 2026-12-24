@@ -74,9 +74,10 @@
 - **唯一 Store 与会话串行化**：`JournalSession` 持有唯一 `JournalStore`（`Mutex` 串行化所有 `load`/`snapshot`/`write`/`migrate`）；Tauri `AppState` 由 managed state 统一持有 `Arc<JournalSession>`，不允许界面各自创建 Store 或直接读写 `journal.json`。
 - **进程间锁与单实例**：可写会话在数据目录打开并在生命周期内持有 `instance.lock` 独占锁（第二个可写会话返回 `InstanceAlreadyRunning`）；每次操作另取 `journal.lock` 独占锁（竞争返回 `OperationLocked`）后围绕磁盘加载/保存/迁移执行。锁通过 `fs4` 跨 macOS/Windows/Linux；只读预览不创建、不持有任何锁文件。
 - **NotLoaded 写保护**：`JournalStore` 在 `NotLoaded` 状态拒绝所有业务修改、空日志初始化和直接持久化，内存修改在提交失败时回滚；已有 `journal.json` 字节保持不变。
-- **外部修改检测**：每次成功 `load`/保存记录磁盘字节指纹（长度 + FNV-1a 内容哈希，含 Missing/Unreadable 状态）；后续写入前比较当前磁盘，若不同则设置 `WriteProtectionKind::ExternalModification` 并拒绝过期内存提交，保留磁盘新字节；读取快照或迁移前若发现外部变化/未加载则先重新载入，禁止把旧内存状态写回。
+- **外部修改检测**：每次成功 `load`/保存记录磁盘字节指纹（长度 + FNV-1a 内容哈希，含 Missing/Unreadable 状态）；后续写入前比较当前磁盘，若不同则设置 `WriteProtectionKind::ExternalModification` 并拒绝过期内存提交，保留磁盘新字节；保存成功后的指纹直接取本次实际写入字节，并在 `NamedTempFile::persist` 原子替换前再次核对磁盘（失败保持外部字节并清理临时文件）；损坏日志恢复前再次核对并备份先前观察到的原始字节，外部已变化则拒绝写入/备份；只读损坏保留观察指纹且不写盘；读取快照或迁移前若发现外部变化/未加载则先重新载入，禁止把旧内存状态写回。
+- **修订号与事务边界**：`JournalStore::revision` 在每次加载/重载和成功提交时递增；会话快照暴露修订号，编辑命令必须携带预期修订号，过期返回 `StaleRevision` 且不执行修改。`JournalSession::write(expected_revision, ...)` 对应单次写入；`JournalSession::batch(expected_revision, ...)` 在锁内对工作副本执行多项核心业务规则，仅一次原子提交、一次修订号递增，闭包错误/写保护/外部修改/保存失败均整体回滚数据与修订号。
 - **只读预览隔离**：`DataMode::ReadOnlyPreview` / `JournalStore::with_read_only(true)` 不创建目录/锁/临时文件/备份，不写入、不清空、不删除、不迁移；损坏日志只报告读取提示，不复制损坏备份。
-- **数据模式隔离**：Tauri `DataPlan` 分离 `production`（Tauri 专属应用数据目录、不播种样例）、`demo`（同级 `-demo` 目录、仅首次播种示例）、`test`（必须显式 `DESKTODO_TAURI_DATA_DIR`、不播种）、`readonly`（显式目录只读预览、不创建目录/文件）；正式与 Demo 模式拒绝数据目录重定向，任何模式不读写 Swift `DeskTodo` 目录。
+- **数据模式隔离**：Tauri `DataPlan` 分离 `production`（Tauri 专属应用数据目录、不播种样例）、`demo`（同级 `-demo` 目录、仅首次播种示例）、`test`（必须显式 `DESKTODO_TAURI_DATA_DIR`、不播种，并拒绝指向 Swift `DeskTodo`/`DeskTodo-Demo` 或 Tauri `production`/`demo` 目录及其子目录，经词法归一化、现有祖先 `canonicalize` 与 Windows 大小写规则比较）、`readonly`（显式目录只读预览、不创建目录/文件）；正式与 Demo 模式拒绝数据目录重定向，Demo 样例在可写会话取得实例锁后播种，任何模式不读写 Swift `DeskTodo` 目录。
 - **契约与时区**：`JournalDataMode`、`readOnly`、`dataMode` 与 `WriteProtectionKind::externalModification` 同步生成 TypeScript 并以 fixture 表面测试约束；`LocalTimeZone` 支持固定偏移、IANA 命名时区与系统时区，旧版待办迁移、合集删除迁移日期、索引回退月份与时间戳月判断按真实 DST 规则换算，Swift 与 Rust 共用午夜/跨日/DST 测试场景。
 - **命令边界**：阶段 2.0 仍只注册只读 `get_journal_snapshot`，不注册任何正式数据修改命令；写入安全回归测试通过并确认后才进入界面编辑与命令注册。
 
@@ -280,8 +281,8 @@ swift test
   - 更细的往返、部分迁移重试、首次迁移失败锁、磁盘恢复重载、月度反思冲突合并与幂等测试同时存在于 Swift 与 Rust 各自测试中，读取同一组 fixture。
 - 契约：`desktodo-contracts` 的 4 项 Rust 测试校验提交的 `packages/contracts/src/index.ts` 与 Rust DTO 生成的 TypeScript 一致，验证 `JournalSnapshot` camelCase、`readOnly`/`dataMode`、`JournalDataMode`、`externalModification`、全部枚举与共享 fixture 字段表面。
 - 前端：4 项 Vitest 测试用完整快照、未知枚举写保护、只读预览外部修改写保护与桥接拒绝路径验证只读展示、无写入按钮与错误状态；`bridge/journal.ts` 只调用只读 `get_journal_snapshot`，React 不含业务规则分支副本。
-- 阶段 2.0 数据安全回归（Rust）：`safety_regressions` 9 项（NotLoaded 拒绝修改、只读有效/损坏/缺失/迁移不写入备份、外部修改/创建/删除拒绝过期覆盖、迁移前外部变化拒绝且不备份、时区迁移/索引/合集日期），`session_safety` 9 项（单实例锁、只读会话不创建/不持锁、显式加载与外部冲突拒绝、操作锁竞争、多线程并发写无丢失、并发迁移只执行一次、迁移重载外部日志、写保护拒绝），`timezone_compat` 5 项（命名时区 DST 偏移、午夜/跨日、系统时区、旧版待办与月份、合集索引/删除）；`desktop` 数据路径模式 5 项（正式不播种、Demo 独立播种一次、test 显式目录不播种、readonly 不创建/修改、环境映射拒绝混用）。
-- 当前本地会话可直接执行的验证（仅 macOS）：`swift build`、`swift test`（49 项）、`--self-test`（351 项）、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets`（50 项）、`pnpm --filter desktop-sticky-note test`（4 项）、前端生产构建、Tauri debug 非打包构建与独立临时目录 `DESKTODO_TAURI_MODE=readonly` 启动冒烟（进程存活、`journal.json` SHA-256 不变、目录无锁/备份）；Windows/Linux 及三平台完整结果以 GitHub Actions 对 `codex/cross-platform-ui` 当前提交的实际运行记录为准，不在本地预先标记通过。
+- 阶段 2.0 数据安全回归（Rust）：`safety_regressions` 9 项（NotLoaded 拒绝修改、只读有效/损坏/缺失/迁移不写入备份、外部修改/创建/删除拒绝过期覆盖、迁移前外部变化拒绝且不备份、时区迁移/索引/合集日期），`session_safety` 11 项（单实例锁、只读会话不创建/不持锁、显式加载与外部冲突拒绝、操作锁竞争、多线程并发写无丢失、并发迁移只执行一次、迁移重载外部日志、写保护拒绝、修订号拒绝过期提交/加载提交递增、批量事务一次提交与整体回滚），存储写入基础收尾单元测试 3 项（保存指纹来自写入字节与替换前二次核对、损坏恢复前外部修改阻止备份、只读损坏保留观察指纹），`timezone_compat` 5 项；`desktop` 数据路径模式 6 项（正式不播种、Demo 锁后独立播种一次且二次实例被拒、test 显式目录不播种且拒绝 Swift/Tauri 目录、readonly 不创建/修改、环境映射拒绝混用）。
+- 当前本地会话可直接执行的验证（仅 macOS）：`swift build`、`swift test`（49 项）、`--self-test`（351 项）、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets`（56 项）、`pnpm --filter desktop-sticky-note test`（4 项）、前端生产构建、Tauri debug 非打包构建与独立临时目录 `DESKTODO_TAURI_MODE=readonly` 启动冒烟（进程存活、`journal.json` SHA-256 不变、目录无锁/备份）；Windows/Linux 及三平台完整结果以 GitHub Actions 对 `codex/cross-platform-ui` 当前提交的实际运行记录为准，不在本地预先标记通过。
 
 ### 6.3 界面验收清单
 

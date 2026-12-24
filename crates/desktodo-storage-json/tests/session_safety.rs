@@ -31,6 +31,10 @@ fn open_session(path: &Path, read_only: bool) -> Result<JournalSession, SessionE
     JournalSession::open(path, new_york(), Arc::new(fixed_time) as Clock, read_only)
 }
 
+fn revision_of(session: &JournalSession) -> u64 {
+    session.snapshot(|store| store.revision()).unwrap()
+}
+
 fn directory_names(directory: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(directory)
         .unwrap()
@@ -79,7 +83,7 @@ fn single_instance_lock_blocks_second_writable_session_until_release() {
     let preview_entries = preview.snapshot(|store| store.entries().len()).unwrap();
     assert_eq!(preview_entries, 7);
     assert!(matches!(
-        preview.write(|_| Ok::<(), SessionError>(())),
+        preview.write(0, |_| Ok::<(), SessionError>(())),
         Err(SessionError::ReadOnly)
     ));
     assert!(matches!(preview.migrate(), Err(SessionError::ReadOnly)));
@@ -121,7 +125,7 @@ fn read_only_session_creates_no_files_or_directories_for_valid_corrupt_or_missin
     assert_eq!(summary.0, JournalLoadState::Loaded);
     assert_eq!(summary.1, 7);
     assert!(matches!(
-        preview.write(|_| Ok::<(), SessionError>(())),
+        preview.write(0, |_| Ok::<(), SessionError>(())),
         Err(SessionError::ReadOnly)
     ));
     assert_eq!(fs::read(&journal_path).unwrap(), original);
@@ -163,7 +167,7 @@ fn read_only_session_creates_no_files_or_directories_for_valid_corrupt_or_missin
     assert!(!missing_path.exists());
     assert!(!missing_path.parent().unwrap().exists());
     assert!(matches!(
-        missing_preview.write(|_| Ok::<(), SessionError>(())),
+        missing_preview.write(0, |_| Ok::<(), SessionError>(())),
         Err(SessionError::ReadOnly)
     ));
     assert!(matches!(
@@ -199,7 +203,7 @@ fn writable_session_requires_explicit_load_and_rejects_stale_external_writes() {
 
     let session = open_session(&journal_path, false).unwrap();
     let called = AtomicBool::new(false);
-    let result = session.write(|store| {
+    let result = session.write(0, |store| {
         called.store(true, Ordering::SeqCst);
         store
             .add_collection("未加载写入", None)
@@ -221,22 +225,25 @@ fn writable_session_requires_explicit_load_and_rejects_stale_external_writes() {
         })
         .unwrap();
     assert_eq!(summary, (JournalLoadState::Loaded, 7, 1));
+    let loaded_revision = revision_of(&session);
 
     session
-        .write(|store| {
+        .write(loaded_revision, |store| {
             store
                 .add_collection("本地合集", None)
                 .map(|_| ())
                 .ok_or(SessionError::Storage("写入失败".to_string()))
         })
         .unwrap();
+    let after_write_revision = revision_of(&session);
+    assert!(after_write_revision > loaded_revision);
     let local_bytes = fs::read(&journal_path).unwrap();
     assert_ne!(local_bytes, original);
 
     // Another writer replaces the journal behind this session's back.
     fs::write(&journal_path, &original).unwrap();
     let called = AtomicBool::new(false);
-    let conflict = session.write(|_| {
+    let conflict = session.write(after_write_revision, |_| {
         called.store(true, Ordering::SeqCst);
         Ok::<(), SessionError>(())
     });
@@ -259,8 +266,10 @@ fn writable_session_requires_explicit_load_and_rejects_stale_external_writes() {
         })
         .unwrap();
     assert_eq!(summary, (JournalLoadState::Loaded, 7, 1));
+    let refreshed_revision = revision_of(&session);
+    assert!(refreshed_revision > after_write_revision);
 
-    let refreshed = session.write(|store| {
+    let refreshed = session.write(refreshed_revision, |store| {
         store
             .add_collection("重新加载后合集", None)
             .map(|_| ())
@@ -283,6 +292,7 @@ fn operation_lock_contention_blocks_load_snapshot_write_and_migration() {
     fs::write(&journal_path, &original).unwrap();
     let session = open_session(&journal_path, false).unwrap();
     session.load().unwrap();
+    let revision = revision_of(&session);
 
     let lock_file = OpenOptions::new()
         .read(true)
@@ -297,7 +307,7 @@ fn operation_lock_contention_blocks_load_snapshot_write_and_migration() {
     ));
     assert!(matches!(session.load(), Err(SessionError::OperationLocked)));
     let called = AtomicBool::new(false);
-    let blocked_write = session.write(|_| {
+    let blocked_write = session.write(revision, |_| {
         called.store(true, Ordering::SeqCst);
         Ok::<(), SessionError>(())
     });
@@ -313,7 +323,7 @@ fn operation_lock_contention_blocks_load_snapshot_write_and_migration() {
     drop(lock_file);
     assert_eq!(session.snapshot(|store| store.entries().len()).unwrap(), 7);
     session
-        .write(|store| {
+        .write(revision, |store| {
             store
                 .add_collection("解锁后写入", None)
                 .map(|_| ())
@@ -342,12 +352,19 @@ fn concurrent_writes_are_serialized_without_lost_updates() {
             barrier.wait();
             for index in 0..per_worker {
                 let name = format!("并发合集-{worker}-{index}");
-                session.write(|store| {
-                    store
-                        .add_collection(&name, None)
-                        .map(|_| ())
-                        .ok_or(SessionError::Storage("并发写入失败".to_string()))
-                })?;
+                loop {
+                    let revision = session.snapshot(|store| store.revision())?;
+                    match session.write(revision, |store| {
+                        store
+                            .add_collection(&name, None)
+                            .map(|_| ())
+                            .ok_or(SessionError::Storage("并发写入失败".to_string()))
+                    }) {
+                        Ok(()) => break,
+                        Err(SessionError::StaleRevision { .. }) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
             }
             Ok(per_worker)
         }));
@@ -476,9 +493,10 @@ fn write_protected_loaded_journal_rejects_session_writes() {
     fs::write(&journal_path, &original).unwrap();
     let session = open_session(&journal_path, false).unwrap();
     session.load().unwrap();
+    let revision = revision_of(&session);
 
     let called = AtomicBool::new(false);
-    let result = session.write(|_| {
+    let result = session.write(revision, |_| {
         called.store(true, Ordering::SeqCst);
         Ok::<(), SessionError>(())
     });
@@ -494,4 +512,128 @@ fn write_protected_loaded_journal_rejects_session_writes() {
         })
         .unwrap();
     assert_eq!(state, (JournalLoadState::UnsupportedVersion(99), true));
+}
+
+#[test]
+fn revisions_reject_stale_submissions_and_advance_on_load_and_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal_path = directory.path().join("journal.json");
+    let session = open_session(&journal_path, false).unwrap();
+    session.load().unwrap();
+    let first_revision = revision_of(&session);
+    assert!(first_revision >= 1);
+
+    session
+        .write(first_revision, |store| {
+            store
+                .add_collection("修订号合集", None)
+                .map(|_| ())
+                .ok_or(SessionError::Storage("写入失败".to_string()))
+        })
+        .unwrap();
+    let second_revision = revision_of(&session);
+    assert_eq!(second_revision, first_revision + 1);
+    let saved_after_commit = fs::read(&journal_path).unwrap();
+
+    let called = AtomicBool::new(false);
+    let stale = session.write(first_revision, |_| {
+        called.store(true, Ordering::SeqCst);
+        Ok::<(), SessionError>(())
+    });
+    assert!(matches!(
+        stale,
+        Err(SessionError::StaleRevision {
+            expected,
+            actual
+        }) if expected == first_revision && actual == second_revision
+    ));
+    assert!(!called.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&journal_path).unwrap(), saved_after_commit);
+    assert_eq!(
+        session.snapshot(|store| store.collections().len()).unwrap(),
+        1
+    );
+
+    session.load().unwrap();
+    let reloaded_revision = revision_of(&session);
+    assert!(reloaded_revision > second_revision);
+    assert!(matches!(
+        session.write(second_revision, |_| Ok::<(), SessionError>(())),
+        Err(SessionError::StaleRevision { .. })
+    ));
+}
+
+#[test]
+fn batch_commits_multiple_changes_once_and_rolls_back_whole_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal_path = directory.path().join("journal.json");
+    let session = open_session(&journal_path, false).unwrap();
+    session.load().unwrap();
+    let initial_revision = revision_of(&session);
+    let date = LocalDate::new(2026, 12, 23);
+
+    let (collection, entry) = session
+        .batch(initial_revision, |data, now| {
+            let collection = data
+                .add_collection("批量合集", None, now)
+                .ok_or_else(|| SessionError::Storage("合集创建失败".to_string()))?;
+            let entry = data
+                .add_entry(
+                    JournalEntryKind::Task,
+                    "批量任务",
+                    JournalEntryLocation::Daily { date },
+                    &[collection.id],
+                    None,
+                    now,
+                )
+                .ok_or_else(|| SessionError::Storage("条目创建失败".to_string()))?;
+            Ok((collection, entry))
+        })
+        .unwrap();
+    let after_commit_revision = revision_of(&session);
+    assert_eq!(
+        after_commit_revision,
+        initial_revision + 1,
+        "batch must perform one commit and one revision bump"
+    );
+    let snapshot = session
+        .snapshot(|store| (store.collections().to_vec(), store.entries().to_vec()))
+        .unwrap();
+    assert_eq!(snapshot.0.len(), 1);
+    assert_eq!(snapshot.0[0].id, collection.id);
+    assert_eq!(snapshot.1.len(), 1);
+    assert_eq!(snapshot.1[0].id, entry.id);
+    assert_eq!(snapshot.1[0].collection_ids, vec![collection.id]);
+    let saved = fs::read(&journal_path).unwrap();
+    let parsed: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(parsed["collections"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
+
+    let aborted = session.batch(after_commit_revision, |data, now| {
+        data.add_collection("应整体回滚", None, now)
+            .ok_or_else(|| SessionError::Storage("合集创建失败".to_string()))?;
+        Err::<(), SessionError>(SessionError::Storage("批量中止".to_string()))
+    });
+    assert!(matches!(aborted, Err(SessionError::Storage(_))));
+    assert_eq!(revision_of(&session), after_commit_revision);
+    assert_eq!(fs::read(&journal_path).unwrap(), saved);
+    let snapshot = session
+        .snapshot(|store| (store.collections().to_vec(), store.entries().to_vec()))
+        .unwrap();
+    assert_eq!(snapshot.0.len(), 1);
+    assert_eq!(snapshot.1.len(), 1);
+
+    let called = AtomicBool::new(false);
+    let stale = session.batch(after_commit_revision + 1, |_, _| {
+        called.store(true, Ordering::SeqCst);
+        Ok::<(), SessionError>(())
+    });
+    assert!(matches!(stale, Err(SessionError::StaleRevision { .. })));
+    assert!(!called.load(Ordering::SeqCst));
+
+    session
+        .batch(after_commit_revision, |_, _| Ok::<(), SessionError>(()))
+        .unwrap();
+    assert_eq!(revision_of(&session), after_commit_revision);
+    assert_eq!(fs::read(&journal_path).unwrap(), saved);
 }

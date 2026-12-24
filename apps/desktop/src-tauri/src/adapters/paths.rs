@@ -1,8 +1,8 @@
 use desktodo_storage_json::DataMode;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The Tauri app always owns its data directories and never resolves or
 /// writes the Swift app's `~/Library/Application Support/DeskTodo` directory.
@@ -18,6 +18,125 @@ pub struct DataPlan {
     pub read_only: bool,
     pub seed_sample: bool,
     pub use_instance_lock: bool,
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Resolves the longest existing ancestor (following symlinks) so a test
+/// directory cannot alias a protected data directory through `..` or a link.
+fn normalize_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let lexical = lexical_normalize(&absolute);
+    let mut ancestor = lexical.as_path();
+    let mut suffix: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(mut resolved) = fs::canonicalize(ancestor) {
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (ancestor.file_name(), ancestor.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name.to_os_string());
+                ancestor = parent;
+            }
+            _ => return lexical,
+        }
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    let normalized = normalize_path(path);
+    let text = normalized.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    }
+}
+
+fn is_same_or_inside(candidate: &str, protected: &str) -> bool {
+    candidate == protected
+        || candidate
+            .strip_prefix(protected)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Swift's user data directories are never valid test targets. The paths are
+/// constructed from the platform's standard data location without reading or
+/// creating any real Swift journal data.
+fn swift_data_directories() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(home) = &home {
+        roots.push(home.join("Library/Application Support"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            roots.push(PathBuf::from(appdata));
+        }
+        if let Some(home) = &home {
+            roots.push(home.join("AppData/Roaming"));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            roots.push(PathBuf::from(xdg));
+        }
+        if let Some(home) = &home {
+            roots.push(home.join(".local/share"));
+        }
+    }
+    let mut directories = Vec::new();
+    for root in roots {
+        directories.push(root.join("DeskTodo"));
+        directories.push(root.join("DeskTodo-Demo"));
+    }
+    directories
+}
+
+fn protected_test_directories(app_data_dir: &Path) -> Vec<PathBuf> {
+    let mut protected = vec![app_data_dir.to_path_buf(), demo_directory(app_data_dir)];
+    protected.extend(swift_data_directories());
+    protected
+}
+
+fn ensure_safe_test_directory(directory: &Path, app_data_dir: &Path) -> Result<(), String> {
+    let candidate = path_key(directory);
+    for protected in protected_test_directories(app_data_dir) {
+        let protected_key = path_key(&protected);
+        if is_same_or_inside(&candidate, &protected_key) {
+            return Err(format!(
+                "test 模式数据目录不得指向 Swift 或 Tauri 数据目录：{}",
+                directory.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn demo_directory(app_data_dir: &Path) -> PathBuf {
@@ -84,6 +203,7 @@ impl DataPlan {
                 let directory = explicit_dir.ok_or_else(|| {
                     "test 模式需要设置 DESKTODO_TAURI_DATA_DIR 指向独立测试目录".to_string()
                 })?;
+                ensure_safe_test_directory(&directory, &app_data_dir)?;
                 Ok(Self::for_directory(mode, directory, false, true))
             }
             DataMode::ReadOnlyPreview => {
@@ -117,18 +237,24 @@ impl DataPlan {
         Self::resolve_from_values(app_data_dir, mode_value.as_deref(), explicit_dir)
     }
 
-    /// Prepare writable data directories. Production never imports sample
-    /// fixtures; only Demo seeds the sample journal once. Read-only preview
+    /// Prepare writable data directories without importing any sample data.
+    /// Demo sample seeding is separate and must run only after the writable
+    /// `JournalSession` has acquired its instance lock. Read-only preview
     /// never creates directories, files, locks or backups.
     pub fn prepare(&self) -> Result<(), String> {
         if self.read_only {
             return Ok(());
         }
         fs::create_dir_all(&self.directory).map_err(|error| error.to_string())?;
-        if self.seed_sample && !self.journal_path.exists() {
-            fs::write(&self.journal_path, SAMPLE_JOURNAL).map_err(|error| error.to_string())?;
-        }
         Ok(())
+    }
+
+    /// Seeds the demo journal once the session holds its instance lock.
+    pub fn seed_sample_if_needed(&self) -> Result<(), String> {
+        if self.read_only || !self.seed_sample || self.journal_path.exists() {
+            return Ok(());
+        }
+        fs::write(&self.journal_path, SAMPLE_JOURNAL).map_err(|error| error.to_string())
     }
 }
 
@@ -186,19 +312,50 @@ mod tests {
         assert!(!demo.read_only);
         assert!(demo.use_instance_lock);
         demo.prepare().unwrap();
+        assert!(
+            !demo.journal_path.exists(),
+            "prepare must not seed before the instance lock is held"
+        );
+        let session = desktodo_storage_json::JournalSession::open(
+            &demo.journal_path,
+            desktodo_core::LocalTimeZone::system(),
+            std::sync::Arc::new(chrono::Utc::now),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            desktodo_storage_json::JournalSession::open(
+                &demo.journal_path,
+                desktodo_core::LocalTimeZone::system(),
+                std::sync::Arc::new(chrono::Utc::now),
+                false,
+            ),
+            Err(desktodo_storage_json::SessionError::InstanceAlreadyRunning)
+        ));
+        demo.seed_sample_if_needed().unwrap();
         assert_eq!(
             fs::read_to_string(&demo.journal_path).unwrap(),
             SAMPLE_JOURNAL
         );
         assert!(!production.journal_path.exists());
+        drop(session);
 
         fs::write(&demo.journal_path, "{\"custom\":true}").unwrap();
+        let session = desktodo_storage_json::JournalSession::open(
+            &demo.journal_path,
+            desktodo_core::LocalTimeZone::system(),
+            std::sync::Arc::new(chrono::Utc::now),
+            false,
+        )
+        .unwrap();
         demo.prepare().unwrap();
+        demo.seed_sample_if_needed().unwrap();
         assert_eq!(
             fs::read_to_string(&demo.journal_path).unwrap(),
             "{\"custom\":true}"
         );
         assert!(!production.journal_path.exists());
+        drop(session);
         fs::remove_dir_all(root).ok();
     }
 
@@ -304,5 +461,43 @@ mod tests {
         assert!(DataPlan::resolve_from_values(app_dir.clone(), Some("test"), None).is_err());
         assert!(DataPlan::resolve_from_values(app_dir.clone(), Some("readonly"), None).is_err());
         assert!(DataPlan::resolve_from_values(app_dir, Some("unknown-mode"), None).is_err());
+    }
+
+    #[test]
+    fn test_mode_rejects_swift_and_tauri_data_directories() {
+        let root = temp_root("protected-test");
+        let app_dir = root.join("com.desktodo.tauri");
+        let demo_dir = demo_directory(&app_dir);
+        let swift_dirs = swift_data_directories();
+
+        for blocked in [
+            app_dir.clone(),
+            app_dir.join("nested"),
+            demo_dir.clone(),
+            demo_dir.join("nested"),
+        ] {
+            let result = DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(blocked.clone()));
+            assert!(result.is_err(), "test mode must reject {blocked:?}");
+        }
+        for swift_dir in &swift_dirs {
+            for blocked in [swift_dir.clone(), swift_dir.join("nested")] {
+                let result = DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(blocked));
+                assert!(
+                    result.is_err(),
+                    "test mode must reject Swift path {swift_dir:?}"
+                );
+            }
+        }
+        let via_parent = root
+            .join("looks-safe")
+            .join("..")
+            .join("com.desktodo.tauri");
+        assert!(
+            DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(via_parent)).is_err(),
+            "lexical parent traversal must not bypass protection"
+        );
+        let sibling = root.join("custom-test");
+        assert!(DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(sibling)).is_ok());
+        fs::remove_dir_all(root).ok();
     }
 }

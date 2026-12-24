@@ -88,6 +88,24 @@ fn disk_state_from_bytes(bytes: &[u8]) -> DiskState {
     }
 }
 
+const EXTERNAL_CHANGE_MESSAGE: &str =
+    "检测到磁盘上的日志已被外部修改，已禁止使用过期内存状态写入；请重新载入日志";
+
+#[derive(Debug)]
+enum PersistError {
+    ExternalChange,
+    Io(String),
+}
+
+impl PersistError {
+    fn message(&self) -> String {
+        match self {
+            Self::ExternalChange => EXTERNAL_CHANGE_MESSAGE.to_string(),
+            Self::Io(error) => error.clone(),
+        }
+    }
+}
+
 struct StoreSnapshot {
     data: JournalData,
     migration_failure_message: Option<String>,
@@ -109,6 +127,7 @@ pub struct JournalStore {
     read_only: bool,
     disk_state: Option<DiskState>,
     external_conflict_message: Option<String>,
+    revision: u64,
     pub(crate) migration_failure_message: Option<String>,
 }
 
@@ -148,6 +167,7 @@ impl JournalStore {
             read_only: false,
             disk_state: None,
             external_conflict_message: None,
+            revision: 0,
             migration_failure_message: None,
         }
     }
@@ -177,6 +197,18 @@ impl JournalStore {
 
     pub fn now(&self) -> DateTime<Utc> {
         (self.clock)()
+    }
+
+    /// Current local calendar date using the store's configured time zone.
+    pub fn today(&self) -> LocalDate {
+        self.local_zone.local_date(&self.now())
+    }
+
+    /// In-process data revision. Incremented on every load/reload and every
+    /// successful commit; mutation commands compare expected revisions so a
+    /// stale UI snapshot cannot overwrite newer journal state.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn data(&self) -> &JournalData {
@@ -371,9 +403,7 @@ impl JournalStore {
         if *expected == current {
             true
         } else {
-            let message =
-                "检测到磁盘上的日志已被外部修改，已禁止使用过期内存状态写入；请重新载入日志"
-                    .to_string();
+            let message = EXTERNAL_CHANGE_MESSAGE.to_string();
             self.external_conflict_message = Some(message.clone());
             self.last_save_error = Some(message);
             false
@@ -381,6 +411,7 @@ impl JournalStore {
     }
 
     pub fn load(&mut self) {
+        self.revision = self.revision.saturating_add(1);
         self.last_load_issue = None;
         self.last_save_error = None;
         self.writes_blocked = false;
@@ -400,14 +431,14 @@ impl JournalStore {
             }
             Err(_) => {
                 self.disk_state = Some(disk_state(&self.file_path));
-                self.recover_from_corrupt_file("无法读取文件");
+                self.recover_from_corrupt_file("无法读取文件", None);
                 return;
             }
         };
         let root: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
             Err(_) => {
-                self.recover_from_corrupt_file("格式错误");
+                self.recover_from_corrupt_file("格式错误", Some(&bytes));
                 return;
             }
         };
@@ -503,25 +534,56 @@ impl JournalStore {
         if !self.ensure_write_ready() {
             return false;
         }
-        match self.persist() {
-            Ok(()) => {
+        let Some(expected) = self.disk_state.clone() else {
+            return false;
+        };
+        match self.persist(&expected) {
+            Ok(state) => {
                 self.load_state = JournalLoadState::Loaded;
-                self.disk_state = Some(disk_state(&self.file_path));
+                self.disk_state = Some(state);
+                self.revision = self.revision.saturating_add(1);
                 self.last_load_issue = None;
                 self.last_save_error = None;
                 true
             }
+            Err(PersistError::ExternalChange) => {
+                let message = EXTERNAL_CHANGE_MESSAGE.to_string();
+                self.external_conflict_message = Some(message.clone());
+                self.last_save_error = Some(message);
+                false
+            }
             Err(error) => {
-                self.last_save_error = Some(format!("初始化日志失败：{error}"));
+                self.last_save_error = Some(format!("初始化日志失败：{}", error.message()));
                 false
             }
         }
     }
 
-    fn recover_from_corrupt_file(&mut self, reason: &str) {
+    fn recover_from_corrupt_file(&mut self, reason: &str, observed: Option<&[u8]>) {
         self.data = JournalData::default();
+        let expected_state = observed
+            .map(disk_state_from_bytes)
+            .or_else(|| self.disk_state.clone())
+            .unwrap_or(DiskState::Unreadable);
+        self.disk_state = Some(expected_state.clone());
         if self.read_only {
-            self.write_protection_after_readonly_corruption(reason);
+            self.write_protection_after_readonly_corruption(reason, expected_state);
+            return;
+        }
+        if disk_state(&self.file_path) != expected_state {
+            self.writes_blocked = true;
+            self.load_state = JournalLoadState::RecoveredFromCorruption {
+                backup_file_name: None,
+                writes_blocked: true,
+            };
+            self.external_conflict_message = Some(
+                "检测到损坏的日志在恢复前被外部修改，已禁止写入或创建备份；请重新载入日志"
+                    .to_string(),
+            );
+            self.last_save_error = self.external_conflict_message.clone();
+            self.last_load_issue = Some(format!(
+                "日志文件损坏（{reason}），且恢复前检测到外部修改，未创建备份或改写原文件"
+            ));
             return;
         }
         let stamp = self.now().timestamp();
@@ -542,8 +604,14 @@ impl JournalStore {
             backup = directory.join(format!("{base}.corrupt-{stamp}-{suffix}.{ext}"));
             suffix += 1;
         }
-        match fs::copy(&self.file_path, &backup) {
-            Ok(_) => {
+        let backup_state = match observed {
+            Some(bytes) => fs::write(&backup, bytes).map(|_| expected_state.clone()),
+            None => fs::copy(&self.file_path, &backup)
+                .and_then(|_| fs::read(&backup))
+                .map(|copied| disk_state_from_bytes(&copied)),
+        };
+        match backup_state {
+            Ok(state) => {
                 let name = backup
                     .file_name()
                     .and_then(|value| value.to_str())
@@ -556,6 +624,7 @@ impl JournalStore {
                 self.last_load_issue = Some(format!(
                     "日志文件损坏（{reason}），已备份为 {name} 并重新开始"
                 ));
+                self.disk_state = Some(state);
             }
             Err(_) => {
                 self.writes_blocked = true;
@@ -568,10 +637,13 @@ impl JournalStore {
                 ));
             }
         }
-        self.disk_state = Some(disk_state(&self.file_path));
     }
 
-    fn write_protection_after_readonly_corruption(&mut self, reason: &str) {
+    fn write_protection_after_readonly_corruption(
+        &mut self,
+        reason: &str,
+        observed_state: DiskState,
+    ) {
         self.writes_blocked = true;
         self.load_state = JournalLoadState::RecoveredFromCorruption {
             backup_file_name: None,
@@ -580,7 +652,7 @@ impl JournalStore {
         self.last_load_issue = Some(format!(
             "日志文件损坏（{reason}）；只读预览模式不会创建备份、修改或删除原文件"
         ));
-        self.disk_state = Some(disk_state(&self.file_path));
+        self.disk_state = Some(observed_state);
     }
 
     fn snapshot(&self) -> StoreSnapshot {
@@ -595,9 +667,15 @@ impl JournalStore {
         self.migration_failure_message = snapshot.migration_failure_message;
     }
 
-    fn persist(&self) -> Result<(), String> {
+    /// Writes `bytes` atomically. The fingerprint returned is computed from
+    /// the exact bytes handed to `NamedTempFile::persist`; the disk is
+    /// compared against the expected state immediately before replacement so
+    /// an external edit cannot be overwritten between check and rename.
+    fn persist(&self, expected: &DiskState) -> Result<DiskState, PersistError> {
         if self.read_only {
-            return Err("只读预览模式禁止创建或修改日志文件".to_string());
+            return Err(PersistError::Io(
+                "只读预览模式禁止创建或修改日志文件".to_string(),
+            ));
         }
         let file = JournalFile {
             version: CURRENT_VERSION,
@@ -607,25 +685,31 @@ impl JournalStore {
             monthly_reflections: self.data.monthly_reflections.clone(),
             migration_state: self.data.migration_state.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&file)
+            .map_err(|error| PersistError::Io(error.to_string()))?;
         let directory = self.file_path.parent().unwrap_or_else(|| Path::new("."));
-        let mut temp =
-            tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-        temp.write_all(&bytes).map_err(|error| error.to_string())?;
+        let mut temp = tempfile::NamedTempFile::new_in(directory)
+            .map_err(|error| PersistError::Io(error.to_string()))?;
+        temp.write_all(&bytes)
+            .map_err(|error| PersistError::Io(error.to_string()))?;
         temp.as_file()
             .sync_all()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| PersistError::Io(error.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let permissions = fs::Permissions::from_mode(0o600);
             temp.as_file()
                 .set_permissions(permissions)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| PersistError::Io(error.to_string()))?;
         }
+        if disk_state(&self.file_path) != *expected {
+            return Err(PersistError::ExternalChange);
+        }
+        let written_state = disk_state_from_bytes(&bytes);
         temp.persist(&self.file_path)
-            .map_err(|error| error.error.to_string())?;
-        Ok(())
+            .map_err(|error| PersistError::Io(error.error.to_string()))?;
+        Ok(written_state)
     }
 
     fn commit(&mut self, previous: StoreSnapshot, allows_migration_write: bool) -> bool {
@@ -641,21 +725,34 @@ impl JournalStore {
                 return false;
             }
         }
-        match self.persist() {
-            Ok(()) => {
+        let Some(expected) = self.disk_state.clone() else {
+            self.restore(previous);
+            self.last_save_error = Some("日志尚未加载，禁止写入".to_string());
+            return false;
+        };
+        match self.persist(&expected) {
+            Ok(state) => {
                 if self.load_state == JournalLoadState::Missing {
                     self.load_state = JournalLoadState::Loaded;
                 }
                 if allows_migration_write {
                     self.migration_failure_message = None;
                 }
-                self.disk_state = Some(disk_state(&self.file_path));
+                self.disk_state = Some(state);
+                self.revision = self.revision.saturating_add(1);
                 self.last_save_error = None;
                 true
             }
+            Err(PersistError::ExternalChange) => {
+                self.restore(previous);
+                let message = EXTERNAL_CHANGE_MESSAGE.to_string();
+                self.external_conflict_message = Some(message.clone());
+                self.last_save_error = Some(message);
+                false
+            }
             Err(error) => {
                 self.restore(previous);
-                self.last_save_error = Some(format!("保存失败：{error}"));
+                self.last_save_error = Some(format!("保存失败：{}", error.message()));
                 false
             }
         }
@@ -1199,4 +1296,110 @@ fn describe_decode_error(error: &serde_json::Error) -> String {
         return format!("字段值不合法：{message}");
     }
     format!("数据结构无法解码：{message}")
+}
+
+#[cfg(test)]
+mod write_safety_followup_tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use desktodo_core::{JournalData, LocalTimeZone};
+
+    fn clock() -> Clock {
+        Arc::new(|| {
+            Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0)
+                .single()
+                .unwrap()
+        })
+    }
+
+    fn store(path: &Path, read_only: bool) -> JournalStore {
+        JournalStore::with_clock_and_zone(path, LocalTimeZone::fixed(480), clock())
+            .with_read_only(read_only)
+    }
+
+    #[test]
+    fn persist_fingerprint_comes_from_written_bytes_and_rechecks_before_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let mut journal = store(&path, false);
+        journal.load();
+        let expected = journal.disk_state.clone().unwrap();
+        assert_eq!(expected, DiskState::Missing);
+
+        let written = journal.persist(&expected).unwrap();
+        let actual_bytes = fs::read(&path).unwrap();
+        assert_eq!(written, disk_state_from_bytes(&actual_bytes));
+        assert_eq!(journal.disk_state, Some(DiskState::Missing));
+
+        // An external replacement between the store's snapshot and the rename
+        // must abort without overwriting the external bytes.
+        let external = br#"{"external":true}"#.to_vec();
+        fs::write(&path, &external).unwrap();
+        let stale_expected = disk_state_from_bytes(&actual_bytes);
+        assert!(matches!(
+            journal.persist(&stale_expected),
+            Err(PersistError::ExternalChange)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), external);
+        let names: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["journal.json".to_string()]);
+    }
+
+    #[test]
+    fn corrupt_recovery_blocks_when_external_modification_precedes_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let observed = b"{broken".to_vec();
+        let external = b"{\"external\":true}".to_vec();
+        fs::write(&path, &external).unwrap();
+        let mut journal = store(&path, false);
+        journal.revision = 1;
+        journal.recover_from_corrupt_file("格式错误", Some(&observed));
+
+        assert!(journal.writes_blocked);
+        assert!(matches!(
+            journal.load_state,
+            JournalLoadState::RecoveredFromCorruption {
+                backup_file_name: None,
+                writes_blocked: true
+            }
+        ));
+        assert!(journal.external_conflict_message.is_some());
+        assert!(journal.write_protection().is_some());
+        assert_eq!(fs::read(&path).unwrap(), external);
+        let names: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["journal.json".to_string()]);
+
+        let previous = journal.snapshot();
+        let revision = journal.revision;
+        journal.data = JournalData::default();
+        assert!(!journal.commit(previous, false));
+        assert_eq!(journal.revision, revision);
+        assert_eq!(fs::read(&path).unwrap(), external);
+    }
+
+    #[test]
+    fn readonly_corruption_keeps_observed_fingerprint_without_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        let broken = b"{broken".to_vec();
+        fs::write(&path, &broken).unwrap();
+        let mut journal = store(&path, true);
+        journal.load();
+        assert_eq!(journal.disk_state, Some(disk_state_from_bytes(&broken)));
+        assert!(journal.writes_blocked);
+        assert!(journal.write_protection().is_none());
+        assert_eq!(fs::read(&path).unwrap(), broken);
+        let names: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["journal.json".to_string()]);
+    }
 }

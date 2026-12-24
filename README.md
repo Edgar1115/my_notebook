@@ -53,15 +53,15 @@
 阶段 1 已在 `codex/cross-platform-core` 完成 Rust 核心/存储/契约、共享跨语言兼容测试与 Tauri 只读预览；阶段 2.0 从该分支创建独立分支 `codex/cross-platform-ui`，保留 Swift 项目与 `main` 分支不变。
 
 - `crates/desktodo-core`：条目/任务状态、日期/月份、快速记录解析、任务与事件归属、合集引用、迁移双链、日/月反思、索引搜索、旧版数据转换、月度反思冲突合并（业务规则唯一权威）；新增 `LocalTimeZone`（固定偏移、IANA 命名时区、系统时区），让历史时间转换、索引回退月份、合集删除迁移日期与旧版待办迁移按真实时区/DST 规则换算。
-- `crates/desktodo-storage-json`：与 Swift 兼容的 `journal.json` 读取/原子保存、版本/未知字段/未知枚举/结构不兼容写保护、损坏备份、回滚、部分迁移重试、首次迁移失败锁与备份；新增应用级唯一 `JournalSession`（Mutex 串行加载/快照/写入/迁移），可写会话持有生命周期单实例锁 `instance.lock` 与每次操作进程间锁 `journal.lock`（`fs4`）；NotLoaded 拒绝写入；通过磁盘字节指纹检测外部修改，禁止使用过期内存状态覆盖新内容；只读预览不创建目录/锁/备份、不写入、不迁移。
+- `crates/desktodo-storage-json`：与 Swift 兼容的 `journal.json` 读取/原子保存、版本/未知字段/未知枚举/结构不兼容写保护、损坏备份、回滚、部分迁移重试、首次迁移失败锁与备份；新增应用级唯一 `JournalSession`（Mutex 串行加载/快照/写入/迁移），可写会话持有生命周期单实例锁 `instance.lock` 与每次操作进程间锁 `journal.lock`（`fs4`）；NotLoaded 拒绝写入；通过磁盘字节指纹检测外部修改，禁止使用过期内存状态覆盖新内容；保存成功后的指纹直接取本次实际写入字节，并在原子替换前再次核对磁盘；损坏恢复前同样核对并备份观察到的原始字节；新增单调数据修订号校验拒绝过期界面提交，以及单次写入/`batch` 批量事务边界（一次提交、任一失败整体回滚）；只读预览不创建目录/锁/备份、不写入、不迁移。
 - `packages/contracts`：Rust DTO 生成并校验 TypeScript 契约，新增 `JournalDataMode`、`readOnly`、`dataMode` 与写保护类型 `externalModification`，并以共享 fixture 校验字段/枚举表面。
 - `apps/desktop`：Tauri 2 + React + TypeScript 当前仍只读展示；Tauri managed state 持有唯一 `Arc<JournalSession>`，按正式/Demo/测试/只读预览隔离目录与播种策略；当前只注册 `get_journal_snapshot`，没有正式数据修改命令、SQLite、云同步、账户、番茄钟、周期调度或移动端适配。
 
 Tauri 应用的数据目录与 Swift 完全隔离：
 
 - `production`（默认）：使用 Tauri 自己的应用数据目录（标识 `com.desktodo.tauri`，位于系统通用应用数据目录下，而非 `DeskTodo/`），只创建目录与锁文件，**从不播种测试样例**。
-- `demo`：设置 `DESKTODO_TAURI_MODE=demo`，使用同级独立目录 `com.desktodo.tauri-demo`，仅在 `journal.json` 不存在时写入一次 `fixtures/journal/v1-full.json` 示例；不允许再用 `DESKTODO_TAURI_DATA_DIR` 重定向。
-- `test`：设置 `DESKTODO_TAURI_MODE=test` 且必须提供显式 `DESKTODO_TAURI_DATA_DIR=/path/to/test-dir`（只提供 `DESKTODO_TAURI_DATA_DIR` 时自动视为 test），不播种示例。
+- `demo`：设置 `DESKTODO_TAURI_MODE=demo`，使用同级独立目录 `com.desktodo.tauri-demo`，仅在 `journal.json` 不存在时写入一次 `fixtures/journal/v1-full.json` 示例；不允许再用 `DESKTODO_TAURI_DATA_DIR` 重定向；样例播种在可写会话取得 `instance.lock` 之后执行。
+- `test`：设置 `DESKTODO_TAURI_MODE=test` 且必须提供显式 `DESKTODO_TAURI_DATA_DIR=/path/to/test-dir`（只提供 `DESKTODO_TAURI_DATA_DIR` 时自动视为 test），不播种示例；拒绝指向 Swift `DeskTodo`/`DeskTodo-Demo` 或 Tauri `production`/`demo` 数据目录及其子目录（含 `..`/符号链接归一化与大小写差异）。
 - `readonly`：设置 `DESKTODO_TAURI_MODE=readonly` 且必须提供显式 `DESKTODO_TAURI_DATA_DIR=/path/to/preview-dir`；纯只读预览不创建目录、不创建锁文件、不写文件、不备份、不迁移，也不删除原文件。
 - `production`/`demo` 模式与显式 `DESKTODO_TAURI_DATA_DIR` 混用会被拒绝；所有模式都不会读写 Swift 的 `~/Library/Application Support/DeskTodo/` 真实用户数据目录。
 - 阶段 2.0 尚未注册任何正式数据修改命令；待写入安全回归测试通过并确认后，再在阶段 2.1+ 注册修改命令与迁移界面。
@@ -334,8 +334,8 @@ pnpm --filter desktop-sticky-note build
 pnpm --filter desktop-sticky-note tauri:build:debug
 ```
 
-- Rust workspace：50 项测试通过（`desktodo-core` 核心 5 + 时区 5 = 10；`desktodo-storage-json` 基础 fixture 10 + 跨语言 manifest 3 + `safety_regressions` 9 + `session_safety` 9 = 31；`desktodo-contracts` 4；`desktodo-desktop` 数据路径模式 5），`cargo fmt` 与 Clippy `-D warnings` 通过。
-- 写入安全回归覆盖：NotLoaded 拒绝所有直接修改并保留已有文件；只读预览对有效/损坏/缺失日志不创建目录、锁、备份且不写入、不迁移；磁盘外部修改/创建/删除后拒绝过期内存覆盖且保留新字节；迁移遇外部修改在创建备份前拒绝；单实例锁阻止第二个可写实例、释放后可重新打开；操作锁竞争阻止加载/快照/写入/迁移；4 线程并发写入 20 条合集无丢失；并发迁移仅执行一次；会话迁移重载外部日志；写保护日志拒绝会话写入。
+- Rust workspace：56 项测试通过（`desktodo-core` 核心 5 + 时区 5 = 10；`desktodo-storage-json` 基础 fixture 10 + 跨语言 manifest 3 + `safety_regressions` 9 + `session_safety` 11 + 写入基础收尾单元测试 3 = 36；`desktodo-contracts` 4；`desktodo-desktop` 数据路径模式 6），`cargo fmt` 与 Clippy `-D warnings` 通过。
+- 写入安全回归覆盖：NotLoaded 拒绝所有直接修改并保留已有文件；只读预览对有效/损坏/缺失日志不创建目录、锁、备份且不写入、不迁移；磁盘外部修改/创建/删除后拒绝过期内存覆盖且保留新字节；迁移遇外部修改在创建备份前拒绝；单实例锁阻止第二个可写实例、释放后可重新打开；操作锁竞争阻止加载/快照/写入/迁移；4 线程并发写入 20 条合集无丢失；并发迁移仅执行一次；会话迁移重载外部日志；写保护日志拒绝会话写入；保存指纹来自写入字节且替换前二次核对、损坏恢复前外部修改拒绝且不备份、只读损坏保留观察指纹；修订号拒绝过期提交并在加载/提交递增、批量事务一次提交与整体回滚；Test 模式拒绝 Swift/Tauri 目录、Demo 播种在实例锁之后。
 - 时区兼容：`desktodo-core` 与 `desktodo-storage-json` 覆盖 UTC 日期跨日/跨年、午夜边界、纽约/柏林/悉尼的夏令时开始/结束偏移切换、固定偏移与命名时区差异、系统时区、旧版待办迁移、索引回退月份与合集删除日期；Swift `TimeZoneCompatibilityTests`（3 项）用 `Calendar.weeklyPlan(timeZone:)` 对同一批午夜/跨日/DST/旧版迁移/合集日期断言一致语义；`swift test` 共 49 项通过（23 项核心/迁移/跨语言 manifest + 20 项布局 + 3 项时区）。
 - Swift `--self-test`：351 项真实 AppKit 视图交互与布局检查通过，确认原 Swift 界面未被破坏。
 - 跨语言兼容：Swift 与 Rust 仍共同读取 `fixtures/compat/cross-language-v1.json`，对同一完整日志、旧版迁移结果与 9 个失败/恢复样本断言同等语义与字节保护。

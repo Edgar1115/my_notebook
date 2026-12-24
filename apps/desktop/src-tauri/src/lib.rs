@@ -29,6 +29,8 @@ pub fn run() {
                 plan.read_only,
             )
             .map_err(|error| adapters::paths::io_error(error.to_string()))?;
+            plan.seed_sample_if_needed()
+                .map_err(adapters::paths::io_error)?;
             session
                 .load()
                 .map_err(|error| adapters::paths::io_error(error.to_string()))?;
