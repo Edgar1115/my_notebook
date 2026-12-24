@@ -27,6 +27,15 @@ pub const COMMAND_MIGRATE_MONTH_OPEN_TASKS: &str = "migrate_month_open_tasks";
 pub const COMMAND_GET_MONTH_CALENDAR: &str = "get_month_calendar";
 pub const COMMAND_GET_FUTURE_RANGE: &str = "get_future_range";
 pub const COMMAND_GET_TASK_ACTION_OPTIONS: &str = "get_task_action_options";
+pub const COMMAND_CREATE_COLLECTION: &str = "create_collection";
+pub const COMMAND_UPDATE_COLLECTION: &str = "update_collection";
+pub const COMMAND_ARCHIVE_COLLECTION: &str = "archive_collection";
+pub const COMMAND_DELETE_COLLECTION: &str = "delete_collection";
+pub const COMMAND_ADD_COLLECTION_ENTRY: &str = "add_collection_entry";
+pub const COMMAND_UPDATE_ENTRY: &str = "update_entry";
+pub const COMMAND_UPDATE_ENTRY_COLLECTIONS: &str = "update_entry_collections";
+pub const COMMAND_REMOVE_ENTRY_FROM_COLLECTION: &str = "remove_entry_from_collection";
+pub const COMMAND_GET_INDEX: &str = "get_index";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -386,6 +395,149 @@ impl TaskActionOptionsView {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreateCollectionRequest {
+    pub expected_revision: u64,
+    pub name: String,
+    pub color_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCollectionRequest {
+    pub expected_revision: u64,
+    pub collection_id: String,
+    pub name: String,
+    pub color_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveCollectionRequest {
+    pub expected_revision: u64,
+    pub collection_id: String,
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteCollectionRequest {
+    pub expected_revision: u64,
+    pub collection_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddCollectionEntryRequest {
+    pub expected_revision: u64,
+    pub collection_id: String,
+    pub kind: JournalEntryKind,
+    pub raw_text: String,
+    pub collection_ids: Vec<String>,
+    pub event_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateEntryRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+    pub text: Option<String>,
+    pub kind: Option<JournalEntryKind>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateEntryCollectionsRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+    pub collection_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveEntryFromCollectionRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+    pub collection_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexRequest {
+    pub query: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum IndexTargetView {
+    Daily {
+        date: LocalDateView,
+    },
+    Monthly {
+        month: JournalMonth,
+    },
+    Future {
+        month: JournalMonth,
+    },
+    Collection {
+        #[serde(rename = "collectionId")]
+        collection_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexItemView {
+    pub id: String,
+    pub entry_id: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub month: JournalMonth,
+    pub timestamp: String,
+    pub target: IndexTargetView,
+    pub is_reflection: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexView {
+    pub items: Vec<IndexItemView>,
+}
+
+impl IndexView {
+    pub fn from_data(data: &JournalData, query: &str, zone: &desktodo_core::LocalTimeZone) -> Self {
+        use desktodo_core::JournalIndexTarget;
+        let items = data
+            .index_items_in_zone(query, zone)
+            .into_iter()
+            .map(|item| IndexItemView {
+                id: item.id,
+                entry_id: item.entry_id.map(|id| id.to_string()),
+                title: item.title,
+                detail: item.detail,
+                month: item.month,
+                timestamp: item
+                    .timestamp
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                target: match item.target {
+                    JournalIndexTarget::Daily(date) => IndexTargetView::Daily {
+                        date: LocalDateView::from_date(date),
+                    },
+                    JournalIndexTarget::Monthly(month) => IndexTargetView::Monthly { month },
+                    JournalIndexTarget::Future(month) => IndexTargetView::Future { month },
+                    JournalIndexTarget::Collection(collection_id) => IndexTargetView::Collection {
+                        collection_id: collection_id.to_string(),
+                    },
+                },
+                is_reflection: item.is_reflection,
+            })
+            .collect();
+        Self { items }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShiftLocalDateRequest {
     pub date: String,
     pub offset_days: i32,
@@ -737,6 +889,71 @@ pub fn generate_typescript_contract() -> String {
         "  months: MonthInfoView[];",
         "  defaultDate: LocalDateView;",
         "}",
+        "export interface CreateCollectionRequest {",
+        "  expectedRevision: number;",
+        "  name: string;",
+        "  colorHex: string | null;",
+        "}",
+        "export interface UpdateCollectionRequest {",
+        "  expectedRevision: number;",
+        "  collectionId: string;",
+        "  name: string;",
+        "  colorHex: string | null;",
+        "}",
+        "export interface ArchiveCollectionRequest {",
+        "  expectedRevision: number;",
+        "  collectionId: string;",
+        "  archived: boolean;",
+        "}",
+        "export interface DeleteCollectionRequest {",
+        "  expectedRevision: number;",
+        "  collectionId: string;",
+        "}",
+        "export interface AddCollectionEntryRequest {",
+        "  expectedRevision: number;",
+        "  collectionId: string;",
+        "  kind: JournalEntryKind;",
+        "  rawText: string;",
+        "  collectionIds: string[];",
+        "  eventId: string | null;",
+        "}",
+        "export interface UpdateEntryRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "  text: string | null;",
+        "  kind: JournalEntryKind | null;",
+        "}",
+        "export interface UpdateEntryCollectionsRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "  collectionIds: string[];",
+        "}",
+        "export interface RemoveEntryFromCollectionRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "  collectionId: string;",
+        "}",
+        "export interface IndexRequest {",
+        "  query: string;",
+        "}",
+        "export type IndexTargetView =",
+        "  | { kind: \"daily\"; date: LocalDateView }",
+        "  | { kind: \"monthly\"; month: JournalMonth }",
+        "  | { kind: \"future\"; month: JournalMonth }",
+        "  | { kind: \"collection\"; collectionId: string };",
+        "export interface IndexItemView {",
+        "  id: string;",
+        "  entryId: string | null;",
+        "  title: string;",
+        "  detail: string;",
+        "  month: JournalMonth;",
+        "  timestamp: string;",
+        "  target: IndexTargetView;",
+        "  isReflection: boolean;",
+        "}",
+        "export interface IndexView {",
+        "  items: IndexItemView[];",
+        "}",
         "export interface ShiftLocalDateRequest {",
         "  date: string;",
         "  offsetDays: number;",
@@ -794,6 +1011,15 @@ pub fn generate_typescript_contract() -> String {
         "  getMonthCalendar: \"get_month_calendar\",",
         "  getFutureRange: \"get_future_range\",",
         "  getTaskActionOptions: \"get_task_action_options\",",
+        "  createCollection: \"create_collection\",",
+        "  updateCollection: \"update_collection\",",
+        "  archiveCollection: \"archive_collection\",",
+        "  deleteCollection: \"delete_collection\",",
+        "  addCollectionEntry: \"add_collection_entry\",",
+        "  updateEntry: \"update_entry\",",
+        "  updateEntryCollections: \"update_entry_collections\",",
+        "  removeEntryFromCollection: \"remove_entry_from_collection\",",
+        "  getIndex: \"get_index\",",
         "} as const;",
         "",
     ]
@@ -1325,5 +1551,94 @@ mod tests {
         assert_eq!(view["date"], "2026-12-24");
         assert_eq!(view["weekday"], "星期四");
         assert_eq!(view["longDate"], "2026年12月24日 · 星期四");
+    }
+
+    #[test]
+    fn stage_2_3_collection_and_index_contracts_and_commands_are_exposed() {
+        let ts = generate_typescript_contract();
+        for constant in [
+            COMMAND_CREATE_COLLECTION,
+            COMMAND_UPDATE_COLLECTION,
+            COMMAND_ARCHIVE_COLLECTION,
+            COMMAND_DELETE_COLLECTION,
+            COMMAND_ADD_COLLECTION_ENTRY,
+            COMMAND_UPDATE_ENTRY,
+            COMMAND_UPDATE_ENTRY_COLLECTIONS,
+            COMMAND_REMOVE_ENTRY_FROM_COLLECTION,
+            COMMAND_GET_INDEX,
+        ] {
+            assert!(ts.contains(&format!("\"{constant}\"")));
+        }
+        for key in [
+            "colorHex",
+            "collectionIds",
+            "collectionId",
+            "isReflection",
+            "timestamp",
+            "IndexTargetView",
+        ] {
+            assert!(ts.contains(key), "TypeScript contract missing {key}");
+        }
+        let create = serde_json::to_value(CreateCollectionRequest {
+            expected_revision: 4,
+            name: "项目".into(),
+            color_hex: Some("#1F44E6".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&create),
+            strings(&["colorHex", "expectedRevision", "name"])
+        );
+        let update_entry = serde_json::to_value(UpdateEntryRequest {
+            expected_revision: 5,
+            entry_id: "entry-1".into(),
+            text: Some("新标题".into()),
+            kind: None,
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&update_entry),
+            strings(&["entryId", "expectedRevision", "kind", "text"])
+        );
+        let target = serde_json::to_value(IndexTargetView::Collection {
+            collection_id: "collection-1".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            target,
+            serde_json::json!({"kind": "collection", "collectionId": "collection-1"})
+        );
+        let daily_target = serde_json::to_value(IndexTargetView::Daily {
+            date: LocalDateView::from_date(LocalDate::new(2026, 12, 23)),
+        })
+        .unwrap();
+        assert_eq!(daily_target["kind"], "daily");
+        assert_eq!(daily_target["date"]["date"], "2026-12-23");
+        let view = serde_json::to_value(IndexItemView {
+            id: "entry-1".into(),
+            entry_id: Some("entry-1".into()),
+            title: "标题".into(),
+            detail: "任务".into(),
+            month: JournalMonth::new(2026, 12),
+            timestamp: "2026-12-23T01:00:00.000Z".into(),
+            target: IndexTargetView::Monthly {
+                month: JournalMonth::new(2026, 12),
+            },
+            is_reflection: false,
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&view),
+            strings(&[
+                "detail",
+                "entryId",
+                "id",
+                "isReflection",
+                "month",
+                "target",
+                "timestamp",
+                "title",
+            ])
+        );
     }
 }

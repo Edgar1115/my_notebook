@@ -199,6 +199,71 @@ export interface TaskActionOptionsView {
   months: MonthInfoView[];
   defaultDate: LocalDateView;
 }
+export interface CreateCollectionRequest {
+  expectedRevision: number;
+  name: string;
+  colorHex: string | null;
+}
+export interface UpdateCollectionRequest {
+  expectedRevision: number;
+  collectionId: string;
+  name: string;
+  colorHex: string | null;
+}
+export interface ArchiveCollectionRequest {
+  expectedRevision: number;
+  collectionId: string;
+  archived: boolean;
+}
+export interface DeleteCollectionRequest {
+  expectedRevision: number;
+  collectionId: string;
+}
+export interface AddCollectionEntryRequest {
+  expectedRevision: number;
+  collectionId: string;
+  kind: JournalEntryKind;
+  rawText: string;
+  collectionIds: string[];
+  eventId: string | null;
+}
+export interface UpdateEntryRequest {
+  expectedRevision: number;
+  entryId: string;
+  text: string | null;
+  kind: JournalEntryKind | null;
+}
+export interface UpdateEntryCollectionsRequest {
+  expectedRevision: number;
+  entryId: string;
+  collectionIds: string[];
+}
+export interface RemoveEntryFromCollectionRequest {
+  expectedRevision: number;
+  entryId: string;
+  collectionId: string;
+}
+export interface IndexRequest {
+  query: string;
+}
+export type IndexTargetView =
+  | { kind: "daily"; date: LocalDateView }
+  | { kind: "monthly"; month: JournalMonth }
+  | { kind: "future"; month: JournalMonth }
+  | { kind: "collection"; collectionId: string };
+export interface IndexItemView {
+  id: string;
+  entryId: string | null;
+  title: string;
+  detail: string;
+  month: JournalMonth;
+  timestamp: string;
+  target: IndexTargetView;
+  isReflection: boolean;
+}
+export interface IndexView {
+  items: IndexItemView[];
+}
 export interface ShiftLocalDateRequest {
   date: string;
   offsetDays: number;
@@ -256,4 +321,13 @@ export const COMMANDS = {
   getMonthCalendar: "get_month_calendar",
   getFutureRange: "get_future_range",
   getTaskActionOptions: "get_task_action_options",
+  createCollection: "create_collection",
+  updateCollection: "update_collection",
+  archiveCollection: "archive_collection",
+  deleteCollection: "delete_collection",
+  addCollectionEntry: "add_collection_entry",
+  updateEntry: "update_entry",
+  updateEntryCollections: "update_entry_collections",
+  removeEntryFromCollection: "remove_entry_from_collection",
+  getIndex: "get_index",
 } as const;

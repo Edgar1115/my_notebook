@@ -2,6 +2,8 @@ import type {
   EntryDestination,
   FutureRangeRequest,
   FutureRangeView,
+  IndexRequest,
+  IndexView,
   JournalEntryKind,
   JournalMonth,
   MonthCalendarRequest,
@@ -21,7 +23,7 @@ export interface RapidLogSubmission {
   recordDate: string | null;
 }
 
-export type InlineAction = "migrate" | "plan" | "move";
+export type InlineAction = "migrate" | "plan" | "move" | "collections";
 
 /**
  * High-level journal operations supplied by App. Each mutation validates the
@@ -49,4 +51,29 @@ export interface JournalActions {
   ) => Promise<TaskActionOptionsView>;
   loadMonthCalendar: (request: MonthCalendarRequest) => Promise<MonthCalendarView>;
   loadFutureRange: (request: FutureRangeRequest) => Promise<FutureRangeView>;
+  editEntry: (entryId: string, text: string) => Promise<boolean>;
+  updateEntryCollections: (
+    entryId: string,
+    collectionIds: string[],
+  ) => Promise<boolean>;
+  removeEntryFromCollection: (
+    entryId: string,
+    collectionId: string,
+  ) => Promise<boolean>;
+  createCollection: (name: string, colorHex: string | null) => Promise<boolean>;
+  updateCollection: (
+    collectionId: string,
+    name: string,
+    colorHex: string | null,
+  ) => Promise<boolean>;
+  archiveCollection: (
+    collectionId: string,
+    archived: boolean,
+  ) => Promise<boolean>;
+  deleteCollection: (collectionId: string) => Promise<boolean>;
+  addCollectionEntry: (
+    collectionId: string,
+    input: RapidLogSubmission,
+  ) => Promise<boolean>;
+  loadIndex: (request: IndexRequest) => Promise<IndexView>;
 }

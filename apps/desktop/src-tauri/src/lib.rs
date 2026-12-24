@@ -90,7 +90,16 @@ pub fn run() {
             commands::planning::migrate_month_open_tasks,
             commands::planning::get_month_calendar,
             commands::planning::get_future_range,
-            commands::planning::get_task_action_options
+            commands::planning::get_task_action_options,
+            commands::collections::create_collection,
+            commands::collections::update_collection,
+            commands::collections::archive_collection,
+            commands::collections::delete_collection,
+            commands::collections::add_collection_entry,
+            commands::collections::update_entry,
+            commands::collections::update_entry_collections,
+            commands::collections::remove_entry_from_collection,
+            commands::collections::get_index
         ])
         .run(tauri::generate_context!())
         .expect("error while running DeskTodo Tauri preview");

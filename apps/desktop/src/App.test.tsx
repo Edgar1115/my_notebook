@@ -33,6 +33,17 @@ import type {
   TaskActionOptionsRequest,
   TaskActionOptionsView,
   ToggleTaskCompletionRequest,
+  AddCollectionEntryRequest,
+  ArchiveCollectionRequest,
+  CreateCollectionRequest,
+  DeleteCollectionRequest,
+  IndexItemView,
+  IndexRequest,
+  IndexView,
+  RemoveEntryFromCollectionRequest,
+  UpdateCollectionRequest,
+  UpdateEntryCollectionsRequest,
+  UpdateEntryRequest,
 } from "@desktodo/contracts";
 import { App } from "./App";
 import type { JournalBridge } from "./bridge/journal";
@@ -270,6 +281,82 @@ function makeTaskActionOptions(
   return { months, defaultDate };
 }
 
+function makeIndexView(snapshot: JournalSnapshot, query = ""): IndexView {
+  const items: IndexItemView[] = [];
+  const monthOfDate = (iso: string): JournalMonth => {
+    const [year, month] = iso.split("-").map(Number);
+    return { year, month };
+  };
+  for (const entry of snapshot.entries) {
+    const target =
+      entry.location.kind === "daily"
+        ? {
+            kind: "daily" as const,
+            date: dateView(entry.location.date, 0),
+          }
+        : entry.location.kind === "monthly"
+          ? { kind: "monthly" as const, month: entry.location.month }
+          : entry.location.kind === "future"
+            ? { kind: "future" as const, month: entry.location.month }
+            : {
+                kind: "collection" as const,
+                collectionId: entry.location.collectionId,
+              };
+    const month =
+      entry.location.kind === "daily"
+        ? monthOfDate(entry.location.date)
+        : entry.location.kind === "collection"
+          ? monthOfDate(snapshot.today.date)
+          : entry.location.month;
+    items.push({
+      id: `entry-${entry.id}`,
+      entryId: entry.id,
+      title: entry.text,
+      detail: `${entry.kind} · ${entry.state}`,
+      month,
+      timestamp: entry.updatedAt,
+      target,
+      isReflection: false,
+    });
+  }
+  for (const reflection of snapshot.dailyReflections) {
+    if (!reflection.text) continue;
+    const month = monthOfDate(reflection.date);
+    items.push({
+      id: `daily-${reflection.date}`,
+      entryId: null,
+      title: reflection.text,
+      detail: `日反思 · ${reflection.date}`,
+      month,
+      timestamp: reflection.updatedAt,
+      target: { kind: "daily", date: dateView(reflection.date, 0) },
+      isReflection: true,
+    });
+  }
+  for (const reflection of snapshot.monthlyReflections) {
+    const title = [reflection.review, reflection.nextFocus].filter(Boolean).join("\n");
+    if (!title) continue;
+    items.push({
+      id: `monthly-${monthIso(reflection.month)}`,
+      entryId: null,
+      title,
+      detail: `月度反思 · ${monthTitle(reflection.month)}`,
+      month: reflection.month,
+      timestamp: reflection.updatedAt,
+      target: { kind: "monthly", month: reflection.month },
+      isReflection: true,
+    });
+  }
+  const needle = query.trim().toLowerCase();
+  return {
+    items: needle
+      ? items.filter((item) =>
+          `${item.title}\n${item.detail}`.toLowerCase().includes(needle),
+        )
+      : items,
+  };
+}
+
 function makeBridge(initial: JournalSnapshot = baseSnapshot) {
   return {
     loadSnapshot: vi.fn(async () => initial),
@@ -307,6 +394,21 @@ function makeBridge(initial: JournalSnapshot = baseSnapshot) {
     getTaskActionOptions: vi.fn(async (request: TaskActionOptionsRequest) =>
       makeTaskActionOptions(request),
     ),
+    createCollection: vi.fn(async (_request: CreateCollectionRequest) => initial),
+    updateCollection: vi.fn(async (_request: UpdateCollectionRequest) => initial),
+    archiveCollection: vi.fn(async (_request: ArchiveCollectionRequest) => initial),
+    deleteCollection: vi.fn(async (_request: DeleteCollectionRequest) => initial),
+    addCollectionEntry: vi.fn(async (_request: AddCollectionEntryRequest) => initial),
+    updateEntry: vi.fn(async (_request: UpdateEntryRequest) => initial),
+    updateEntryCollections: vi.fn(
+      async (_request: UpdateEntryCollectionsRequest) => initial,
+    ),
+    removeEntryFromCollection: vi.fn(
+      async (_request: RemoveEntryFromCollectionRequest) => initial,
+    ),
+    getIndex: vi.fn(async (request: IndexRequest) =>
+      makeIndexView(initial, request.query),
+    ),
   } satisfies JournalBridge;
 }
 
@@ -328,7 +430,7 @@ describe("stage 2.1 main window and journal shell", () => {
     expect(screen.getByRole("navigation", { name: "主导航" })).toBeTruthy();
     const journalTab = screen.getByRole("button", { name: "日志" });
     expect(journalTab.getAttribute("aria-current")).toBe("page");
-    expect(screen.getByRole("button", { name: "合集" })).toBeTruthy();
+    expect(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "合集" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "索引" })).toBeTruthy();
 
     expect(screen.getByRole("navigation", { name: "日志视图" })).toBeTruthy();
@@ -359,13 +461,17 @@ describe("stage 2.1 main window and journal shell", () => {
       expect(screen.getByText("2026年12月 – 2027年5月")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "合集" }));
-    expect(screen.getByText("合集将在后续阶段迁移。")).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "合集" }));
+    expect(screen.getByRole("heading", { name: "合集", level: 2 })).toBeTruthy();
+    expect(
+      screen.getByText(/把相关的任务、事件和笔记汇聚到一起/),
+    ).toBeTruthy();
     expect(screen.getByText("1 个合集")).toBeTruthy();
     expect(screen.getByText("合集 · 引用同一条记录，不复制内容")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "索引" }));
-    expect(screen.getByText("索引将在后续阶段迁移。")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "索引", level: 2 })).toBeTruthy();
+    expect(await screen.findByText(/共 \d+ 条索引/)).toBeTruthy();
     expect(screen.getByText("索引 · 自动汇总日志、合集与反思")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "日志" }));
@@ -380,9 +486,9 @@ describe("stage 2.1 main window and journal shell", () => {
   it("switches primary tabs with Meta/Ctrl+1/2/3 shortcuts", async () => {
     await renderApp();
     fireEvent.keyDown(window, { key: "2", metaKey: true });
-    expect(screen.getByText("合集将在后续阶段迁移。")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "合集", level: 2 })).toBeTruthy();
     fireEvent.keyDown(window, { key: "3", ctrlKey: true });
-    expect(screen.getByText("索引将在后续阶段迁移。")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "索引", level: 2 })).toBeTruthy();
     fireEvent.keyDown(window, { key: "1", metaKey: true });
     expect(screen.getByRole("heading", { name: "日记", level: 2 })).toBeTruthy();
   });
@@ -863,8 +969,8 @@ describe("stage 2.1 follow-up unified state, feedback and date refresh", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "月日志" }));
     expect(screen.getByRole("heading", { name: "月日志", level: 2 })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "合集" }));
-    expect(screen.getByText("合集将在后续阶段迁移。")).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "合集" }));
+    expect(screen.getByRole("heading", { name: "合集", level: 2 })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "日志" }));
     expect(
       screen.getByRole("button", { name: "月日志" }).getAttribute("aria-pressed"),
@@ -943,7 +1049,7 @@ describe("stage 2.1 follow-up unified state, feedback and date refresh", () => {
     area.scrollTop = 42;
     fireEvent.scroll(area);
 
-    fireEvent.click(screen.getByRole("button", { name: "合集" }));
+    fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "合集" }));
     await waitFor(() => expect(area.scrollTop).toBe(0));
     area.scrollTop = 18;
     fireEvent.scroll(area);
@@ -1284,7 +1390,7 @@ describe("stage 2.2 monthly log and calendar", () => {
       screen.getByRole("button", { name: "– 笔记" }).getAttribute("aria-pressed"),
     ).toBe("true");
 
-    fireEvent.click(screen.getByRole("button", { name: "合集" }));
+    fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "合集" }));
     fireEvent.click(screen.getByRole("button", { name: "日志" }));
     expect(screen.getByLabelText("月日志快速记录内容")).toHaveProperty(
       "value",
@@ -2272,5 +2378,621 @@ describe("stage 2.2 review follow-up", () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(area.scrollTop).toBe(55));
+  });
+});
+
+function goPrimary(name: "日志" | "合集" | "索引") {
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "主导航" })).getByRole(
+      "button",
+      { name },
+    ),
+  );
+}
+
+describe("stage 2.3 collections and index migration", () => {
+  it("creates, validates, renames, archives, restores and deletes collections with confirmation", async () => {
+    const bridge = makeBridge();
+    const createdCollection = {
+      id: "collection-2",
+      name: "学习",
+      isArchived: false,
+      createdAt: "2026-12-23T02:00:00.000Z",
+      updatedAt: "2026-12-23T02:00:00.000Z",
+    };
+    bridge.createCollection.mockResolvedValueOnce({
+      ...baseSnapshot,
+      revision: 8,
+      collections: [...baseSnapshot.collections, createdCollection],
+    });
+    await renderApp(bridge);
+    goPrimary("合集");
+
+    expect(screen.getByRole("heading", { name: "合集", level: 2 })).toBeTruthy();
+    expect(
+      screen.getByText(/把相关的任务、事件和笔记汇聚到一起/),
+    ).toBeTruthy();
+    const projectRow = screen.getByTestId("collection-collection-1");
+    expect(within(projectRow).getByText("项目")).toBeTruthy();
+    expect(within(projectRow).getByText("1 条记录")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "新建合集" }));
+    expect(
+      screen.getByText("输入合集名称后回车；名称不能为空或重复。"),
+    ).toBeTruthy();
+    let input = screen.getByLabelText("新合集名称");
+    fireEvent.change(input, { target: { value: "学习" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建合集" }));
+    await waitFor(() =>
+      expect(bridge.createCollection).toHaveBeenCalledWith({
+        expectedRevision: 7,
+        name: "学习",
+        colorHex: null,
+      }),
+    );
+    await waitFor(() => expect(screen.queryByLabelText("新合集名称")).toBeNull());
+    expect(screen.getByText("已创建合集：学习")).toBeTruthy();
+    expect(screen.getByTestId("collection-collection-2")).toBeTruthy();
+
+    bridge.createCollection.mockRejectedValueOnce(new Error("合集名称重复"));
+    fireEvent.click(screen.getByRole("button", { name: "新建合集" }));
+    input = screen.getByLabelText("新合集名称");
+    fireEvent.change(input, { target: { value: "项目" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建合集" }));
+    expect(await screen.findByText("合集名称重复")).toBeTruthy();
+    expect(screen.getByLabelText("新合集名称")).toHaveProperty("value", "项目");
+    fireEvent.click(screen.getByRole("button", { name: "取消新建" }));
+    expect(screen.queryByLabelText("新合集名称")).toBeNull();
+
+    fireEvent.click(within(screen.getByTestId("collection-collection-1")).getByRole("button", { name: "重命名" }));
+    input = screen.getByLabelText("合集名称");
+    expect(input).toHaveProperty("value", "项目");
+    expect(screen.getByText(/正在重命名「项目」/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "保存名称" }));
+    expect(screen.getByText("内容未更改")).toBeTruthy();
+    expect(bridge.updateCollection).not.toHaveBeenCalled();
+
+    fireEvent.click(within(screen.getByTestId("collection-collection-1")).getByRole("button", { name: "重命名" }));
+    fireEvent.change(screen.getByLabelText("合集名称"), {
+      target: { value: "工作" },
+    });
+    const renamedSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 9,
+      collections: [
+        { ...baseSnapshot.collections[0], name: "工作" },
+        createdCollection,
+      ],
+    };
+    bridge.updateCollection.mockResolvedValueOnce(renamedSnapshot);
+    fireEvent.click(screen.getByRole("button", { name: "保存名称" }));
+    await waitFor(() =>
+      expect(bridge.updateCollection).toHaveBeenCalledWith({
+        expectedRevision: 8,
+        collectionId: "collection-1",
+        name: "工作",
+        colorHex: "#1F44E6",
+      }),
+    );
+    expect(await screen.findByText("已重命名合集")).toBeTruthy();
+    expect(within(screen.getByTestId("collection-collection-1")).getByText("工作")).toBeTruthy();
+
+    const archivedSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 10,
+      collections: [
+        { ...baseSnapshot.collections[0], name: "工作", isArchived: true },
+        createdCollection,
+      ],
+    };
+    bridge.archiveCollection.mockResolvedValueOnce(archivedSnapshot);
+    fireEvent.click(within(screen.getByTestId("collection-collection-1")).getByRole("button", { name: "归档" }));
+    await waitFor(() =>
+      expect(bridge.archiveCollection).toHaveBeenCalledWith({
+        expectedRevision: 9,
+        collectionId: "collection-1",
+        archived: true,
+      }),
+    );
+    expect(await screen.findByText("已归档合集")).toBeTruthy();
+    expect(screen.getByText("已归档")).toBeTruthy();
+    expect(within(screen.getByTestId("collection-collection-1")).getByText("1 条记录 · 已归档")).toBeTruthy();
+    expect(within(screen.getByTestId("collection-collection-1")).getByRole("button", { name: "恢复" })).toBeTruthy();
+
+    bridge.archiveCollection.mockResolvedValueOnce({
+      ...archivedSnapshot,
+      revision: 11,
+      collections: [
+        { ...archivedSnapshot.collections[0], isArchived: false },
+        createdCollection,
+      ],
+    });
+    fireEvent.click(within(screen.getByTestId("collection-collection-1")).getByRole("button", { name: "恢复" }));
+    expect(await screen.findByText("已恢复合集")).toBeTruthy();
+    await waitFor(() =>
+      expect(bridge.archiveCollection).toHaveBeenLastCalledWith({
+        expectedRevision: 10,
+        collectionId: "collection-1",
+        archived: false,
+      }),
+    );
+
+    fireEvent.click(within(screen.getByTestId("collection-collection-2")).getByRole("button", { name: "删除" }));
+    const confirm = screen.getByRole("group", { name: "确认删除合集" });
+    expect(within(confirm).getByText("删除合集「学习」？")).toBeTruthy();
+    expect(
+      within(confirm).getByText(
+        "合集内的条目会保留并移到创建当天的日志，不会删除任何记录。",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(within(confirm).getByRole("button", { name: "取消" }));
+    expect(bridge.deleteCollection).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByTestId("collection-collection-2")).getByRole("button", { name: "删除" }));
+    bridge.deleteCollection.mockResolvedValueOnce({
+      ...baseSnapshot,
+      revision: 12,
+      entries: baseEntries.map((entry) =>
+        entry.id === "task-child" ? { ...entry, collectionIds: [] } : entry,
+      ),
+    });
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "确认删除合集" })).getByRole("button", {
+        name: "删除",
+      }),
+    );
+    await waitFor(() =>
+      expect(bridge.deleteCollection).toHaveBeenCalledWith({
+        expectedRevision: 11,
+        collectionId: "collection-2",
+      }),
+    );
+    expect(await screen.findByText("已删除合集，条目仍保留在日志中")).toBeTruthy();
+    expect(screen.queryByTestId("collection-collection-2")).toBeNull();
+  });
+
+  it("shows collection detail, preserves its rapid draft, supports inline edit and referenced removal", async () => {
+    const ownedEntry = makeEntry({
+      id: "owned-1",
+      kind: "note",
+      text: "合集自有记录",
+      location: { kind: "collection", collectionId: "collection-1" },
+    });
+    const detailSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 10,
+      entries: [...baseEntries, ownedEntry],
+    };
+    const bridge = makeBridge(detailSnapshot);
+    await renderApp(bridge);
+    goPrimary("合集");
+    fireEvent.click(within(screen.getByTestId("collection-collection-1")).getByRole("button", { name: "打开" }));
+
+    expect(screen.getByRole("heading", { name: "项目", level: 2 })).toBeTruthy();
+    expect(screen.getByText("2 条记录 · 条目可完成、迁移或移出合集")).toBeTruthy();
+    const referencedRow = screen.getByTestId("entry-task-child");
+    expect(within(referencedRow).getByText(/来自 日记（2026-12-23）/)).toBeTruthy();
+    expect(within(referencedRow).getByRole("button", { name: "移出合集" })).toBeTruthy();
+    expect(within(screen.getByTestId("entry-owned-1")).queryByRole("button", { name: "移出合集" })).toBeNull();
+
+    const rapidInput = screen.getByPlaceholderText("在合集中添加条目…");
+    fireEvent.change(rapidInput, { target: { value: "合集草稿保留" } });
+    goPrimary("索引");
+    await screen.findByRole("heading", { name: "索引", level: 2 });
+    goPrimary("合集");
+    expect(screen.getByPlaceholderText("在合集中添加条目…")).toHaveProperty(
+      "value",
+      "合集草稿保留",
+    );
+
+    const addedEntry = makeEntry({
+      id: "owned-2",
+      kind: "task",
+      text: "合集草稿保留",
+      location: { kind: "collection", collectionId: "collection-1" },
+    });
+    bridge.addCollectionEntry.mockResolvedValueOnce({
+      ...detailSnapshot,
+      revision: 11,
+      entries: [...detailSnapshot.entries, addedEntry],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "记录" }));
+    await waitFor(() =>
+      expect(bridge.addCollectionEntry).toHaveBeenCalledWith({
+        expectedRevision: 10,
+        collectionId: "collection-1",
+        kind: "task",
+        rawText: "合集草稿保留",
+        collectionIds: [],
+        eventId: null,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByPlaceholderText("在合集中添加条目…")).toHaveProperty(
+        "value",
+        "",
+      ),
+    );
+    expect(screen.getByText("合集草稿保留")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("合集自有记录"));
+    const editInput = screen.getByLabelText("编辑条目内容");
+    expect(editInput).toHaveProperty("value", "合集自有记录");
+    fireEvent.change(editInput, { target: { value: "合集内容已更新" } });
+    bridge.updateEntry.mockResolvedValueOnce({
+      ...detailSnapshot,
+      revision: 12,
+      entries: detailSnapshot.entries.map((entry) =>
+        entry.id === "owned-1" ? { ...entry, text: "合集内容已更新" } : entry,
+      ),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存编辑" }));
+    await waitFor(() =>
+      expect(bridge.updateEntry).toHaveBeenCalledWith({
+        expectedRevision: 11,
+        entryId: "owned-1",
+        text: "合集内容已更新",
+        kind: null,
+      }),
+    );
+    await waitFor(() => expect(screen.queryByLabelText("编辑条目内容")).toBeNull());
+    expect(screen.getByText("合集内容已更新")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("合集内容已更新"));
+    fireEvent.change(screen.getByLabelText("编辑条目内容"), {
+      target: { value: "保存失败的草稿" },
+    });
+    bridge.updateEntry.mockRejectedValueOnce(new Error("编辑失败"));
+    fireEvent.click(screen.getByRole("button", { name: "保存编辑" }));
+    expect(await screen.findByText("编辑失败")).toBeTruthy();
+    expect(screen.getByLabelText("编辑条目内容")).toHaveProperty(
+      "value",
+      "保存失败的草稿",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "取消编辑" }));
+    expect(screen.queryByLabelText("编辑条目内容")).toBeNull();
+
+    const removedSnapshot: JournalSnapshot = {
+      ...detailSnapshot,
+      revision: 13,
+      entries: detailSnapshot.entries.map((entry) =>
+        entry.id === "task-child" ? { ...entry, collectionIds: [] } : entry,
+      ),
+    };
+    bridge.removeEntryFromCollection.mockResolvedValueOnce(removedSnapshot);
+    fireEvent.click(within(screen.getByTestId("entry-task-child")).getByRole("button", { name: "移出合集" }));
+    await waitFor(() =>
+      expect(bridge.removeEntryFromCollection).toHaveBeenCalledWith({
+        expectedRevision: 12,
+        entryId: "task-child",
+        collectionId: "collection-1",
+      }),
+    );
+    expect(await screen.findByText("已从合集移出，原记录仍保留在日志中")).toBeTruthy();
+    expect(screen.queryByTestId("entry-task-child")).toBeNull();
+    goPrimary("日志");
+    expect(screen.getByText("准备材料")).toBeTruthy();
+  });
+
+  it("edits collection references inline with atomic save retry and keeps panel state on failure", async () => {
+    const multiSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 12,
+      collections: [
+        ...baseSnapshot.collections,
+        {
+          id: "collection-2",
+          name: "学习",
+          isArchived: false,
+          createdAt: "2026-12-02T09:00:00.000Z",
+          updatedAt: "2026-12-02T09:00:00.000Z",
+        },
+        {
+          id: "collection-archived",
+          name: "旧合集",
+          isArchived: true,
+          createdAt: "2026-12-03T09:00:00.000Z",
+          updatedAt: "2026-12-03T09:00:00.000Z",
+        },
+      ],
+    };
+    const bridge = makeBridge(multiSnapshot);
+    await renderApp(bridge);
+    const noteRow = screen.getByTestId("entry-note-1");
+    fireEvent.click(within(noteRow).getByRole("button", { name: "合集" }));
+    const palette = screen.getByTestId("inline-palette-note-1");
+    expect(
+      within(palette).getByText("加入或移出合集：「灵感」"),
+    ).toBeTruthy();
+    expect(within(palette).queryByText("旧合集")).toBeNull();
+    const projectButton = within(palette).getByRole("button", { name: "项目" });
+    expect(projectButton.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(projectButton);
+    expect(
+      within(palette).getByRole("button", { name: "✓ 项目" }).getAttribute(
+        "aria-pressed",
+      ),
+    ).toBe("true");
+    fireEvent.click(within(palette).getByRole("button", { name: "学习" }));
+    expect(
+      within(palette).getByRole("button", { name: "✓ 学习" }).getAttribute(
+        "aria-pressed",
+      ),
+    ).toBe("true");
+
+    bridge.updateEntryCollections.mockRejectedValueOnce(new Error("合集不存在"));
+    fireEvent.click(within(palette).getByRole("button", { name: "完成" }));
+    expect(await screen.findByText("合集不存在")).toBeTruthy();
+    expect(bridge.updateEntryCollections).toHaveBeenCalledWith({
+      expectedRevision: 12,
+      entryId: "note-1",
+      collectionIds: ["collection-1", "collection-2"],
+    });
+    expect(
+      within(screen.getByTestId("inline-palette-note-1")).getByRole("button", {
+        name: "✓ 学习",
+      }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    bridge.updateEntryCollections.mockResolvedValueOnce({
+      ...multiSnapshot,
+      revision: 13,
+      entries: multiSnapshot.entries.map((entry) =>
+        entry.id === "note-1"
+          ? { ...entry, collectionIds: ["collection-1", "collection-2"] }
+          : entry,
+      ),
+    });
+    fireEvent.click(
+      within(screen.getByTestId("inline-palette-note-1")).getByRole("button", {
+        name: "完成",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("inline-palette-note-1")).toBeNull(),
+    );
+    expect(screen.getByTestId("entry-note-1").textContent).toContain(
+      "合集：项目、学习",
+    );
+
+    fireEvent.click(
+      within(screen.getByTestId("entry-note-1")).getByRole("button", {
+        name: "合集",
+      }),
+    );
+    const reopened = screen.getByTestId("inline-palette-note-1");
+    fireEvent.click(within(reopened).getByRole("button", { name: "✓ 项目" }));
+    bridge.updateEntryCollections.mockResolvedValueOnce({
+      ...multiSnapshot,
+      revision: 14,
+      entries: multiSnapshot.entries.map((entry) =>
+        entry.id === "note-1"
+          ? { ...entry, collectionIds: ["collection-2"] }
+          : entry,
+      ),
+    });
+    fireEvent.mouseDown(document.body);
+    await waitFor(() =>
+      expect(bridge.updateEntryCollections).toHaveBeenLastCalledWith({
+        expectedRevision: 13,
+        entryId: "note-1",
+        collectionIds: ["collection-2"],
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("inline-palette-note-1")).toBeNull(),
+    );
+    expect(screen.getByTestId("entry-note-1").textContent).toContain(
+      "合集：学习",
+    );
+  });
+
+  it("hides previous index results while a new keyword query is loading", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    goPrimary("索引");
+    expect(await screen.findByText("共 5 条索引")).toBeTruthy();
+    expect(screen.getByText("写周报")).toBeTruthy();
+    let resolveQuery: ((view: IndexView) => void) | undefined;
+    bridge.getIndex.mockImplementationOnce(
+      (request: IndexRequest) =>
+        new Promise<IndexView>((resolve) => {
+          resolveQuery = () => resolve(makeIndexView(baseSnapshot, request.query));
+        }),
+    );
+    fireEvent.change(screen.getByLabelText("搜索索引"), {
+      target: { value: "产品" },
+    });
+    expect(screen.getByText("正在载入索引…")).toBeTruthy();
+    expect(screen.queryByText("写周报")).toBeNull();
+    expect(screen.queryByText("共 5 条索引")).toBeNull();
+    await act(async () => {
+      resolveQuery?.(makeIndexView(baseSnapshot, "产品"));
+    });
+    expect(await screen.findByText("搜索「产品」：1 条结果")).toBeTruthy();
+    expect(screen.getByText("产品评审")).toBeTruthy();
+  });
+
+  it("searches the index, jumps in the same window and preserves drafts, query and scroll", async () => {
+    const indexEntries: JournalEntry[] = [
+      ...baseEntries,
+      makeEntry({
+        id: "monthly-note",
+        kind: "note",
+        text: "月度会议纪要",
+        location: { kind: "monthly", month: { year: 2026, month: 12 } },
+      }),
+      makeEntry({
+        id: "future-task",
+        kind: "task",
+        text: "未来月度复盘",
+        location: { kind: "future", month: { year: 2027, month: 1 } },
+      }),
+      makeEntry({
+        id: "collection-note",
+        kind: "note",
+        text: "合集论文记录",
+        location: { kind: "collection", collectionId: "collection-1" },
+      }),
+    ];
+    const indexSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 14,
+      entries: indexEntries,
+      dailyReflections: [
+        {
+          date: "2026-12-23",
+          text: "推进顺利的反思",
+          updatedAt: "2026-12-23T13:00:00.000Z",
+        },
+      ],
+      monthlyReflections: [
+        {
+          month: { year: 2026, month: 12 },
+          review: "十二月回顾内容",
+          nextFocus: "继续验证",
+          updatedAt: "2026-12-23T14:00:00.000Z",
+        },
+      ],
+    };
+    const bridge = makeBridge(indexSnapshot);
+    bridge.getIndex.mockImplementation(async (request: IndexRequest) =>
+      makeIndexView(indexSnapshot, request.query),
+    );
+    await renderApp(bridge);
+    fireEvent.change(screen.getByLabelText("快速记录内容"), {
+      target: { value: "索引跳转前草稿" },
+    });
+    goPrimary("索引");
+    expect(await screen.findByText("共 10 条索引")).toBeTruthy();
+    expect(screen.getByText("自动汇总 10 条记录")).toBeTruthy();
+    expect(screen.getByText("2026年12月（9）")).toBeTruthy();
+    expect(screen.getByText("2027年1月（1）")).toBeTruthy();
+
+    const area = document.querySelector(".scroll-area") as HTMLDivElement;
+    area.scrollTop = 48;
+    fireEvent.scroll(area);
+
+    fireEvent.change(screen.getByLabelText("搜索索引"), {
+      target: { value: "会议" },
+    });
+    expect(await screen.findByText("搜索「会议」：1 条结果")).toBeTruthy();
+    await waitFor(() =>
+      expect(bridge.getIndex).toHaveBeenLastCalledWith({ query: "会议" }),
+    );
+    expect(screen.getByText("月度会议纪要")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("搜索索引"), {
+      target: { value: "不存在" },
+    });
+    expect(await screen.findByText("没有找到匹配的记录。")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("搜索索引"), {
+      target: { value: "" },
+    });
+    expect(await screen.findByText("共 10 条索引")).toBeTruthy();
+
+    const openItem = (title: string) => {
+      const row = screen.getByText(title).closest(".index-row");
+      expect(row).toBeTruthy();
+      fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "打开" }));
+    };
+
+    openItem("月度会议纪要");
+    await waitFor(() =>
+      expect(screen.getByText("2026年12月 · 月日志")).toBeTruthy(),
+    );
+    expect(screen.getByRole("button", { name: "月日志" }).getAttribute("aria-pressed")).toBe("true");
+    goPrimary("索引");
+    expect(await screen.findByLabelText("搜索索引")).toHaveProperty("value", "");
+    await waitFor(() => expect(area.scrollTop).toBe(48));
+
+    fireEvent.change(screen.getByLabelText("搜索索引"), {
+      target: { value: "未来月度复盘" },
+    });
+    expect(await screen.findByText("未来月度复盘")).toBeTruthy();
+    openItem("未来月度复盘");
+    await waitFor(() =>
+      expect(screen.getByText("2027年1月 – 2027年6月")).toBeTruthy(),
+    );
+    expect(screen.getByRole("button", { name: "未来日志" }).getAttribute("aria-pressed")).toBe("true");
+
+    goPrimary("索引");
+    fireEvent.change(await screen.findByLabelText("搜索索引"), {
+      target: { value: "合集论文记录" },
+    });
+    expect(await screen.findByText("合集论文记录")).toBeTruthy();
+    openItem("合集论文记录");
+    expect(await screen.findByRole("heading", { name: "项目", level: 2 })).toBeTruthy();
+
+    goPrimary("索引");
+    fireEvent.change(await screen.findByLabelText("搜索索引"), {
+      target: { value: "明日任务" },
+    });
+    fireEvent.change(screen.getByLabelText("搜索索引"), {
+      target: { value: "明天任务" },
+    });
+    expect(await screen.findByText("明天任务")).toBeTruthy();
+    openItem("明天任务");
+    await waitFor(() =>
+      expect(screen.getByText(dateView("2026-12-24", 0).longDate)).toBeTruthy(),
+    );
+
+    goPrimary("日志");
+    fireEvent.click(screen.getByRole("button", { name: "日记" }));
+    fireEvent.click(screen.getByRole("button", { name: "‹ 前一天" }));
+    await waitFor(() =>
+      expect(screen.getByText(dateView("2026-12-23", 0).longDate)).toBeTruthy(),
+    );
+    expect(screen.getByLabelText("快速记录内容")).toHaveProperty(
+      "value",
+      "索引跳转前草稿",
+    );
+    goPrimary("索引");
+    expect(await screen.findByLabelText("搜索索引")).toHaveProperty(
+      "value",
+      "明天任务",
+    );
+  });
+
+  it("keeps collections and index readable while writes are disabled", async () => {
+    const readonlySnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      readOnly: true,
+      writable: false,
+      dataMode: "readOnlyPreview",
+    };
+    const bridge = makeBridge(readonlySnapshot);
+    bridge.getIndex.mockImplementation(async (request: IndexRequest) =>
+      makeIndexView(readonlySnapshot, request.query),
+    );
+    await renderApp(bridge);
+    goPrimary("合集");
+    expect(screen.getByRole("button", { name: "新建合集" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    const row = screen.getByTestId("collection-collection-1");
+    expect(within(row).getByRole("button", { name: "重命名" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(within(row).getByRole("button", { name: "归档" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(within(row).getByRole("button", { name: "删除" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    fireEvent.click(within(row).getByRole("button", { name: "打开" }));
+    expect(screen.getByPlaceholderText("在合集中添加条目…")).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(screen.getByRole("button", { name: "记录" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    goPrimary("索引");
+    expect(await screen.findByText("共 5 条索引")).toBeTruthy();
+    expect(screen.getByText("写周报")).toBeTruthy();
   });
 });

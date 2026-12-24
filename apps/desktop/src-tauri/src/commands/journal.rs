@@ -9,7 +9,7 @@ use std::path::Path;
 use tauri::State;
 use uuid::Uuid;
 
-fn snapshot_of(
+pub(crate) fn snapshot_of(
     session: &JournalSession,
     data_directory: &Path,
     mode: DataMode,

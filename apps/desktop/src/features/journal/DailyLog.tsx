@@ -117,6 +117,14 @@ export function DailyLog({
     if (await actions.deleteEntry(id)) closePalette();
   }
 
+  async function saveCollections(collectionIds: string[]) {
+    const entryId = palette?.entryId;
+    if (!entryId) return;
+    if (await actions.updateEntryCollections(entryId, collectionIds)) {
+      closePalette();
+    }
+  }
+
   async function pickDestination(
     destination: EntryDestination,
     action: InlineAction,
@@ -223,6 +231,8 @@ export function DailyLog({
                 onCancel={(id) => void cancelEntry(id)}
                 onMigrate={(id) => openPalette(entry, "migrate")}
                 onPlan={(id) => openPalette(entry, "plan")}
+                onEdit={(id, text) => actions.editEntry(id, text)}
+                onCollections={(id) => openPalette(entry, "collections")}
                 onDelete={(id) => void deleteEntry(id)}
               />
               {palette?.entryId === entry.id ? (
@@ -235,6 +245,8 @@ export function DailyLog({
                   error={palette.error}
                   disabled={!writable}
                   busy={busy}
+                  collections={snapshot.collections}
+                  onCompleteCollections={(ids) => void saveCollections(ids)}
                   onCancel={closePalette}
                   onRetry={retryPalette}
                   onPickDate={(date) =>

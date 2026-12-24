@@ -10,12 +10,21 @@ export interface RapidDraft {
   recordDate: string;
 }
 
+export interface CollectionFormState {
+  mode: "create" | "rename";
+  collectionId: string | null;
+  text: string;
+}
+
 export interface JournalUiState {
   primaryTab: PrimaryTab;
   journalMode: JournalMode;
   dailyDate: LocalDateView | null;
   monthlyMonth: JournalMonth | null;
   futureAnchor: JournalMonth | null;
+  collectionSelectedId: string | null;
+  collectionForm: CollectionFormState | null;
+  indexQuery: string;
   drafts: Record<string, RapidDraft>;
   scrollPositions: Record<string, number>;
 }
@@ -28,6 +37,9 @@ export type JournalUiAction =
   | { type: "setDailyDate"; date: LocalDateView }
   | { type: "setMonthlyMonth"; month: JournalMonth }
   | { type: "setFutureAnchor"; month: JournalMonth }
+  | { type: "setCollectionSelectedId"; collectionId: string | null }
+  | { type: "setCollectionForm"; form: CollectionFormState | null }
+  | { type: "setIndexQuery"; query: string }
   | { type: "updateDraft"; scope: string; patch: Partial<RapidDraft> }
   | { type: "clearDraftIfSubmitted"; scope: string; submittedText: string }
   | { type: "setScrollPosition"; key: string; top: number };
@@ -53,6 +65,10 @@ export function futureDraftScope(month: JournalMonth): string {
   return `future:${monthKey(month)}`;
 }
 
+export function collectionDraftScope(collectionId: string): string {
+  return `collection:${collectionId}`;
+}
+
 export const EMPTY_RAPID_DRAFT: RapidDraft = {
   text: "",
   kind: "task",
@@ -70,6 +86,9 @@ export function createInitialUiState(): JournalUiState {
     dailyDate: null,
     monthlyMonth: null,
     futureAnchor: null,
+    collectionSelectedId: null,
+    collectionForm: null,
+    indexQuery: "",
     drafts: {},
     scrollPositions: {},
   };
@@ -115,6 +134,28 @@ export function journalUiReducer(
         monthKey(action.month)
         ? state
         : { ...state, futureAnchor: action.month };
+    case "setCollectionSelectedId":
+      return state.collectionSelectedId === action.collectionId
+        ? state
+        : { ...state, collectionSelectedId: action.collectionId };
+    case "setCollectionForm": {
+      if (
+        state.collectionForm === action.form ||
+        (state.collectionForm &&
+          action.form &&
+          state.collectionForm.mode === action.form.mode &&
+          state.collectionForm.collectionId === action.form.collectionId &&
+          state.collectionForm.text === action.form.text)
+      ) {
+        return state;
+      }
+      if (!state.collectionForm && !action.form) return state;
+      return { ...state, collectionForm: action.form };
+    }
+    case "setIndexQuery":
+      return state.indexQuery === action.query
+        ? state
+        : { ...state, indexQuery: action.query };
     case "updateDraft": {
       const current = state.drafts[action.scope] ?? EMPTY_RAPID_DRAFT;
       const next = { ...current, ...action.patch };

@@ -547,6 +547,7 @@ dependencies = [
 name = "desktodo-contracts"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "desktodo-core",
  "desktodo-storage-json",
  "serde",

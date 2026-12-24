@@ -683,6 +683,57 @@ impl JournalData {
         true
     }
 
+    /// Atomically replaces the active collection references of an entry.
+    /// Existing references to archived collections are history and stay
+    /// intact; owner collections are implicit and cannot be added as a
+    /// reference. Invalid targets reject the whole edit before any mutation.
+    pub fn set_entry_collections(
+        &mut self,
+        entry_id: Uuid,
+        collection_ids: &[Uuid],
+        now: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        let Some(index) = self.entries.iter().position(|entry| entry.id == entry_id) else {
+            return Err("条目不存在".to_string());
+        };
+        let owner_id = self.entries[index].location.collection_id();
+        let mut requested: Vec<Uuid> = Vec::new();
+        for &id in collection_ids {
+            if Some(id) == owner_id || requested.contains(&id) {
+                continue;
+            }
+            let Some(collection) = self.collection(id) else {
+                return Err("合集不存在".to_string());
+            };
+            if collection.is_archived {
+                return Err("已归档合集不能新增引用".to_string());
+            }
+            requested.push(id);
+        }
+        let mut next: Vec<Uuid> = self.entries[index]
+            .collection_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                Some(*id) != owner_id
+                    && self
+                        .collection(*id)
+                        .is_some_and(|collection| collection.is_archived)
+            })
+            .collect();
+        for id in requested {
+            if !next.contains(&id) {
+                next.push(id);
+            }
+        }
+        if next == self.entries[index].collection_ids {
+            return Ok(false);
+        }
+        self.entries[index].collection_ids = next;
+        self.entries[index].updated_at = now;
+        Ok(true)
+    }
+
     // MARK: - Collection mutations
 
     pub fn add_collection(

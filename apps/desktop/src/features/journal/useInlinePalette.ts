@@ -44,6 +44,17 @@ export function useInlinePalette(
     request: TaskActionOptionsRequest,
   ) {
     const seq = ++requestSeq.current;
+    if (action === "collections") {
+      setPalette({
+        entryId,
+        action,
+        request,
+        options: null,
+        loading: false,
+        error: null,
+      });
+      return;
+    }
     setPalette({
       entryId,
       action,

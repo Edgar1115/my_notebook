@@ -1,6 +1,6 @@
 # 跨平台迁移准备与架构设计
 
-> 状态：阶段 0 数据安全修复已完成并推送 `codex/cross-platform-prep`（`9029e4f`）；阶段 1 已完成并推送 `codex/cross-platform-core`（`99b7b25`）；阶段 2.0 已在 `codex/cross-platform-ui` 完成写入安全基础并补充审查收尾提交（`f9ce42c`）；阶段 2.1 已完成主窗口、壳层导航、日记日期切换、快速记录、条目列表、完成任务/删除、写保护与失败反馈、修订号校验与命令层注册，其收尾修复已独立提交 `14c34a9`；阶段 2.2 已完成月日志、月度日历、月度查询与任务展示、未来日志月份卡片/范围管理、行内任务操作面板、批量迁移与双向关联，等待审查确认；阶段 2.3–2.6 尚未开始（不提前开发完整合集管理）。
+> 状态：阶段 0 数据安全修复已完成并推送 `codex/cross-platform-prep`（`9029e4f`）；阶段 1 已完成并推送 `codex/cross-platform-core`（`99b7b25`）；阶段 2.0 已在 `codex/cross-platform-ui` 完成写入安全基础并补充审查收尾提交（`f9ce42c`）；阶段 2.1 已完成主窗口、壳层导航、日记日期切换、快速记录、条目列表、完成任务/删除、写保护与失败反馈、修订号校验与命令层注册，其收尾修复已独立提交 `14c34a9`；阶段 2.2 已完成月日志、月度日历、月度查询与任务展示、未来日志月份卡片/范围管理、行内任务操作面板、批量迁移与双向关联，其审查收尾修复已独立提交 `a1cc4dc`；阶段 2.3 已完成合集管理与索引迁移（合集 CRUD/归档/删除确认、详情快速记录与行内编辑、引用与原子内联编辑、移出引用保留原记录、索引搜索与同窗口跳转、状态保留），阶段 2.4 尚未开始。
 >
 > 保留现有 Swift 项目完整可运行；不直接修改 `main`；不引入 SQLite、云同步、账户系统或移动端适配；不恢复已移除的番茄钟/周期任务/分类统计业务；不覆盖 Swift 原始用户数据目录。
 >
@@ -107,6 +107,16 @@
 - **行内操作面板**：`useInlinePalette.ts` 按任务状态从 Rust `get_task_action_options` 获取可执行动作；`InlineActionPanel.tsx` 在条目下方行内展开，支持迁移目标、计划日期/月份、移到未来月份、移除计划，默认目标由 options 直接推导，不弹出独立窗口；失败保留面板与草稿并显示反馈。
 - **条目操作与关联展示**：`JournalEntryRow.tsx` 按状态提供完成/取消/重开/迁移/计划/移到未来/删除，详情展示合集、事件、嵌套任务、迁移来源与迁移目标，验证迁移双向关联；`useInlinePalette` 与 `JournalInlinePalette` 文案、按钮与空态对照 Swift `MonthlyLogView` / `FutureLogView` / `JournalInlinePalette`。
 - **验证边界**：本地 macOS 实际通过 Rust workspace 测试、clippy、React Vitest/构建与 Tauri debug 构建及独立临时目录冒烟；Windows/Linux 与三平台完整结果以 GitHub Actions 对阶段 2.2 提交的实际记录为准。
+
+### 1.9 阶段 2.2 审查收尾与阶段 2.3 合集和索引实现
+
+- **迁移链与历史记录**：`JournalEntry::is_open_task` 排除存在 `migratedToId` 的记录；`set_task_state`/`toggle_task_completion`/`migrate_entry`/`move_entry` 拒绝重新激活历史迁移记录（`is_migration_history`），连续迁移保留 `migratedFromId`/`migratedToId` 双向链；前端 `JournalEntryRow.tsx` 同步隐藏重开、移到、迁移按钮；回归测试覆盖连续迁移、重复迁移、历史记录移动与跨重启恢复且不修改既有用户数据。
+- **部分迁移重试**：`JournalMigrationState::needs_retry()`（`pendingSources` 非空或问题包含“迁移失败”）与写保护 `canRetryMigration` 共同生成快照 `canRetryMigration`（只读预览恒为 false）；`SystemNotices` 在可写且无持久写保护时显示「重新尝试迁移」；重试仍调用 `retry_migration` 通过 `migrate_with_snapshot` 同锁返回快照和报告，失败/成功均幂等保护用户新增条目。
+- **异步快照与滚动**：`app/snapshotOrder.ts` 的 `shouldApplySnapshot` 以 revision 为主、请求序号为平局裁决，`App.tsx` 所有加载/刷新/写入结果统一走 `applySnapshot`；午夜刷新失败后在 `BACKGROUND_REFRESH_RETRY_MS` 后重试并保留历史日期草稿。月日志/未来日志通过 `useLayoutEffect` 在异步内容布局完成后调用 `onContentReady`，App 在等待期间清除截断滚动并忽略恢复阶段/程序化滚动事件，真实 Tauri WebView 冒烟验证通过。
+- **合集命令与规则**：`crates/desktodo-core` 新增 `JournalData::set_entry_collections`：校验条目存在、忽略归属合集、去重、拒绝不存在/已归档目标，保留已有归档引用，在修改前完成全部校验并在无变化时返回 `Ok(false)`。`commands/collections.rs` 注册 `create_collection`、`update_collection`、`archive_collection`、`delete_collection`、`add_collection_entry`、`update_entry`、`update_entry_collections`、`remove_entry_from_collection`、`get_index`；每个写入都校验 `expectedRevision` 并由 `JournalSession::write_with_snapshot` 或 `batch_with_snapshot` 原子提交（批量引用编辑整体成功或回滚），删除合集按 `LocalTimeZone` 把自有条目移到创建当天日记并清除引用。
+- **合集界面**：`features/journal/Collections.tsx` 实现列表/详情、名称校验、行内确认删除、归档恢复、详情快速记录、行内标题编辑（叉/勾、Enter/Esc、失焦提交、失败保留草稿）与引用移出；`JournalEntryRow.tsx` 增加「合集」「移出合集」操作；`InlineActionPanel.tsx` 增加合集勾选面板与框外保存，`useInlinePalette.ts` 对合集动作跳过目标日期选项加载；`uiState.ts` 保存合集选中项、表单草稿、合集快速记录草稿与索引查询。
+- **索引**：`IndexView::from_data` 映射 Rust Core `JournalIndexItem`，`IndexTargetView` 支持 daily/monthly/future/collection（`collectionId` camelCase）；`IndexPage.tsx` 跟踪已加载查询避免旧结果配新摘要，按月份分组展示，`App.tsx` 的 `jumpToIndexTarget` 在同一窗口设置目标日期/月份/合集并把目标页滚动归零，同时保留其他页面独立状态。
+- **验证**：本地 `cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets`（84 项）、Swift `swift test`（49 项）、`.build/debug/DeskTodo --self-test`（351 项）、前端 `vitest`（45 项）与 Vite 构建、Tauri debug 构建、独立临时目录启动及真实 Tauri WebView 合集/索引冒烟均通过；Windows/Linux 与三平台最终结果以本次 `codex/cross-platform-ui` 推送的 GitHub Actions 实际记录为准。
 
 ## 2. 数据兼容方案
 

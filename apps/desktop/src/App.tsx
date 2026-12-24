@@ -7,6 +7,7 @@ import {
 } from "react";
 import type {
   EntryDestination,
+  IndexTargetView,
   JournalMonth,
   JournalSnapshot,
   LocalDateView,
@@ -21,6 +22,7 @@ import {
 } from "./app/dateRefresh";
 import { shouldApplySnapshot } from "./app/snapshotOrder";
 import {
+  collectionDraftScope,
   dailyDraftScope,
   futureDraftScope,
   monthFromDate,
@@ -32,8 +34,10 @@ import {
   type RapidDraft,
 } from "./app/uiState";
 import { tauriJournalBridge, type JournalBridge } from "./bridge/journal";
+import { Collections } from "./features/journal/Collections";
 import { DailyLog } from "./features/journal/DailyLog";
 import { FutureLog } from "./features/journal/FutureLog";
+import { IndexPage } from "./features/journal/IndexPage";
 import { MonthlyLog } from "./features/journal/MonthlyLog";
 import type {
   Feedback,
@@ -53,7 +57,7 @@ const JOURNAL_MODES: { id: JournalMode; label: string }[] = [
   { id: "future", label: "未来日志" },
 ];
 
-const ASYNC_SCROLL_KEYS = new Set(["journal-monthly", "journal-future"]);
+const ASYNC_SCROLL_KEYS = new Set(["journal-monthly", "journal-future", "index"]);
 
 const FOOTER_SUMMARY: Record<PrimaryTab, string> = {
   journal: "日志 · 快速记录 • 任务  ○ 事件  – 笔记",
@@ -75,7 +79,16 @@ function mastheadStatus(snapshot: JournalSnapshot, activeTab: PrimaryTab): strin
     return archived > 0 ? `${active} 个合集 · ${archived} 个已归档` : `${active} 个合集`;
   }
   if (activeTab === "index") {
-    return "索引将在后续阶段迁移";
+    const indexableCount =
+      snapshot.entries.length +
+      snapshot.dailyReflections.filter((reflection) => reflection.text.length > 0).length +
+      snapshot.monthlyReflections.filter(
+        (reflection) =>
+          reflection.review.length > 0 || reflection.nextFocus.length > 0,
+      ).length;
+    return indexableCount === 0
+      ? "还没有可索引的记录"
+      : `自动汇总 ${indexableCount} 条记录`;
   }
   const todayEntries = snapshot.entries.filter(
     (entry) => entry.location.kind === "daily" && entry.location.date === snapshot.today.date,
@@ -88,17 +101,12 @@ function mastheadStatus(snapshot: JournalSnapshot, activeTab: PrimaryTab): strin
   return `今天 ${todayEntries.length} 条记录 · ${openTasks} 项未完成`;
 }
 
-function PlaceholderPage({ title, message }: { title: string; message: string }) {
-  return (
-    <section className="page placeholder-page" aria-label={title}>
-      <h2 className="page-title">{title}</h2>
-      <p className="hint">{message}</p>
-    </section>
-  );
-}
-
 function uniqueStrings(values: string[]): string[] {
   return [...new Set(values.filter((value) => value.trim().length > 0))];
+}
+
+function normalizeSingleLine(raw: string): string {
+  return raw.split(/\s+/).filter(Boolean).join(" ");
 }
 
 function SystemNotices({
@@ -420,12 +428,15 @@ export function App({
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
       if (event.key === "1") {
         event.preventDefault();
+        setFeedback(null);
         dispatch({ type: "setPrimaryTab", tab: "journal" });
       } else if (event.key === "2") {
         event.preventDefault();
+        setFeedback(null);
         dispatch({ type: "setPrimaryTab", tab: "collections" });
       } else if (event.key === "3") {
         event.preventDefault();
+        setFeedback(null);
         dispatch({ type: "setPrimaryTab", tab: "index" });
       }
     };
@@ -524,6 +535,76 @@ export function App({
     } finally {
       busyRef.current = false;
       setBusy(false);
+    }
+  }
+
+  async function handleAddCollectionEntry(
+    collectionId: string,
+    input: RapidLogSubmission,
+  ): Promise<boolean> {
+    const current = snapshotRef.current;
+    if (!current || busyRef.current) return false;
+    const scope = collectionDraftScope(collectionId);
+    busyRef.current = true;
+    setBusy(true);
+    const seq = nextRequestSeq();
+    try {
+      const next = await bridge.addCollectionEntry({
+        expectedRevision: current.revision,
+        collectionId,
+        kind: input.kind,
+        rawText: input.rawText,
+        collectionIds: [],
+        eventId: null,
+      });
+      applySnapshot(next, seq);
+      dispatch({
+        type: "clearDraftIfSubmitted",
+        scope,
+        submittedText: input.rawText,
+      });
+      setFeedback(null);
+      return true;
+    } catch (error: unknown) {
+      setFeedback({ tone: "error", text: errorMessage(error) });
+      await resyncSnapshot();
+      return false;
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  function jumpToIndexTarget(target: IndexTargetView) {
+    setFeedback(null);
+    switch (target.kind) {
+      case "daily":
+        dispatch({ type: "setScrollPosition", key: "journal-daily", top: 0 });
+        dispatch({ type: "setDailyDate", date: target.date });
+        dispatch({ type: "setJournalMode", mode: "daily" });
+        dispatch({ type: "setPrimaryTab", tab: "journal" });
+        break;
+      case "monthly":
+        dispatch({ type: "setScrollPosition", key: "journal-monthly", top: 0 });
+        dispatch({ type: "setMonthlyMonth", month: target.month });
+        dispatch({ type: "setJournalMode", mode: "monthly" });
+        dispatch({ type: "setPrimaryTab", tab: "journal" });
+        break;
+      case "future":
+        dispatch({ type: "setScrollPosition", key: "journal-future", top: 0 });
+        dispatch({ type: "setFutureAnchor", month: target.month });
+        dispatch({ type: "setJournalMode", mode: "future" });
+        dispatch({ type: "setPrimaryTab", tab: "journal" });
+        break;
+      case "collection":
+        dispatch({ type: "setScrollPosition", key: "collections", top: 0 });
+        dispatch({ type: "setCollectionForm", form: null });
+        dispatch({
+          type: "setCollectionSelectedId",
+          collectionId: target.collectionId,
+        });
+        dispatch({ type: "setPrimaryTab", tab: "collections" });
+        break;
     }
   }
 
@@ -680,6 +761,78 @@ export function App({
       bridge.getTaskActionOptions(request),
     loadMonthCalendar: (request) => bridge.getMonthCalendar(request),
     loadFutureRange: (request) => bridge.getFutureRange(request),
+    editEntry: (entryId, text) =>
+      runMutation((expectedRevision) =>
+        bridge.updateEntry({ expectedRevision, entryId, text, kind: null }),
+      ),
+    updateEntryCollections: (entryId, collectionIds) =>
+      runMutation((expectedRevision) =>
+        bridge.updateEntryCollections({
+          expectedRevision,
+          entryId,
+          collectionIds,
+        }),
+      ),
+    removeEntryFromCollection: (entryId, collectionId) =>
+      runMutation(
+        (expectedRevision) =>
+          bridge.removeEntryFromCollection({
+            expectedRevision,
+            entryId,
+            collectionId,
+          }),
+        { feedback: { tone: "info", text: "已从合集移出，原记录仍保留在日志中" } },
+      ),
+    createCollection: (name, colorHex) =>
+      runMutation(
+        (expectedRevision) =>
+          bridge.createCollection({ expectedRevision, name, colorHex }),
+        {
+          feedback: {
+            tone: "info",
+            text: `已创建合集：${normalizeSingleLine(name)}`,
+          },
+        },
+      ),
+    updateCollection: (collectionId, name, colorHex) =>
+      runMutation(
+        (expectedRevision) =>
+          bridge.updateCollection({
+            expectedRevision,
+            collectionId,
+            name,
+            colorHex,
+          }),
+        { feedback: { tone: "info", text: "已重命名合集" } },
+      ),
+    archiveCollection: (collectionId, archived) =>
+      runMutation(
+        (expectedRevision) =>
+          bridge.archiveCollection({
+            expectedRevision,
+            collectionId,
+            archived,
+          }),
+        {
+          feedback: {
+            tone: "info",
+            text: archived ? "已归档合集" : "已恢复合集",
+          },
+        },
+      ),
+    deleteCollection: (collectionId) =>
+      runMutation(
+        (expectedRevision) =>
+          bridge.deleteCollection({ expectedRevision, collectionId }),
+        {
+          feedback: {
+            tone: "info",
+            text: "已删除合集，条目仍保留在日志中",
+          },
+        },
+      ),
+    addCollectionEntry: handleAddCollectionEntry,
+    loadIndex: (request) => bridge.getIndex(request),
   };
 
   if (loadError) {
@@ -711,6 +864,10 @@ export function App({
   const monthlyMonth = ui.monthlyMonth ?? monthFromDate(dailyDate.date);
   const futureAnchor = ui.futureAnchor ?? monthFromDate(dailyDate.date);
   const monthlyDraft = selectDraft(ui, monthlyDraftScope(monthlyMonth));
+  const collectionDraft = selectDraft(
+    ui,
+    collectionDraftScope(ui.collectionSelectedId ?? ""),
+  );
   const canRetryMigration =
     !snapshot.readOnly &&
     (snapshot.canRetryMigration ||
@@ -748,7 +905,10 @@ export function App({
               type="button"
               className={`primary-tab${activeTab === tab.id ? " active" : ""}`}
               aria-current={activeTab === tab.id ? "page" : undefined}
-              onClick={() => dispatch({ type: "setPrimaryTab", tab: tab.id })}
+              onClick={() => {
+                setFeedback(null);
+                dispatch({ type: "setPrimaryTab", tab: tab.id });
+              }}
             >
               {tab.label}
             </button>
@@ -881,9 +1041,35 @@ export function App({
             )}
           </>
         ) : activeTab === "collections" ? (
-          <PlaceholderPage title="合集" message="合集将在后续阶段迁移。" />
+          <Collections
+            snapshot={snapshot}
+            actions={actions}
+            selectedId={ui.collectionSelectedId}
+            onSelectCollection={(collectionId) =>
+              dispatch({ type: "setCollectionSelectedId", collectionId })
+            }
+            form={ui.collectionForm}
+            onFormChange={(form) => dispatch({ type: "setCollectionForm", form })}
+            draft={collectionDraft}
+            onDraftChange={(patch) => {
+              if (!ui.collectionSelectedId) return;
+              dispatch({
+                type: "updateDraft",
+                scope: collectionDraftScope(ui.collectionSelectedId),
+                patch,
+              });
+            }}
+            busy={busy}
+          />
         ) : (
-          <PlaceholderPage title="索引" message="索引将在后续阶段迁移。" />
+          <IndexPage
+            snapshot={snapshot}
+            actions={actions}
+            query={ui.indexQuery}
+            onQueryChange={(query) => dispatch({ type: "setIndexQuery", query })}
+            onJump={jumpToIndexTarget}
+            onContentReady={markContentReady}
+          />
         )}
         </div>
       </div>

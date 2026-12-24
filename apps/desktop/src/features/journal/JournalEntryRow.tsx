@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { JournalEntry, JournalEntryLocation } from "@desktodo/contracts";
 
 const KIND_SYMBOL: Record<string, string> = {
@@ -88,6 +88,22 @@ function detailText(
   return parts.join(" · ");
 }
 
+function isComposingKey(
+  event: KeyboardEvent<HTMLInputElement>,
+  compositionRef: React.RefObject<boolean>,
+): boolean {
+  return (
+    compositionRef.current ||
+    event.nativeEvent.isComposing === true ||
+    event.nativeEvent.keyCode === 229 ||
+    event.keyCode === 229
+  );
+}
+
+function normalizeSingleLine(raw: string): string {
+  return raw.split(/\s+/).filter(Boolean).join(" ");
+}
+
 export function JournalEntryRow({
   entry,
   nested,
@@ -102,6 +118,9 @@ export function JournalEntryRow({
   onMigrate,
   onPlan,
   onMove,
+  onEdit,
+  onCollections,
+  onRemoveFromCollection,
   onDelete,
 }: {
   entry: JournalEntry;
@@ -117,13 +136,26 @@ export function JournalEntryRow({
   onMigrate?: (entryId: string) => void;
   onPlan?: (entryId: string) => void;
   onMove?: (entryId: string) => void;
+  onEdit?: (entryId: string, text: string) => Promise<boolean>;
+  onCollections?: (entryId: string) => void;
+  onRemoveFromCollection?: (entryId: string) => void;
   onDelete: (entryId: string) => void;
 }) {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(entry.text);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const editInputRef = useRef<HTMLInputElement>(null);
+  const compositionRef = useRef(false);
 
   useEffect(() => {
-    if (!writable) setConfirmingDelete(false);
-  }, [writable]);
+    if (!writable || busy) {
+      setConfirmingDelete(false);
+    }
+    if (!writable) {
+      setEditing(false);
+    }
+  }, [writable, busy]);
 
   const disabled = !writable || busy;
   const isDone =
@@ -148,6 +180,34 @@ export function JournalEntryRow({
     !entry.migratedToId;
   const canMove = Boolean(onMove) && !isMigrationHistory;
 
+  function startEditing() {
+    if (!onEdit || disabled) return;
+    setDraft(entry.text);
+    setEditing(true);
+    setConfirmingDelete(false);
+  }
+
+  function cancelEditing() {
+    setDraft(entry.text);
+    setEditing(false);
+  }
+
+  async function saveEditing() {
+    if (!onEdit || savingEdit) return;
+    const normalized = normalizeSingleLine(draft);
+    if (!normalized || normalized === entry.text) {
+      cancelEditing();
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      const accepted = await onEdit(entry.id, draft);
+      if (accepted) setEditing(false);
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
   return (
     <article
       className={`entry-row${nested ? " nested" : ""}`}
@@ -161,7 +221,77 @@ export function JournalEntryRow({
       >
         {symbol}
       </span>
-      <p className={`entry-text${isDone ? " done" : ""}`}>{entry.text}</p>
+      {editing ? (
+        <div
+          className="entry-edit"
+          onBlur={(event) => {
+            const next = event.relatedTarget as Node | null;
+            if (next && event.currentTarget.contains(next)) return;
+            void saveEditing();
+          }}
+        >
+          <input
+            ref={editInputRef}
+            className="entry-edit-input"
+            type="text"
+            aria-label="编辑条目内容"
+            value={draft}
+            disabled={savingEdit || busy}
+            autoComplete="off"
+            spellCheck={false}
+            autoFocus
+            onChange={(event) => setDraft(event.target.value)}
+            onCompositionStart={() => {
+              compositionRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              compositionRef.current = false;
+            }}
+            onKeyDown={(event) => {
+              if (isComposingKey(event, compositionRef)) return;
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void saveEditing();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                cancelEditing();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="pill-button entry-edit-button"
+            aria-label="取消编辑"
+            title="取消编辑"
+            disabled={savingEdit}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={cancelEditing}
+          >
+            ×
+          </button>
+          <button
+            type="button"
+            className="pill-button prominent entry-edit-button"
+            aria-label="保存编辑"
+            title="保存编辑"
+            disabled={savingEdit || busy}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => void saveEditing()}
+          >
+            ✓
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className={`entry-text entry-text-button${isDone ? " done" : ""}`}
+          onClick={startEditing}
+          disabled={!onEdit || disabled}
+          title={onEdit ? "编辑条目内容" : undefined}
+        >
+          {entry.text}
+        </button>
+      )}
       {detail ? <p className="entry-detail">{detail}</p> : null}
 
       {confirmingDelete ? (
@@ -191,7 +321,7 @@ export function JournalEntryRow({
             </button>
           </div>
         </div>
-      ) : (
+      ) : editing ? null : (
         <div className="entry-actions">
           {isOpenTask && onComplete ? (
             <button
@@ -251,6 +381,26 @@ export function JournalEntryRow({
               onClick={() => onMove?.(entry.id)}
             >
               移到
+            </button>
+          ) : null}
+          {onCollections ? (
+            <button
+              type="button"
+              className="pill-button"
+              disabled={disabled}
+              onClick={() => onCollections(entry.id)}
+            >
+              合集
+            </button>
+          ) : null}
+          {onRemoveFromCollection ? (
+            <button
+              type="button"
+              className="pill-button"
+              disabled={disabled}
+              onClick={() => onRemoveFromCollection(entry.id)}
+            >
+              移出合集
             </button>
           ) : null}
           <button

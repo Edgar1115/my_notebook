@@ -1,11 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   COMMANDS,
+  type AddCollectionEntryRequest,
   type AddFutureEntryRequest,
   type AddMonthlyEntryRequest,
   type AddRapidEntryRequest,
+  type ArchiveCollectionRequest,
   type CancelEntryRequest,
+  type CreateCollectionRequest,
+  type DeleteCollectionRequest,
   type DeleteEntryRequest,
+  type IndexRequest,
+  type IndexView,
+  type RemoveEntryFromCollectionRequest,
+  type UpdateCollectionRequest,
+  type UpdateEntryCollectionsRequest,
+  type UpdateEntryRequest,
   type FutureRangeRequest,
   type FutureRangeView,
   type JournalSnapshot,
@@ -56,6 +66,19 @@ export interface JournalBridge {
   getTaskActionOptions: (
     request: TaskActionOptionsRequest,
   ) => Promise<TaskActionOptionsView>;
+  createCollection: (request: CreateCollectionRequest) => Promise<JournalSnapshot>;
+  updateCollection: (request: UpdateCollectionRequest) => Promise<JournalSnapshot>;
+  archiveCollection: (request: ArchiveCollectionRequest) => Promise<JournalSnapshot>;
+  deleteCollection: (request: DeleteCollectionRequest) => Promise<JournalSnapshot>;
+  addCollectionEntry: (request: AddCollectionEntryRequest) => Promise<JournalSnapshot>;
+  updateEntry: (request: UpdateEntryRequest) => Promise<JournalSnapshot>;
+  updateEntryCollections: (
+    request: UpdateEntryCollectionsRequest,
+  ) => Promise<JournalSnapshot>;
+  removeEntryFromCollection: (
+    request: RemoveEntryFromCollectionRequest,
+  ) => Promise<JournalSnapshot>;
+  getIndex: (request: IndexRequest) => Promise<IndexView>;
 }
 
 export const tauriJournalBridge: JournalBridge = {
@@ -93,4 +116,21 @@ export const tauriJournalBridge: JournalBridge = {
     invoke<FutureRangeView>(COMMANDS.getFutureRange, { request }),
   getTaskActionOptions: (request) =>
     invoke<TaskActionOptionsView>(COMMANDS.getTaskActionOptions, { request }),
+  createCollection: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.createCollection, { request }),
+  updateCollection: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.updateCollection, { request }),
+  archiveCollection: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.archiveCollection, { request }),
+  deleteCollection: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.deleteCollection, { request }),
+  addCollectionEntry: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.addCollectionEntry, { request }),
+  updateEntry: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.updateEntry, { request }),
+  updateEntryCollections: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.updateEntryCollections, { request }),
+  removeEntryFromCollection: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.removeEntryFromCollection, { request }),
+  getIndex: (request) => invoke<IndexView>(COMMANDS.getIndex, { request }),
 };

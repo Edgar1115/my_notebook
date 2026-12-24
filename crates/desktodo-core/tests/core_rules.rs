@@ -688,3 +688,88 @@ fn monthly_open_task_query_only_includes_daily_tasks_in_the_month() {
     assert!(!ids.contains(&future_open.id));
     assert!(!ids.contains(&other_month.id));
 }
+
+#[test]
+fn entry_collection_reference_edits_are_atomic_and_preserve_archived_history() {
+    let mut journal = JournalData::default();
+    let now = Utc
+        .with_ymd_and_hms(2026, 12, 23, 12, 0, 0)
+        .single()
+        .unwrap();
+    let first = journal.add_collection("第一", None, now).unwrap();
+    let second = journal.add_collection("第二", None, now).unwrap();
+    let archived = journal.add_collection("归档", None, now).unwrap();
+    let entry = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "跨合集记录",
+            JournalEntryLocation::Daily {
+                date: LocalDate::new(2026, 12, 23),
+            },
+            &[first.id, archived.id],
+            None,
+            now,
+        )
+        .unwrap();
+    assert!(journal.archive_collection(archived.id, true, now));
+    assert_eq!(
+        journal.set_entry_collections(entry.id, &[second.id], now),
+        Ok(true)
+    );
+    let updated = journal.entry(entry.id).unwrap();
+    assert_eq!(updated.collection_ids, vec![archived.id, second.id]);
+    assert_eq!(
+        journal.set_entry_collections(entry.id, &[second.id], now),
+        Ok(false),
+        "repeating the same active set is a no-op"
+    );
+    let before = journal.clone();
+    assert_eq!(
+        journal.set_entry_collections(entry.id, &[second.id, Uuid::new_v4()], now),
+        Err("合集不存在".to_string())
+    );
+    assert_eq!(
+        journal, before,
+        "an invalid target rolls back the whole edit"
+    );
+    assert_eq!(
+        journal.set_entry_collections(entry.id, &[archived.id], now),
+        Err("已归档合集不能新增引用".to_string())
+    );
+    assert_eq!(journal, before);
+
+    let owned = journal
+        .add_entry(
+            JournalEntryKind::Note,
+            "合集自有条目",
+            JournalEntryLocation::Collection {
+                collection_id: first.id,
+            },
+            &[],
+            None,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        journal.set_entry_collections(owned.id, &[first.id], now),
+        Ok(false),
+        "owner collection is implicit, not a reference"
+    );
+    assert_eq!(
+        journal.set_entry_collections(owned.id, &[second.id], now),
+        Ok(true)
+    );
+    assert_eq!(
+        journal.entry(owned.id).unwrap().collection_ids,
+        vec![second.id]
+    );
+    assert!(journal.delete_collection(first.id, now, 480));
+    let moved = journal.entry(owned.id).unwrap();
+    assert_eq!(
+        moved.location,
+        JournalEntryLocation::Daily {
+            date: LocalDate::new(2026, 12, 23)
+        }
+    );
+    assert_eq!(moved.collection_ids, vec![second.id]);
+}

@@ -157,6 +157,14 @@ export function FutureLog({
     if (await actions.deleteEntry(id)) closePalette();
   }
 
+  async function saveCollections(collectionIds: string[]) {
+    const entryId = palette?.entryId;
+    if (!entryId) return;
+    if (await actions.updateEntryCollections(entryId, collectionIds)) {
+      closePalette();
+    }
+  }
+
   async function pickDestination(
     destination: EntryDestination,
     action: InlineAction,
@@ -221,6 +229,8 @@ export function FutureLog({
                   onMigrate={() => openPalette(entry, "migrate")}
                   onPlan={() => openPalette(entry, "plan")}
                   onMove={() => openPalette(entry, "move")}
+                  onEdit={(id, text) => actions.editEntry(id, text)}
+                  onCollections={(id) => openPalette(entry, "collections")}
                   onDelete={(id) => void deleteEntry(id)}
                 />
                 {palette?.entryId === entry.id ? (
@@ -233,6 +243,8 @@ export function FutureLog({
                     error={palette.error}
                     disabled={!writable}
                     busy={busy}
+                    collections={snapshot.collections}
+                    onCompleteCollections={(ids) => void saveCollections(ids)}
                     onCancel={closePalette}
                     onRetry={retryPalette}
                     onPickDate={(date) =>
