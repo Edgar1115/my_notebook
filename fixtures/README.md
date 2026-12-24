@@ -56,10 +56,16 @@ Both stacks must load or migrate the same files with the same observable result.
 | `journal/corrupt.json` | Unparseable JSON | Copied to a unique `journal.corrupt-<epoch>[-n].json` backup, then the store starts empty; existing backups are never deleted. |
 | `legacy/todos-v1.json` | Legacy `todos.json` v1 | 2 items (open + completed) migrated as dated tasks with original IDs and read-only legacy detail. |
 | `legacy/weekly-plans-v1.json` | Legacy `weekly-plans.json` v1 | 1 category, 1 recurring template, 2 weeks (1 reviewed with execution/manual/actual minutes, 1 exception-only). Migrates to 1 occurrence task, 1 archived template note, 1 archive note, 1 monthly reflection and 3 collections; raw timing/exception history is retained. If the target month already has a user monthly reflection, merge in place with the markers above and keep one monthly reflection. |
+| `compat/cross-language-v1.json` | Shared cross-language manifest | Machine-readable expected summary loaded by both Swift and Rust compatibility tests: full-journal UUIDs/timestamps/state/collection references/event assignment/migration links/reflections/raw legacy detail; lossless legacy migration summary; and success/failure classification for all compatibility fixtures. |
 
 ## Ownership
 
-- `tests` in Swift read these files from the repository root (`fixtures/`).
-- Future Rust core tests and TypeScript contract tests should read the same
-  directory; do not fork copies per stack. Schema changes require updating this
-  README, fixtures and both test suites together.
+- Swift tests (`Tests/DeskTodoCoreTests/`) and Rust tests
+  (`crates/desktodo-storage-json/tests/`) read these files directly from the
+  repository root (`fixtures/`); TypeScript contract tests use the Rust-generated
+  contract. Do not fork copies per stack.
+- `fixtures/compat/cross-language-v1.json` is the shared expectation manifest:
+  `CrossLanguageCompatibilityTests.swift` and `cross_language_compat.rs` both
+  decode it and assert the same semantic summary and failure classifications.
+  Schema changes require updating this README, fixtures and both test suites
+  together.

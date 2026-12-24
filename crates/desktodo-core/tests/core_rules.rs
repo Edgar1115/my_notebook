@@ -1,0 +1,463 @@
+use chrono::{TimeZone, Utc};
+use desktodo_core::*;
+
+fn at(year: i32, month: u32, day: u32, hour: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(year, month, day, hour, 0, 0)
+        .single()
+        .unwrap()
+}
+
+fn empty() -> JournalData {
+    JournalData::default()
+}
+
+#[test]
+fn rapid_log_parser_matches_swift_rules() {
+    let parse = |raw: &str| parse_rapid_log(raw, JournalEntryKind::Task);
+    assert_eq!(
+        parse("• 买牛奶"),
+        Some(RapidLogInput {
+            kind: JournalEntryKind::Task,
+            text: "买牛奶".into()
+        })
+    );
+    assert_eq!(
+        parse("○ 开会"),
+        Some(RapidLogInput {
+            kind: JournalEntryKind::Event,
+            text: "开会".into()
+        })
+    );
+    assert_eq!(
+        parse("– 一个想法"),
+        Some(RapidLogInput {
+            kind: JournalEntryKind::Note,
+            text: "一个想法".into()
+        })
+    );
+    assert_eq!(
+        parse("•买牛奶"),
+        Some(RapidLogInput {
+            kind: JournalEntryKind::Task,
+            text: "买牛奶".into()
+        })
+    );
+    assert_eq!(
+        parse("普通任务"),
+        Some(RapidLogInput {
+            kind: JournalEntryKind::Task,
+            text: "普通任务".into()
+        })
+    );
+    assert_eq!(
+        parse("- [ ] 完成迁移"),
+        Some(RapidLogInput {
+            kind: JournalEntryKind::Task,
+            text: "完成迁移".into()
+        })
+    );
+    assert_eq!(
+        parse("事件:  多  空格 "),
+        Some(RapidLogInput {
+            kind: JournalEntryKind::Event,
+            text: "多 空格".into()
+        })
+    );
+    assert_eq!(
+        parse_rapid_log("普通笔记", JournalEntryKind::Note),
+        Some(RapidLogInput {
+            kind: JournalEntryKind::Note,
+            text: "普通笔记".into()
+        })
+    );
+    assert_eq!(parse("   "), None);
+    assert_eq!(parse("•   "), None);
+    assert_eq!(parse("•"), None);
+}
+
+#[test]
+fn month_and_date_arithmetic_validation() {
+    let month = JournalMonth::new(2026, 12);
+    assert_eq!(month.iso(), "2026-12");
+    assert_eq!(month.adding_months(1), JournalMonth::new(2027, 1));
+    assert_eq!(month.adding_months(-11), JournalMonth::new(2026, 1));
+    assert_eq!(month.day_count(), 31);
+    assert_eq!(JournalMonth::new(2024, 2).day_count(), 29);
+    assert_eq!(JournalMonth::from_iso("2026-12"), Some(month));
+    assert_eq!(JournalMonth::from_iso("2026-13"), None);
+    assert_eq!(
+        LocalDate::from_iso("2026-12-23"),
+        Some(LocalDate::new(2026, 12, 23))
+    );
+    assert_eq!(LocalDate::from_iso("2026-02-29"), None);
+    assert_eq!(
+        LocalDate::new(2024, 2, 29).adding_days(1),
+        LocalDate::new(2024, 3, 1)
+    );
+    assert_eq!(
+        JournalMonth::from_date(LocalDate::new(2026, 1, 5)),
+        JournalMonth::new(2026, 1)
+    );
+}
+
+#[test]
+fn entries_states_migration_and_relations() {
+    let mut journal = empty();
+    let day1 = LocalDate::new(2026, 12, 23);
+    let day2 = LocalDate::new(2026, 12, 24);
+    let t0 = at(2026, 12, 23, 12);
+
+    let task = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "  写周报 ",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let event = journal
+        .add_entry(
+            JournalEntryKind::Event,
+            "开会",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let note = journal
+        .add_entry(
+            JournalEntryKind::Note,
+            "想法",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert_eq!(task.text, "写周报");
+    assert_eq!(
+        journal
+            .daily_entries(day1)
+            .iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        vec![task.id, event.id, note.id]
+    );
+    assert!(journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "   ",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            None,
+            t0
+        )
+        .is_none());
+
+    assert!(journal.toggle_task_completion(task.id, t0));
+    assert_eq!(
+        journal.entry(task.id).unwrap().state,
+        JournalEntryState::Completed
+    );
+    assert!(journal.toggle_task_completion(task.id, t0));
+    assert_eq!(
+        journal.entry(task.id).unwrap().state,
+        JournalEntryState::Open
+    );
+    assert!(!journal.toggle_task_completion(event.id, t0));
+    assert!(!journal.cancel_entry(event.id, t0));
+    assert!(!journal.cancel_entry(note.id, t0));
+    assert!(journal.cancel_entry(task.id, t0));
+    assert_eq!(
+        journal.entry(task.id).unwrap().state,
+        JournalEntryState::Cancelled
+    );
+    assert!(journal.reopen_entry(task.id, t0));
+    assert_eq!(
+        journal.entry(task.id).unwrap().state,
+        JournalEntryState::Open
+    );
+    assert!(journal.set_task_state(task.id, JournalEntryState::Completed, t0));
+    assert!(journal.reopen_entry(task.id, t0));
+    assert!(!journal.set_task_state(task.id, JournalEntryState::Migrated, t0));
+
+    // Task/event assignment only allows tasks pointing at actual events.
+    assert!(journal.set_task_event(task.id, Some(event.id), t0));
+    assert_eq!(journal.tasks_assigned_to_event(event.id)[0].id, task.id);
+    assert!(!journal.set_task_event(note.id, Some(event.id), t0));
+    assert!(!journal.set_task_event(task.id, Some(note.id), t0));
+    assert!(!journal.set_task_event(task.id, Some(event.id), t0));
+    assert!(journal
+        .add_entry(
+            JournalEntryKind::Note,
+            "note",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            Some(event.id),
+            t0
+        )
+        .is_none());
+
+    // Migration keeps the source, links both directions and carries event.
+    let migrated = journal
+        .migrate_entry(task.id, JournalEntryLocation::Daily { date: day2 }, t0)
+        .unwrap();
+    let source = journal.entry(task.id).unwrap();
+    assert_eq!(source.state, JournalEntryState::Migrated);
+    assert_eq!(source.migrated_to_id, Some(migrated.id));
+    assert_eq!(migrated.migrated_from_id, Some(task.id));
+    assert_eq!(migrated.event_id, Some(event.id));
+    assert_eq!(
+        migrated.location,
+        JournalEntryLocation::Daily { date: day2 }
+    );
+
+    // Future destination marks source scheduled; moving back reopens a scheduled task.
+    let future = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "未来任务",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let future_dest = JournalEntryLocation::Future {
+        month: JournalMonth::new(2027, 1),
+    };
+    let target = journal
+        .migrate_entry(future.id, future_dest.clone(), t0)
+        .unwrap();
+    assert_eq!(
+        journal.entry(future.id).unwrap().state,
+        JournalEntryState::Scheduled
+    );
+    assert_eq!(target.location, future_dest);
+    assert!(journal.move_entry(future.id, JournalEntryLocation::Daily { date: day2 }, t0));
+    assert_eq!(
+        journal.entry(future.id).unwrap().state,
+        JournalEntryState::Open
+    );
+
+    // Deleting an event detaches assigned tasks.
+    let another = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "归属任务",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            Some(event.id),
+            t0,
+        )
+        .unwrap();
+    assert!(journal.delete_entry(event.id, t0));
+    assert_eq!(journal.entry(another.id).unwrap().event_id, None);
+
+    // Changing an event to another kind also detaches assigned tasks.
+    let event2 = journal
+        .add_entry(
+            JournalEntryKind::Event,
+            "事件二",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let assigned = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "任务二",
+            JournalEntryLocation::Daily { date: day1 },
+            &[],
+            Some(event2.id),
+            t0,
+        )
+        .unwrap();
+    assert!(journal.update_entry(event2.id, None, Some(JournalEntryKind::Note), t0));
+    assert_eq!(journal.entry(assigned.id).unwrap().event_id, None);
+    assert_eq!(
+        journal.entry(event2.id).unwrap().state,
+        JournalEntryState::Open
+    );
+}
+
+#[test]
+fn collections_references_and_deletion_rules() {
+    let mut journal = empty();
+    let t0 = at(2026, 12, 23, 12);
+    let reading = journal
+        .add_collection("  阅读 ", Some("#b4690e"), t0)
+        .unwrap();
+    assert_eq!(reading.name, "阅读");
+    assert_eq!(reading.color_hex.as_deref(), Some("#B4690E"));
+    assert!(journal.add_collection("阅读", None, t0).is_none());
+    assert!(journal.add_collection("   ", None, t0).is_none());
+    let project = journal.add_collection("项目", None, t0).unwrap();
+    assert!(journal
+        .update_collection(project.id, "阅读", None, t0)
+        .eq(&false));
+    assert!(journal.update_collection(project.id, "项目二", Some("bad"), t0));
+    assert_eq!(journal.collection(project.id).unwrap().color_hex, None);
+
+    let day = LocalDate::new(2026, 12, 23);
+    let note = journal
+        .add_entry(
+            JournalEntryKind::Note,
+            "参考",
+            JournalEntryLocation::Daily { date: day },
+            &[reading.id, reading.id, reading.id],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert_eq!(note.collection_ids, vec![reading.id]);
+    let owned = journal
+        .add_entry(
+            JournalEntryKind::Note,
+            "合集条目",
+            JournalEntryLocation::Collection {
+                collection_id: reading.id,
+            },
+            &[reading.id, project.id],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert_eq!(owned.collection_ids, vec![project.id]);
+    assert_eq!(
+        journal
+            .collection_entries(reading.id)
+            .iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        vec![note.id, owned.id]
+    );
+    assert!(!journal.add_entry_to_collection(note.id, reading.id, t0));
+    assert!(journal.add_entry_to_collection(note.id, project.id, t0));
+    assert!(journal.remove_entry_from_collection(note.id, project.id, t0));
+    assert!(!journal.remove_entry_from_collection(note.id, project.id, t0));
+
+    assert!(journal.archive_collection(project.id, true, t0));
+    assert!(journal
+        .add_entry(
+            JournalEntryKind::Note,
+            "归档引用",
+            JournalEntryLocation::Daily { date: day },
+            &[project.id],
+            None,
+            t0,
+        )
+        .is_none());
+    let owned_archived = journal
+        .add_entry(
+            JournalEntryKind::Note,
+            "归档合集内",
+            JournalEntryLocation::Collection {
+                collection_id: project.id,
+            },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert!(journal.delete_collection(reading.id, t0, 0));
+    assert!(journal.collection(reading.id).is_none());
+    let moved = journal.entry(owned.id).unwrap();
+    assert_eq!(moved.location, JournalEntryLocation::Daily { date: day });
+    assert_eq!(moved.collection_ids, vec![project.id]);
+    assert!(journal.entry(note.id).unwrap().collection_ids.is_empty());
+    assert!(journal.entry(owned_archived.id).is_some());
+}
+
+#[test]
+fn reflections_index_and_search_match_swift_rules() {
+    let mut journal = empty();
+    let day = LocalDate::new(2026, 12, 23);
+    let month = JournalMonth::new(2026, 12);
+    let t0 = at(2026, 12, 23, 12);
+    assert_eq!(
+        journal.save_daily_reflection(day, " 今天很专注 \n", t0),
+        JournalSaveOutcome::Saved
+    );
+    assert_eq!(
+        journal.save_daily_reflection(day, "今天很专注", t0),
+        JournalSaveOutcome::Unchanged
+    );
+    assert_eq!(
+        journal.save_daily_reflection(day, "   ", t0),
+        JournalSaveOutcome::Saved
+    );
+    assert!(journal.daily_reflection(day).is_none());
+    assert_eq!(
+        journal.save_daily_reflection(day, "今天很专注", t0),
+        JournalSaveOutcome::Saved
+    );
+
+    assert_eq!(
+        journal.save_monthly_reflection(month, "本月完成", "下月早起", t0),
+        JournalSaveOutcome::Saved
+    );
+    assert_eq!(
+        journal.save_monthly_reflection(month, " 本月完成 ", "下月早起", t0),
+        JournalSaveOutcome::Unchanged
+    );
+    assert_eq!(
+        journal.save_monthly_reflection(month, "", "下月早起", t0),
+        JournalSaveOutcome::Saved
+    );
+    assert_eq!(journal.monthly_reflections.len(), 1);
+    assert_eq!(
+        journal.save_monthly_reflection(month, "", "", t0),
+        JournalSaveOutcome::Saved
+    );
+    assert!(journal.monthly_reflections.is_empty());
+
+    let event = journal
+        .add_entry(
+            JournalEntryKind::Event,
+            "项目启动会",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let task = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "准备答辩 PPT",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert!(journal.set_task_event(task.id, Some(event.id), t0));
+    assert!(journal.toggle_task_completion(task.id, t0));
+    journal.save_monthly_reflection(month, "月度复盘内容", "继续验证", t0);
+
+    let items = journal.index_items("", 0);
+    assert!(items
+        .iter()
+        .any(|item| item.id == format!("entry-{}", task.id.to_string().to_uppercase())));
+    let task_item = items
+        .iter()
+        .find(|item| item.entry_id == Some(task.id))
+        .unwrap();
+    assert!(task_item.detail.contains("归属事件：项目启动会"));
+    assert_eq!(task_item.target, JournalIndexTarget::Daily(day));
+    assert_eq!(items.iter().filter(|item| item.is_reflection).count(), 2);
+    let event_search = journal.index_items("项目启动会", 0);
+    assert!(event_search
+        .iter()
+        .any(|item| item.entry_id == Some(task.id)));
+    let monthly_search = journal.index_items("月度复盘内容", 0);
+    assert_eq!(monthly_search.len(), 1);
+    assert_eq!(monthly_search[0].target, JournalIndexTarget::Monthly(month));
+    assert!(journal.index_items("不存在的关键字", 0).is_empty());
+}

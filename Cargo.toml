@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/desktodo-core",
+  "crates/desktodo-storage-json",
+  "packages/contracts",
+  "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = { version = "1.30.0", features = ["serde", "v4"] }
+chrono = { version = "0.4.46", default-features = false, features = ["serde", "clock", "std"] }
+thiserror = "2.0.24"
+tempfile = "3.27.0"

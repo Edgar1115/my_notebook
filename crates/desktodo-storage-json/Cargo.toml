@@ -1,0 +1,15 @@
+[package]
+name = "desktodo-storage-json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+desktodo-core = { path = "../desktodo-core" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
