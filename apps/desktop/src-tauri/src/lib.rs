@@ -43,7 +43,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::journal::get_journal_snapshot
+            commands::journal::get_journal_snapshot,
+            commands::journal::reload_journal,
+            commands::journal::retry_migration,
+            commands::journal::add_rapid_entry,
+            commands::journal::toggle_task_completion,
+            commands::journal::delete_entry,
+            commands::journal::shift_local_date
         ])
         .run(tauri::generate_context!())
         .expect("error while running DeskTodo Tauri preview");

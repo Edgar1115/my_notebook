@@ -264,12 +264,40 @@ impl LocalDate {
         NaiveDate::from_ymd_opt(self.year, self.month, self.day)
     }
 
+    pub fn checked_adding_days(&self, days: i64) -> Option<Self> {
+        let date = self.to_naive()?;
+        let delta = chrono::Duration::try_days(days)?;
+        date.checked_add_signed(delta).map(Self::from_naive)
+    }
+
     pub fn adding_days(&self, days: i64) -> Self {
-        use chrono::Duration;
-        match self.to_naive() {
-            Some(date) => Self::from_naive(date + Duration::days(days)),
-            None => *self,
+        self.checked_adding_days(days).unwrap_or(*self)
+    }
+
+    /// Chinese weekday label matching the Swift app's `JournalDateFormat`.
+    pub fn weekday_name(&self) -> String {
+        use chrono::Datelike;
+        match self.to_naive().map(|date| date.weekday()) {
+            Some(chrono::Weekday::Mon) => "星期一",
+            Some(chrono::Weekday::Tue) => "星期二",
+            Some(chrono::Weekday::Wed) => "星期三",
+            Some(chrono::Weekday::Thu) => "星期四",
+            Some(chrono::Weekday::Fri) => "星期五",
+            Some(chrono::Weekday::Sat) => "星期六",
+            Some(chrono::Weekday::Sun) => "星期日",
+            None => "",
         }
+        .to_string()
+    }
+
+    pub fn long_title(&self) -> String {
+        format!(
+            "{}年{}月{}日 · {}",
+            self.year,
+            self.month,
+            self.day,
+            self.weekday_name()
+        )
     }
 }
 

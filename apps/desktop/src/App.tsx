@@ -1,362 +1,371 @@
-import { useEffect, useState } from "react";
-import type {
-  JournalEntry,
-  JournalEntryLocation,
-  JournalMonthlyReflection,
-  JournalSnapshot,
-} from "@desktodo/contracts";
-import { loadJournalSnapshot, type SnapshotLoader } from "./bridge/journal";
+import { useCallback, useEffect, useState } from "react";
+import type { JournalSnapshot } from "@desktodo/contracts";
+import { useAppearanceSettings } from "./app/appearance";
+import { tauriJournalBridge, type JournalBridge } from "./bridge/journal";
+import { DailyLog } from "./features/journal/DailyLog";
+import type { Feedback, RapidLogSubmission } from "./features/journal/types";
 
-const kindLabel: Record<string, string> = {
-  task: "任务",
-  event: "事件",
-  note: "笔记",
+type PrimaryTab = "journal" | "collections" | "index";
+type JournalMode = "daily" | "monthly" | "future";
+
+const PRIMARY_TABS: { id: PrimaryTab; label: string }[] = [
+  { id: "journal", label: "日志" },
+  { id: "collections", label: "合集" },
+  { id: "index", label: "索引" },
+];
+
+const JOURNAL_MODES: { id: JournalMode; label: string }[] = [
+  { id: "daily", label: "日记" },
+  { id: "monthly", label: "月日志" },
+  { id: "future", label: "未来日志" },
+];
+
+const FOOTER_SUMMARY: Record<PrimaryTab, string> = {
+  journal: "日志 · 快速记录 • 任务  ○ 事件  – 笔记",
+  collections: "合集 · 引用同一条记录，不复制内容",
+  index: "索引 · 自动汇总日志、合集与反思",
 };
 
-const stateLabel: Record<string, string> = {
-  open: "未完成",
-  completed: "已完成",
-  cancelled: "已取消",
-  migrated: "已迁移",
-  scheduled: "已计划",
-};
+function errorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
 
-function locationLabel(
-  location: JournalEntryLocation,
-  collectionNames: Map<string, string>,
-): string {
-  switch (location.kind) {
-    case "daily":
-      return `日记 · ${location.date}`;
-    case "monthly":
-      return `月志 · ${location.month.year}年${location.month.month}月`;
-    case "future":
-      return `未来志 · ${location.month.year}年${location.month.month}月`;
-    case "collection":
-      return `合集 · ${collectionNames.get(location.collectionId) ?? "已删除合集"}`;
+function mastheadStatus(snapshot: JournalSnapshot, activeTab: PrimaryTab): string {
+  if (activeTab === "collections") {
+    const active = snapshot.collections.filter((collection) => !collection.isArchived).length;
+    const archived = snapshot.collections.length - active;
+    if (snapshot.collections.length === 0) return "还没有合集";
+    return archived > 0 ? `${active} 个合集 · ${archived} 个已归档` : `${active} 个合集`;
   }
-}
-
-function EntryCard({
-  entry,
-  collectionNames,
-  entryTexts,
-}: {
-  entry: JournalEntry;
-  collectionNames: Map<string, string>;
-  entryTexts: Map<string, string>;
-}) {
-  const assignedEvent =
-    entry.kind === "task" && entry.eventId
-      ? entryTexts.get(entry.eventId)
-      : undefined;
-  return (
-    <article className="entry-card" data-testid={`entry-${entry.id}`}>
-      <header className="entry-head">
-        <span className={`kind-badge kind-${entry.kind}`}>
-          {kindLabel[entry.kind] ?? entry.kind}
-        </span>
-        <strong>{entry.text}</strong>
-        <span className={`state-badge state-${entry.state}`}>
-          {stateLabel[entry.state] ?? entry.state}
-        </span>
-      </header>
-      <dl className="entry-meta">
-        <div>
-          <dt>位置</dt>
-          <dd>{locationLabel(entry.location, collectionNames)}</dd>
-        </div>
-        <div>
-          <dt>创建</dt>
-          <dd>{entry.createdAt}</dd>
-        </div>
-        <div>
-          <dt>更新</dt>
-          <dd>{entry.updatedAt}</dd>
-        </div>
-        <div>
-          <dt>条目 ID</dt>
-          <dd><code>{entry.id}</code></dd>
-        </div>
-        {assignedEvent ? (
-          <div>
-            <dt>归属事件</dt>
-            <dd>{assignedEvent}</dd>
-          </div>
-        ) : null}
-        {entry.collectionIds.length > 0 ? (
-          <div>
-            <dt>引用合集</dt>
-            <dd>
-              {entry.collectionIds
-                .map((id) => collectionNames.get(id) ?? id)
-                .join("、")}
-            </dd>
-          </div>
-        ) : null}
-        {entry.migratedFromId ? (
-          <div>
-            <dt>来自迁移</dt>
-            <dd><code>{entry.migratedFromId}</code></dd>
-          </div>
-        ) : null}
-        {entry.migratedToId ? (
-          <div>
-            <dt>迁移去向</dt>
-            <dd><code>{entry.migratedToId}</code></dd>
-          </div>
-        ) : null}
-      </dl>
-      {entry.legacyDetail ? (
-        <details className="legacy-detail">
-          <summary>
-            旧版只读详情 · {entry.legacyDetail.source}
-          </summary>
-          <p>{entry.legacyDetail.summary}</p>
-          {entry.legacyDetail.rawJSON ? (
-            <pre>{entry.legacyDetail.rawJSON}</pre>
-          ) : null}
-        </details>
-      ) : null}
-    </article>
+  if (activeTab === "index") {
+    return "索引将在后续阶段迁移";
+  }
+  const todayEntries = snapshot.entries.filter(
+    (entry) => entry.location.kind === "daily" && entry.location.date === snapshot.today.date,
   );
+  const openTasks = todayEntries.filter(
+    (entry) => entry.kind === "task" && entry.state === "open",
+  ).length;
+  if (todayEntries.length === 0) return "今天还没有记录";
+  if (openTasks === 0) return `今天 ${todayEntries.length} 条记录 · 全部完成`;
+  return `今天 ${todayEntries.length} 条记录 · ${openTasks} 项未完成`;
 }
 
-function MonthlyReflectionCard({
-  reflection,
-}: {
-  reflection: JournalMonthlyReflection;
-}) {
+function PlaceholderPage({ title, message }: { title: string; message: string }) {
   return (
-    <article className="reflection-card">
-      <h3>
-        {reflection.month.year}年{reflection.month.month}月 月度反思
-      </h3>
-      <p className="reflection-label">本月回顾</p>
-      <p className="pre-wrap">{reflection.review || "（未填写）"}</p>
-      <p className="reflection-label">下月重点</p>
-      <p className="pre-wrap">{reflection.nextFocus || "（未填写）"}</p>
-      {reflection.legacyDetail ? (
-        <p className="hint">
-          旧版来源：{reflection.legacyDetail.source} ·{" "}
-          {reflection.legacyDetail.summary}
-        </p>
-      ) : null}
-    </article>
+    <section className="page placeholder-page" aria-label={title}>
+      <h2 className="page-title">{title}</h2>
+      <p className="hint">{message}</p>
+    </section>
   );
 }
 
 export function App({
-  loadSnapshot = loadJournalSnapshot,
+  bridge = tauriJournalBridge,
 }: {
-  loadSnapshot?: SnapshotLoader;
+  bridge?: JournalBridge;
 }) {
+  const { settings: appearance } = useAppearanceSettings();
   const [snapshot, setSnapshot] = useState<JournalSnapshot | null>(null);
+  const [dateView, setDateView] = useState<JournalSnapshot["today"] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<PrimaryTab>("journal");
+  const [journalMode, setJournalMode] = useState<JournalMode>("daily");
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
-    loadSnapshot()
+    bridge
+      .loadSnapshot()
       .then((loaded) => {
-        if (active) setSnapshot(loaded);
+        if (!active) return;
+        setSnapshot(loaded);
+        setDateView(loaded.today);
       })
       .catch((error: unknown) => {
-        if (active) setLoadError(String(error));
+        if (active) setLoadError(errorMessage(error));
       });
     return () => {
       active = false;
     };
-  }, [loadSnapshot]);
+  }, [bridge]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key === "1") {
+        event.preventDefault();
+        setActiveTab("journal");
+      } else if (event.key === "2") {
+        event.preventDefault();
+        setActiveTab("collections");
+      } else if (event.key === "3") {
+        event.preventDefault();
+        setActiveTab("index");
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  const resyncSnapshot = useCallback(async () => {
+    try {
+      const latest = await bridge.loadSnapshot();
+      setSnapshot(latest);
+    } catch {
+      // Keep the previous snapshot and the visible error feedback.
+    }
+  }, [bridge]);
+
+  async function retryLoad() {
+    setLoadError(null);
+    try {
+      const loaded = await bridge.loadSnapshot();
+      setSnapshot(loaded);
+      setDateView(loaded.today);
+    } catch (error: unknown) {
+      setLoadError(errorMessage(error));
+    }
+  }
+
+  async function requestDate(date: string, offsetDays: number) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const next = await bridge.shiftLocalDate({ date, offsetDays });
+      setDateView(next);
+      setFeedback(null);
+    } catch (error: unknown) {
+      setFeedback({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddRapid(input: RapidLogSubmission): Promise<boolean> {
+    if (!snapshot || !dateView || busy) return false;
+    const pageDate = dateView.date;
+    setBusy(true);
+    try {
+      const next = await bridge.addRapidEntry({
+        expectedRevision: snapshot.revision,
+        pageDate,
+        kind: input.kind,
+        rawText: input.rawText,
+        recordDate: input.recordDate,
+      });
+      setSnapshot(next);
+      const targetDate =
+        input.kind === "note" ? pageDate : (input.recordDate ?? pageDate);
+      setFeedback(
+        targetDate !== pageDate
+          ? { tone: "info", text: `已记录到 ${targetDate}` }
+          : null,
+      );
+      return true;
+    } catch (error: unknown) {
+      setFeedback({ tone: "error", text: errorMessage(error) });
+      await resyncSnapshot();
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleTask(entryId: string) {
+    if (!snapshot || busy) return;
+    setBusy(true);
+    try {
+      const next = await bridge.toggleTaskCompletion({
+        expectedRevision: snapshot.revision,
+        entryId,
+      });
+      setSnapshot(next);
+      setFeedback(null);
+    } catch (error: unknown) {
+      setFeedback({ tone: "error", text: errorMessage(error) });
+      await resyncSnapshot();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteEntry(entryId: string) {
+    if (!snapshot || busy) return;
+    setBusy(true);
+    try {
+      const next = await bridge.deleteEntry({
+        expectedRevision: snapshot.revision,
+        entryId,
+      });
+      setSnapshot(next);
+      setFeedback(null);
+    } catch (error: unknown) {
+      setFeedback({ tone: "error", text: errorMessage(error) });
+      await resyncSnapshot();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleProtectionAction() {
+    if (!snapshot?.writeProtection || busy) return;
+    setBusy(true);
+    try {
+      const next = snapshot.writeProtection.canRetryMigration
+        ? await bridge.retryMigration()
+        : await bridge.reloadJournal();
+      setSnapshot(next);
+      setFeedback(null);
+    } catch (error: unknown) {
+      setFeedback({ tone: "error", text: errorMessage(error) });
+      await resyncSnapshot();
+    } finally {
+      setBusy(false);
+    }
+  }
 
   if (loadError) {
     return (
-      <main className="app-shell">
-        <header className="app-header">
-          <h1>Desk Todo · 只读迁移预览</h1>
-        </header>
-        <section className="panel error-panel" role="alert">
-          <h2>无法读取测试日志</h2>
-          <p>{loadError}</p>
+      <main className="app-shell app-shell-centered">
+        <section className="state-card" role="alert">
+          <h1>无法读取日志</h1>
+          <p className="hint">{loadError}</p>
+          <button type="button" className="pill-button prominent" onClick={retryLoad}>
+            重试
+          </button>
         </section>
       </main>
     );
   }
 
-  if (!snapshot) {
+  if (!snapshot || !dateView) {
     return (
-      <main className="app-shell">
-        <header className="app-header">
-          <h1>Desk Todo · 只读迁移预览</h1>
-        </header>
-        <section className="panel">
-          <p>正在读取独立测试数据目录中的 journal.json…</p>
-        </section>
+      <main className="app-shell app-shell-centered">
+        <p className="state-text" role="status">
+          正在读取日志…
+        </p>
       </main>
     );
   }
 
-  const collectionNames = new Map(
-    snapshot.collections.map((collection) => [collection.id, collection.name]),
-  );
-  const entryTexts = new Map(
-    snapshot.entries.map((entry) => [entry.id, entry.text]),
-  );
-  const sortedEntries = [...snapshot.entries].sort((lhs, rhs) =>
-    lhs.createdAt < rhs.createdAt ? -1 : lhs.createdAt > rhs.createdAt ? 1 : 0,
-  );
+  const [todayYear, todayMonth, todayDay] = snapshot.today.date.split("-");
 
   return (
-    <main className="app-shell">
-      <header className="app-header">
-        <div>
-          <p className="eyebrow">阶段 1 · Rust 核心 + 只读展示</p>
-          <h1>Desk Todo · 只读迁移预览</h1>
-          <p className="readonly-note">
-            仅展示独立测试数据目录中的日志；本页面不提供任何写入操作，不会触碰 Swift 用户数据目录。
-          </p>
+    <main
+      className="app-shell"
+      data-appearance={appearance.mode}
+      data-font-scale={Math.round(appearance.fontScale * 100)}
+    >
+      <header className="top-chrome">
+        <div className="masthead">
+          <span className="day-number" aria-hidden="true">
+            {Number(todayDay)}
+          </span>
+          <div className="masthead-date">
+            <span className="weekday">{snapshot.today.weekday}</span>
+            <span className="month">
+              {todayYear}年{Number(todayMonth)}月
+            </span>
+            <span className="masthead-status">
+              <span className="status-dot" aria-hidden="true" />
+              <span>{mastheadStatus(snapshot, activeTab)}</span>
+            </span>
+          </div>
         </div>
-        <div className="meta-chip">
-          <span>加载状态</span>
-          <strong>{snapshot.loadState}</strong>
-        </div>
+
+        <nav className="primary-tabs" aria-label="主导航">
+          {PRIMARY_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              className={`primary-tab${activeTab === tab.id ? " active" : ""}`}
+              aria-current={activeTab === tab.id ? "page" : undefined}
+              onClick={() => setActiveTab(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </nav>
       </header>
 
-      <section className="panel path-panel">
-        <span>数据目录</span>
-        <code>{snapshot.dataDirectory}</code>
-        <span>{snapshot.fileExists ? "journal.json 已读取" : "journal.json 尚不存在"}</span>
-      </section>
-
       {snapshot.writeProtection ? (
-        <section className="protection-banner" role="status">
-          <div>
-            <h2>{snapshot.writeProtection.title}</h2>
-            <p>{snapshot.writeProtection.message}</p>
-          </div>
-          <span className="protection-hint">只读预览不会修改原文件</span>
-        </section>
-      ) : null}
-
-      {snapshot.loadIssue ? (
-        <section className="panel hint-panel">
-          <strong>读取提示</strong>
-          <p>{snapshot.loadIssue}</p>
-        </section>
-      ) : null}
-
-      <section className="stats-grid" aria-label="日志概览">
-        <div className="stat-card">
-          <span>条目</span>
-          <strong>{snapshot.entries.length}</strong>
-        </div>
-        <div className="stat-card">
-          <span>合集</span>
-          <strong>{snapshot.collections.length}</strong>
-        </div>
-        <div className="stat-card">
-          <span>日反思</span>
-          <strong>{snapshot.dailyReflections.length}</strong>
-        </div>
-        <div className="stat-card">
-          <span>月度反思</span>
-          <strong>{snapshot.monthlyReflections.length}</strong>
-        </div>
-      </section>
-
-      <section className="panel">
-        <h2>合集</h2>
-        {snapshot.collections.length === 0 ? (
-          <p className="empty-text">暂无合集</p>
-        ) : (
-          <div className="collection-list">
-            {snapshot.collections.map((collection) => (
-              <div className="collection-chip" key={collection.id}>
-                <span
-                  className="swatch"
-                  style={{ backgroundColor: collection.colorHex ?? "#6B7280" }}
-                />
-                <span>{collection.name}</span>
-                {collection.isArchived ? <small>已归档</small> : null}
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="panel">
-        <h2>日志条目</h2>
-        {sortedEntries.length === 0 ? (
-          <p className="empty-text">测试日志中暂无条目</p>
-        ) : (
-          <div className="entry-list">
-            {sortedEntries.map((entry) => (
-              <EntryCard
-                key={entry.id}
-                entry={entry}
-                collectionNames={collectionNames}
-                entryTexts={entryTexts}
-              />
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="panel">
-        <h2>日反思</h2>
-        {snapshot.dailyReflections.length === 0 ? (
-          <p className="empty-text">暂无日反思</p>
-        ) : (
-          <div className="reflection-list">
-            {snapshot.dailyReflections.map((reflection) => (
-              <article className="reflection-card" key={reflection.date}>
-                <h3>{reflection.date}</h3>
-                <p className="pre-wrap">{reflection.text}</p>
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="panel">
-        <h2>月度反思</h2>
-        {snapshot.monthlyReflections.length === 0 ? (
-          <p className="empty-text">暂无月度反思</p>
-        ) : (
-          <div className="reflection-list">
-            {snapshot.monthlyReflections.map((reflection) => (
-              <MonthlyReflectionCard
-                key={`${reflection.month.year}-${reflection.month.month}`}
-                reflection={reflection}
-              />
-            ))}
-          </div>
-        )}
-      </section>
-
-      {snapshot.migrationState ? (
-        <section className="panel">
-          <h2>旧版迁移记录</h2>
-          <p>
-            迁移时间：{snapshot.migrationState.migratedAt} · 来源文件：
-            {snapshot.migrationState.sources.length} 个
+        <section className="protection-banner" role="alert" aria-label="数据写保护提示">
+          <p className="protection-message">
+            {snapshot.writeProtection.title}：{snapshot.writeProtection.message}
           </p>
-          {snapshot.migrationState.pendingSources?.length ? (
-            <p className="warning-text">
-              待重试文件：
-              {snapshot.migrationState.pendingSources
-                .map((source) => source.fileName)
-                .join("、")}
-            </p>
-          ) : null}
-          {snapshot.migrationState.issues.length > 0 ? (
-            <ul>
-              {snapshot.migrationState.issues.map((issue, index) => (
-                <li key={index}>{issue}</li>
-              ))}
-            </ul>
-          ) : null}
+          <button
+            type="button"
+            className="pill-button prominent protection-action"
+            disabled={busy}
+            onClick={handleProtectionAction}
+          >
+            {snapshot.writeProtection.canRetryMigration ? "重新尝试迁移" : "重新载入"}
+          </button>
         </section>
       ) : null}
+
+      <div className="scroll-area">
+        {feedback && (activeTab !== "journal" || journalMode !== "daily") ? (
+          <p
+            className={`feedback feedback-${feedback.tone}`}
+            role={feedback.tone === "error" ? "alert" : "status"}
+          >
+            {feedback.text}
+          </p>
+        ) : null}
+        {activeTab === "journal" ? (
+          <>
+            <nav className="journal-tabs" aria-label="日志视图">
+              {JOURNAL_MODES.map((mode) => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  className={`pill-button journal-tab${journalMode === mode.id ? " active" : ""}`}
+                  aria-pressed={journalMode === mode.id}
+                  onClick={() => {
+                    setJournalMode(mode.id);
+                    setFeedback(null);
+                  }}
+                >
+                  {mode.label}
+                </button>
+              ))}
+            </nav>
+
+            {journalMode === "daily" ? (
+              <DailyLog
+                snapshot={snapshot}
+                dateView={dateView}
+                busy={busy}
+                feedback={feedback}
+                onShiftDate={(offsetDays) => void requestDate(dateView.date, offsetDays)}
+                onSelectDate={(date) => void requestDate(date, 0)}
+                onGoToday={() => void requestDate(snapshot.today.date, 0)}
+                onSubmitRapid={handleAddRapid}
+                onToggleTask={(entryId) => void handleToggleTask(entryId)}
+                onDeleteEntry={(entryId) => void handleDeleteEntry(entryId)}
+              />
+            ) : journalMode === "monthly" ? (
+              <PlaceholderPage title="月日志" message="月日志将在后续阶段迁移。" />
+            ) : (
+              <PlaceholderPage title="未来日志" message="未来日志将在后续阶段迁移。" />
+            )}
+          </>
+        ) : activeTab === "collections" ? (
+          <PlaceholderPage title="合集" message="合集将在后续阶段迁移。" />
+        ) : (
+          <PlaceholderPage title="索引" message="索引将在后续阶段迁移。" />
+        )}
+      </div>
+
+      <footer className="app-footer">
+        <span className="footer-summary">{FOOTER_SUMMARY[activeTab]}</span>
+        <span className="footer-hint">⌘1 日志 · ⌘2 合集 · ⌘3 索引</span>
+      </footer>
     </main>
   );
 }

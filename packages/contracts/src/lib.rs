@@ -1,12 +1,18 @@
 use desktodo_core::{
-    JournalCollection, JournalDailyReflection, JournalEntry, JournalMigrationState,
-    JournalMonthlyReflection,
+    JournalCollection, JournalDailyReflection, JournalEntry, JournalEntryKind,
+    JournalMigrationState, JournalMonthlyReflection, LocalDate,
 };
 use desktodo_storage_json::{DataMode, JournalLoadState, JournalStore, WriteProtectionKind};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const COMMAND_GET_JOURNAL_SNAPSHOT: &str = "get_journal_snapshot";
+pub const COMMAND_RELOAD_JOURNAL: &str = "reload_journal";
+pub const COMMAND_RETRY_MIGRATION: &str = "retry_migration";
+pub const COMMAND_ADD_RAPID_ENTRY: &str = "add_rapid_entry";
+pub const COMMAND_TOGGLE_TASK_COMPLETION: &str = "toggle_task_completion";
+pub const COMMAND_DELETE_ENTRY: &str = "delete_entry";
+pub const COMMAND_SHIFT_LOCAL_DATE: &str = "shift_local_date";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +43,55 @@ impl From<DataMode> for JournalDataMode {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDateView {
+    pub date: String,
+    pub weekday: String,
+    pub long_date: String,
+}
+
+impl LocalDateView {
+    pub fn from_date(date: LocalDate) -> Self {
+        Self {
+            date: date.iso(),
+            weekday: date.weekday_name(),
+            long_date: date.long_title(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddRapidEntryRequest {
+    pub expected_revision: u64,
+    pub page_date: String,
+    pub kind: JournalEntryKind,
+    pub raw_text: String,
+    pub record_date: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleTaskCompletionRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteEntryRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShiftLocalDateRequest {
+    pub date: String,
+    pub offset_days: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalSnapshot {
@@ -46,6 +101,9 @@ pub struct JournalSnapshot {
     pub load_issue: Option<String>,
     pub write_protection: Option<WriteProtectionView>,
     pub read_only: bool,
+    pub writable: bool,
+    pub revision: u64,
+    pub today: LocalDateView,
     pub data_mode: JournalDataMode,
     pub entries: Vec<JournalEntry>,
     pub collections: Vec<JournalCollection>,
@@ -103,6 +161,9 @@ impl JournalSnapshot {
                     can_retry_migration: protection.can_retry_migration,
                 }),
             read_only: store.is_read_only(),
+            writable: store.is_writable(),
+            revision: store.revision(),
+            today: LocalDateView::from_date(store.today()),
             data_mode: mode.into(),
             entries: store.entries().to_vec(),
             collections: store.collections().to_vec(),
@@ -217,6 +278,30 @@ pub fn generate_typescript_contract() -> String {
         "  message: string;",
         "  canRetryMigration: boolean;",
         "}",
+        "export interface LocalDateView {",
+        "  date: string;",
+        "  weekday: string;",
+        "  longDate: string;",
+        "}",
+        "export interface AddRapidEntryRequest {",
+        "  expectedRevision: number;",
+        "  pageDate: string;",
+        "  kind: JournalEntryKind;",
+        "  rawText: string;",
+        "  recordDate: string | null;",
+        "}",
+        "export interface ToggleTaskCompletionRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "}",
+        "export interface DeleteEntryRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "}",
+        "export interface ShiftLocalDateRequest {",
+        "  date: string;",
+        "  offsetDays: number;",
+        "}",
         "export interface JournalSnapshot {",
         "  dataDirectory: string;",
         "  fileExists: boolean;",
@@ -224,6 +309,9 @@ pub fn generate_typescript_contract() -> String {
         "  loadIssue: string | null;",
         "  writeProtection: WriteProtectionView | null;",
         "  readOnly: boolean;",
+        "  writable: boolean;",
+        "  revision: number;",
+        "  today: LocalDateView;",
         "  dataMode: JournalDataMode;",
         "  entries: JournalEntry[];",
         "  collections: JournalCollection[];",
@@ -233,6 +321,12 @@ pub fn generate_typescript_contract() -> String {
         "}",
         "export const COMMANDS = {",
         "  getJournalSnapshot: \"get_journal_snapshot\",",
+        "  reloadJournal: \"reload_journal\",",
+        "  retryMigration: \"retry_migration\",",
+        "  addRapidEntry: \"add_rapid_entry\",",
+        "  toggleTaskCompletion: \"toggle_task_completion\",",
+        "  deleteEntry: \"delete_entry\",",
+        "  shiftLocalDate: \"shift_local_date\",",
         "} as const;",
         "",
     ]
@@ -332,12 +426,22 @@ mod tests {
                 "migrationState",
                 "monthlyReflections",
                 "readOnly",
+                "revision",
+                "today",
+                "writable",
                 "writeProtection",
             ])
         );
         assert_eq!(value["loadState"], "loaded");
         assert_eq!(value["fileExists"], true);
         assert_eq!(value["readOnly"], false);
+        assert_eq!(value["writable"], true);
+        assert!(value["revision"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            object_keys(&value["today"]),
+            strings(&["date", "longDate", "weekday"])
+        );
+        assert_eq!(value["today"]["date"].as_str().unwrap().len(), 10);
         assert_eq!(value["dataMode"], "test");
         assert!(value["writeProtection"].is_null());
         assert_eq!(value["entries"].as_array().unwrap().len(), 7);
@@ -545,5 +649,63 @@ mod tests {
         assert_eq!(value["writeProtection"]["kind"], "externalModification");
         assert!(generate_typescript_contract().contains("\"externalModification\""));
         fs::remove_dir_all(directory).ok();
+    }
+    #[test]
+    fn stage_2_1_request_contracts_serialize_camel_case_and_commands_are_listed() {
+        let ts = generate_typescript_contract();
+        for constant in [
+            COMMAND_GET_JOURNAL_SNAPSHOT,
+            COMMAND_RELOAD_JOURNAL,
+            COMMAND_RETRY_MIGRATION,
+            COMMAND_ADD_RAPID_ENTRY,
+            COMMAND_TOGGLE_TASK_COMPLETION,
+            COMMAND_DELETE_ENTRY,
+            COMMAND_SHIFT_LOCAL_DATE,
+        ] {
+            assert!(ts.contains(&format!("\"{constant}\"")));
+        }
+        let add = serde_json::to_value(AddRapidEntryRequest {
+            expected_revision: 3,
+            page_date: "2026-12-23".into(),
+            kind: JournalEntryKind::Task,
+            raw_text: "• 写周报".into(),
+            record_date: Some("2026-12-24".into()),
+        })
+        .unwrap();
+        assert_eq!(add["expectedRevision"], 3);
+        assert_eq!(add["pageDate"], "2026-12-23");
+        assert_eq!(add["kind"], "task");
+        assert_eq!(add["rawText"], "• 写周报");
+        assert_eq!(add["recordDate"], "2026-12-24");
+
+        let toggle = serde_json::to_value(ToggleTaskCompletionRequest {
+            expected_revision: 4,
+            entry_id: "entry-1".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&toggle),
+            strings(&["entryId", "expectedRevision"])
+        );
+        let delete = serde_json::to_value(DeleteEntryRequest {
+            expected_revision: 5,
+            entry_id: "entry-2".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&delete),
+            strings(&["entryId", "expectedRevision"])
+        );
+        let shift = serde_json::to_value(ShiftLocalDateRequest {
+            date: "2026-12-23".into(),
+            offset_days: -1,
+        })
+        .unwrap();
+        assert_eq!(object_keys(&shift), strings(&["date", "offsetDays"]));
+        let view =
+            serde_json::to_value(LocalDateView::from_date(LocalDate::new(2026, 12, 24))).unwrap();
+        assert_eq!(view["date"], "2026-12-24");
+        assert_eq!(view["weekday"], "星期四");
+        assert_eq!(view["longDate"], "2026年12月24日 · 星期四");
     }
 }

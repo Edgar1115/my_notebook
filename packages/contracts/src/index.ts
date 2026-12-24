@@ -97,6 +97,30 @@ export interface WriteProtectionView {
   message: string;
   canRetryMigration: boolean;
 }
+export interface LocalDateView {
+  date: string;
+  weekday: string;
+  longDate: string;
+}
+export interface AddRapidEntryRequest {
+  expectedRevision: number;
+  pageDate: string;
+  kind: JournalEntryKind;
+  rawText: string;
+  recordDate: string | null;
+}
+export interface ToggleTaskCompletionRequest {
+  expectedRevision: number;
+  entryId: string;
+}
+export interface DeleteEntryRequest {
+  expectedRevision: number;
+  entryId: string;
+}
+export interface ShiftLocalDateRequest {
+  date: string;
+  offsetDays: number;
+}
 export interface JournalSnapshot {
   dataDirectory: string;
   fileExists: boolean;
@@ -104,6 +128,9 @@ export interface JournalSnapshot {
   loadIssue: string | null;
   writeProtection: WriteProtectionView | null;
   readOnly: boolean;
+  writable: boolean;
+  revision: number;
+  today: LocalDateView;
   dataMode: JournalDataMode;
   entries: JournalEntry[];
   collections: JournalCollection[];
@@ -113,4 +140,10 @@ export interface JournalSnapshot {
 }
 export const COMMANDS = {
   getJournalSnapshot: "get_journal_snapshot",
+  reloadJournal: "reload_journal",
+  retryMigration: "retry_migration",
+  addRapidEntry: "add_rapid_entry",
+  toggleTaskCompletion: "toggle_task_completion",
+  deleteEntry: "delete_entry",
+  shiftLocalDate: "shift_local_date",
 } as const;
