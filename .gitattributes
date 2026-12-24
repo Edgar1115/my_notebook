@@ -1,0 +1,4 @@
+# Keep source and generated contracts stable across Windows/macOS/Linux.
+* text=auto eol=lf
+*.png binary
+*.ico binary

@@ -261,7 +261,7 @@ swift test
   - 更细的往返、部分迁移重试、首次迁移失败锁、磁盘恢复重载、月度反思冲突合并与幂等测试同时存在于 Swift 与 Rust 各自测试中，读取同一组 fixture。
 - 契约：`desktodo-contracts` 的 2 项 Rust 测试校验提交的 `packages/contracts/src/index.ts` 与 Rust DTO 生成的 TypeScript 一致，并验证 `JournalSnapshot` 的 camelCase 序列化与写保护字段。
 - 前端：3 项 Vitest 测试用完整快照、写保护快照与桥接拒绝路径验证只读展示、无写入按钮与错误状态；`bridge/journal.ts` 只调用只读 `get_journal_snapshot`，React 不含业务规则分支副本。
-- 当前实际执行结果（仅本地 macOS）：`swift build`、`swift test`（46 项）、`--self-test`（351 项）、`cargo test --workspace --all-targets`（22 项）、`pnpm --filter desktop-sticky-note test`（3 项）、前端生产构建、Tauri debug 非打包构建与独立临时目录启动冒烟全部通过；Windows/Linux CI 任务尚未实际执行。
+- 当前本地会话可直接执行的验证（仅 macOS）：`swift build`、`swift test`（46 项）、`--self-test`（351 项）、`cargo test --workspace --all-targets`（22 项）、`pnpm --filter desktop-sticky-note test`（3 项）、前端生产构建、Tauri debug 非打包构建与独立临时目录启动冒烟；Windows/Linux 及三平台完整结果以 GitHub Actions 实际运行记录为准，不在本地预先标记通过。
 
 ### 6.3 界面验收清单
 
@@ -290,7 +290,7 @@ pnpm --filter desktop-sticky-note build
 pnpm --filter desktop-sticky-note tauri:build:debug
 ```
 
-**Windows（流程已写入 CI，尚未实际执行）**
+**Windows（流程已写入 CI，结果以远程运行记录为准）**
 
 - 前置：Rust MSVC toolchain、Visual Studio Build Tools、WebView2 Runtime、Node.js 24/pnpm 11。
 - PowerShell / CI 流程：
@@ -301,7 +301,7 @@ pnpm --filter desktop-sticky-note tauri:build:debug
   - `pnpm --filter desktop-sticky-note tauri:build:debug`
   - 运行生成的 `.exe` 做文件锁、原子替换、路径、托盘、快捷键、窗口、缩放/字体手工验收。
 
-**Linux（流程已写入 CI，尚未实际执行）**
+**Linux（流程已写入 CI，结果以远程运行记录为准）**
 
 - 前置：Rust、Node/pnpm、WebKitGTK 4.1、GTK、librsvg、patchelf、appindicator/ayatana 等 Tauri 2 依赖。
 - 流程：
@@ -312,12 +312,12 @@ pnpm --filter desktop-sticky-note tauri:build:debug
   - `pnpm --filter desktop-sticky-note tauri:build:debug`
   - 无显示环境 E2E 使用 `xvfb-run` 运行；托盘/快捷键在真实桌面会话手工验收。
 
-**CI 工作流（`.github/workflows/ci.yml` 已建立，仅 macOS 本地命令已实际执行）**
+**CI 工作流（`.github/workflows/ci.yml` 已建立，运行结果以 GitHub Actions 记录为准）**
 
 - `macos-latest`：Swift build/test/self-test + Rust workspace 测试 + React 测试/构建 + Tauri debug 构建。
 - `windows-latest`：Rust workspace 测试 + React 测试/构建 + Tauri debug 构建。
 - `ubuntu-latest`：安装 WebKitGTK 4.1 等依赖后运行 Rust workspace 测试 + React 测试/构建 + Tauri debug 构建。
-- 以上 GitHub Actions 远程任务尚未在本轮本地会话中运行，不标记为通过；平台专属 UI 冒烟测试、托盘/快捷键/多显示器项保留后续真实桌面人工验收。
+- 本地开发会话仅能直接运行 macOS 命令；远程运行器结果以 GitHub Actions 实际记录为准，本地不将未执行的平台标记为通过。平台专属 UI 冒烟测试、托盘/快捷键/多显示器项保留后续真实桌面人工验收。
 
 ## 7. 潜在风险
 

@@ -105,13 +105,16 @@ final class JournalEntryInputBar: NSView, NSTextFieldDelegate {
         let buttonHeight = max(Typography.spacing(30), buttonSize.height)
         // Borderless NSTextField draws from the top of its frame; match the
         // frame to one line box so centering the frame centers the text.
+        // Keep the field inside the remaining width after the explicit submit
+        // button: forcing a 100pt minimum inside narrow cards makes the field
+        // and button overlap at 75% font scale.
         let fieldHeight = ceil(Typography.lineHeight(Typography.input))
-        let fieldMinWidth = min(100, max(40, bounds.width - inset * 2))
-        let fieldWidth = max(fieldMinWidth, bounds.width - inset * 2 - buttonWidth - gap)
+        let availableFieldWidth = bounds.width - inset * 2 - buttonWidth - gap
+        let fieldWidth = max(20, availableFieldWidth)
         textField.frame = NSRect(
             x: inset,
             y: ((bounds.height - fieldHeight) / 2).rounded(),
-            width: max(20, fieldWidth),
+            width: fieldWidth,
             height: fieldHeight
         )
         let buttonX = min(

@@ -329,4 +329,4 @@ pnpm --filter desktop-sticky-note tauri:build:debug
 - 前端：3 项 Vitest 只读展示/写保护/桥接失败测试通过，TypeScript 检查与 Vite 生产构建通过。
 - Tauri：debug 非打包构建成功；已在独立临时目录以 `DESKTODO_TAURI_DATA_DIR` 启动冒烟，进程保持运行且 `journal.json` SHA-256 前后不变。
 - 跨语言兼容：Swift 与 Rust 均读取 `fixtures/compat/cross-language-v1.json`，对同一完整日志、旧版迁移结果与 9 个失败/恢复样本断言同等语义与字节保护。
-- CI：`.github/workflows/ci.yml` 配置 macOS（Swift + Rust + 前端 + Tauri）、Windows（Rust + 前端 + Tauri）、Linux（Rust + 前端 + Tauri）。当前仅在本地 macOS 实际执行上述命令；Windows 与 Linux 运行器任务尚未执行，不声称其通过。Tauri 交互界面仅做只读快照展示，尚未做真实窗口像素级人工验收。
+- CI：`.github/workflows/ci.yml` 配置 macOS（Swift + Rust + 前端 + Tauri）、Windows（Rust + 前端 + Tauri）、Linux（Rust + 前端 + Tauri）。本地开发会话只能直接执行 macOS 命令；Windows/Linux 与完整三平台结果以 GitHub Actions 实际运行记录为准，不在本地预先标记通过。Tauri 交互界面仅做只读快照展示，尚未做真实窗口像素级人工验收。

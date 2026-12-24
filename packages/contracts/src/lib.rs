@@ -204,7 +204,9 @@ mod tests {
 
     #[test]
     fn typescript_contract_matches_generated_output() {
-        let committed = include_str!("index.ts");
+        // Git for Windows may check text files out with CRLF even though the
+        // generated contract always uses LF; normalize before comparing.
+        let committed = include_str!("index.ts").replace("\r\n", "\n");
         assert_eq!(
             committed,
             generate_typescript_contract(),
