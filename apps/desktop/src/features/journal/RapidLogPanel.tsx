@@ -57,12 +57,15 @@ export function RapidLogPanel({
 
   async function submitDraft() {
     if (controlsDisabled) return;
+    const submitted = draft;
     const accepted = await onSubmit({
       kind,
-      rawText: draft,
+      rawText: submitted,
       recordDate: kind === "note" ? null : recordDate || null,
     });
-    if (accepted) setDraft("");
+    if (accepted) {
+      setDraft((current) => (current === submitted ? "" : current));
+    }
   }
 
   function handleFormSubmit(event: FormEvent<HTMLFormElement>) {

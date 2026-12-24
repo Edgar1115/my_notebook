@@ -30,7 +30,7 @@ fn mutation_snapshot(
 }
 
 fn parse_entry_id(raw: &str) -> Result<Uuid, SessionError> {
-    Uuid::parse_str(raw).map_err(|_| SessionError::Storage("条目编号无效".to_string()))
+    Uuid::parse_str(raw).map_err(|_| SessionError::Rejected("条目编号无效".to_string()))
 }
 
 pub(crate) fn add_rapid_entry_with(
@@ -49,18 +49,18 @@ pub(crate) fn add_rapid_entry_with(
     mutation_snapshot(session, data_directory, mode, || {
         session.write(expected_revision, |store| {
             let page_date = LocalDate::from_iso(&page_date)
-                .ok_or_else(|| SessionError::Storage("日期格式无效".to_string()))?;
+                .ok_or_else(|| SessionError::Rejected("日期格式无效".to_string()))?;
             let target_date = if kind != JournalEntryKind::Note {
                 match record_date.as_deref() {
                     Some(raw) => LocalDate::from_iso(raw)
-                        .ok_or_else(|| SessionError::Storage("记录日期格式无效".to_string()))?,
+                        .ok_or_else(|| SessionError::Rejected("记录日期格式无效".to_string()))?,
                     None => page_date,
                 }
             } else {
                 page_date
             };
             let parsed = parse_rapid_log(&raw_text, kind)
-                .ok_or_else(|| SessionError::Storage("请输入有效内容".to_string()))?;
+                .ok_or_else(|| SessionError::Rejected("请输入有效内容".to_string()))?;
             let added = store.add_entry(
                 parsed.kind,
                 &parsed.text,
@@ -72,7 +72,7 @@ pub(crate) fn add_rapid_entry_with(
                 Ok(())
             } else {
                 let message = store.last_save_error().unwrap_or("记录失败").to_string();
-                Err(SessionError::Storage(message))
+                Err(SessionError::Rejected(message))
             }
         })
     })
@@ -94,7 +94,7 @@ pub(crate) fn toggle_task_completion_with(
                     .last_save_error()
                     .unwrap_or("无法完成任务")
                     .to_string();
-                Err(SessionError::Storage(message))
+                Err(SessionError::Rejected(message))
             }
         })
     })
@@ -113,7 +113,7 @@ pub(crate) fn delete_entry_with(
                 Ok(())
             } else {
                 let message = store.last_save_error().unwrap_or("删除失败").to_string();
-                Err(SessionError::Storage(message))
+                Err(SessionError::Rejected(message))
             }
         })
     })

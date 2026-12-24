@@ -67,6 +67,8 @@ pub enum SessionError {
     Io(#[from] std::io::Error),
     #[error("存储错误：{0}")]
     Storage(String),
+    #[error("{0}")]
+    Rejected(String),
 }
 
 struct OperationGuard<'a> {
