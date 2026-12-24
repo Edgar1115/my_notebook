@@ -1,0 +1,11 @@
+{
+  "name": "desktodo-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@11.22.0",
+  "scripts": {
+    "test": "pnpm --filter desktop-sticky-note test",
+    "build:frontend": "pnpm --filter desktop-sticky-note build",
+    "tauri:build:debug": "pnpm --filter desktop-sticky-note tauri:build:debug"
+  }
+}
