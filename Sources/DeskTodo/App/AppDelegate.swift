@@ -72,18 +72,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             fputs("Desk Todo: \(message)\n", stderr)
         }
 
-        let journalURL = dataDirectory.appendingPathComponent("journal.json")
-        if !FileManager.default.fileExists(atPath: journalURL.path) {
-            let report = JournalMigration.migrateIfNeeded(
-                dataDirectory: dataDirectory,
-                store: store,
-                calendar: calendar
-            )
-            if report.performed || report.error != nil {
-                migrationReport = report
-            }
-        }
         store.load()
+        if store.loadState == .missing,
+           !JournalMigration.hasLegacyFiles(in: dataDirectory) {
+            // Only a genuinely fresh data directory gets an empty journal.
+            // Legacy files are imported below, and an interrupted/aborted
+            // migration must leave no placeholder that could block a retry.
+            _ = store.initializeEmptyJournalIfNeeded()
+        }
+        let report = JournalMigration.migrateIfNeeded(
+            dataDirectory: dataDirectory,
+            store: store,
+            calendar: calendar
+        )
+        if report.performed || report.error != nil {
+            migrationReport = report
+        }
         if let issue = store.lastLoadIssue {
             fputs("Desk Todo: \(issue)\n", stderr)
         }
@@ -293,6 +297,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         text += "\n旧版文件保持原样，并已另存时间戳备份：\(report.backups.joined(separator: "、"))。"
         if hasIssues {
             text += "\n\n注意：\n" + report.issues.joined(separator: "\n")
+        }
+        if !report.pendingSources.isEmpty {
+            text += "\n\n待重试文件：\(report.pendingSources.joined(separator: "、"))。下次启动只会重试这些文件，已成功迁入的数据不会重复导入。"
         }
         alert.informativeText = text
         alert.addButton(withTitle: "知道了")
@@ -733,7 +740,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let error = report.error {
                 print("  迁移    旧版数据迁移未完成：\(error)")
             } else {
-                print("  迁移    已从旧版数据迁移（待办 \(report.importedTodos)、周计划任务 \(report.importedOccurrences)、模板 \(report.importedTemplates)、复盘 \(report.importedReviews)），原文件已备份")
+                var summary = "  迁移    已从旧版数据迁移（待办 \(report.importedTodos)、周计划任务 \(report.importedOccurrences)、模板 \(report.importedTemplates)、复盘 \(report.importedReviews)），原文件已备份"
+                if !report.pendingSources.isEmpty {
+                    summary += "；待重试：\(report.pendingSources.joined(separator: "、"))"
+                }
+                print(summary)
             }
         }
         print("  日志    \(AppPaths.displayPath(dataDirectory.appendingPathComponent("journal.json")))")

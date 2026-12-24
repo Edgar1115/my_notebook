@@ -1,0 +1,46 @@
+{
+  "collections": [],
+  "dailyReflections": [],
+  "entries": [
+    {
+      "collectionIds": [],
+      "createdAt": "2026-12-20T08:00:00.000Z",
+      "id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "kind": "task",
+      "legacyDetail": {
+        "rawJSON": "{\"id\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"title\":\"旧版待办：整理书桌\"}",
+        "source": "旧版待办",
+        "summary": "旧版待办 · 创建于 2026-12-20"
+      },
+      "location": {
+        "date": "2026-12-20",
+        "kind": "daily"
+      },
+      "state": "open",
+      "text": "旧版待办：整理书桌",
+      "updatedAt": "2026-12-20T08:00:00.000Z"
+    }
+  ],
+  "migrationState": {
+    "issues": [
+      "weekly-plans.json 迁移失败：格式错误；原文件与备份未改动，将在下次启动重试"
+    ],
+    "migratedAt": "2026-12-20T10:00:00.000Z",
+    "pendingSources": [
+      {
+        "fileName": "weekly-plans.json",
+        "lastAttemptAt": "2026-12-20T10:00:00.000Z",
+        "lastError": "格式错误"
+      }
+    ],
+    "sources": [
+      {
+        "backupFileName": "todos.backup-1790000000.json",
+        "fileName": "todos.json",
+        "itemCount": 1
+      }
+    ]
+  },
+  "monthlyReflections": [],
+  "version": 1
+}

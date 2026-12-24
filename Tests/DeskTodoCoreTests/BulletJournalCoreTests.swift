@@ -30,6 +30,18 @@ final class BulletJournalCoreTests: XCTestCase {
         BulletJournalStore(fileURL: fileURL, calendar: calendar) { [unowned self] in self.clock }
     }
 
+    private var fixturesDirectory: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("fixtures", isDirectory: true)
+    }
+
+    private func fixtureData(_ relativePath: String) throws -> Data {
+        try Data(contentsOf: fixturesDirectory.appendingPathComponent(relativePath))
+    }
+
     func testRapidLogParserSymbolsAndTypes() {
         XCTAssertEqual(RapidLogParser.parse("• 买牛奶"), RapidLogInput(kind: .task, text: "买牛奶"))
         XCTAssertEqual(RapidLogParser.parse("○ 开会"), RapidLogInput(kind: .event, text: "开会"))
@@ -442,6 +454,360 @@ final class BulletJournalCoreTests: XCTestCase {
         store.load()
         XCTAssertNotNil(store.migrationState)
         XCTAssertFalse(store.migrationState?.issues.isEmpty ?? true)
+    }
+
+    func testMissingJournalIsNotCreatedByLoad() {
+        let store = makeStore()
+        XCTAssertEqual(store.loadState, .notLoaded)
+        store.load()
+        XCTAssertEqual(store.loadState, .missing)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertTrue(store.isEmptyJournal)
+
+        XCTAssertTrue(store.initializeEmptyJournalIfNeeded())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertEqual(store.loadState, .loaded)
+        XCTAssertFalse(store.initializeEmptyJournalIfNeeded())
+
+        let reloaded = makeStore()
+        reloaded.load()
+        XCTAssertEqual(reloaded.loadState, .loaded)
+        XCTAssertTrue(reloaded.isEmptyJournal)
+    }
+
+    func testUnsupportedVersionAndUnknownFieldsProtectOriginalFile() throws {
+        let unsupported = try fixtureData("journal/unsupported-v99.json")
+        try unsupported.write(to: fileURL)
+        let store = makeStore()
+        store.load()
+        XCTAssertEqual(store.loadState, .unsupportedVersion(99))
+        XCTAssertNil(store.addEntry(
+            kind: .note,
+            text: "不应写入",
+            location: .daily(LocalDate(date: clock, calendar: calendar))
+        ))
+        XCTAssertEqual(try Data(contentsOf: fileURL), unsupported)
+        let extras = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.contains("backup") || $0.contains("corrupt") }
+        XCTAssertTrue(extras.isEmpty)
+
+        let unknown = try fixtureData("journal/v1-unknown-field.json")
+        try unknown.write(to: fileURL, options: .atomic)
+        let unknownStore = makeStore()
+        unknownStore.load()
+        guard case .unsupportedSchema(let issue) = unknownStore.loadState else {
+            return XCTFail("Expected unsupportedSchema, got \(unknownStore.loadState)")
+        }
+        XCTAssertTrue(issue.contains("futureMetadata"))
+        XCTAssertNil(unknownStore.addEntry(
+            kind: .note,
+            text: "不应写入",
+            location: .daily(LocalDate(date: clock, calendar: calendar))
+        ))
+        XCTAssertEqual(try Data(contentsOf: fileURL), unknown)
+    }
+
+    func testCorruptJournalBacksUpWithoutDeletingOlderBackup() throws {
+        let corrupt = try fixtureData("journal/corrupt.json")
+        try corrupt.write(to: fileURL)
+        let stamp = Int(clock.timeIntervalSince1970)
+        let olderBackup = directory.appendingPathComponent("journal.corrupt-\(stamp).json")
+        let olderData = Data("older-backup".utf8)
+        try olderData.write(to: olderBackup)
+
+        let store = makeStore()
+        store.load()
+        let backupName = "journal.corrupt-\(stamp)-2.json"
+        XCTAssertEqual(
+            store.loadState,
+            .recoveredFromCorruption(backupFileName: backupName, writesBlocked: false)
+        )
+        XCTAssertEqual(try Data(contentsOf: olderBackup), olderData)
+        XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent(backupName)), corrupt)
+        XCTAssertTrue(store.isEmptyJournal)
+        XCTAssertNotNil(store.addEntry(
+            kind: .note,
+            text: "备份后新记录",
+            location: .daily(LocalDate(date: clock, calendar: calendar))
+        ))
+        let reloaded = makeStore()
+        reloaded.load()
+        XCTAssertEqual(reloaded.loadState, .loaded)
+        XCTAssertEqual(reloaded.entries.map(\.text), ["备份后新记录"])
+    }
+
+    func testMigrationBackupFailureLeavesNoEmptyJournalAndKeepsLegacy() throws {
+        let todosData = try fixtureData("legacy/todos-v1.json")
+        let todosURL = directory.appendingPathComponent("todos.json")
+        try todosData.write(to: todosURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        let permissionsEnforced = !FileManager.default.isWritableFile(atPath: directory.path)
+        let report: JournalMigrationReport
+        do {
+            let store = makeStore()
+            report = JournalMigration.migrateIfNeeded(
+                dataDirectory: directory,
+                store: store,
+                calendar: calendar
+            ) { [unowned self] in self.clock }
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        guard permissionsEnforced else {
+            throw XCTSkip("Directory permissions are not enforced for the current test user")
+        }
+        XCTAssertNotNil(report.error)
+        XCTAssertFalse(report.performed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+
+        let store = makeStore()
+        store.load()
+        XCTAssertEqual(store.loadState, .missing)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+    }
+
+    func testPartialLegacyMigrationRetriesOnlyFailedFileWithoutDuplicates() throws {
+        let todosData = try fixtureData("legacy/todos-v1.json")
+        let todosURL = directory.appendingPathComponent("todos.json")
+        try todosData.write(to: todosURL)
+        let weeklyURL = directory.appendingPathComponent("weekly-plans.json")
+        let badWeekly = try fixtureData("journal/corrupt.json")
+        try badWeekly.write(to: weeklyURL)
+
+        let store = makeStore()
+        let first = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock }
+        XCTAssertNil(first.error)
+        XCTAssertTrue(first.performed)
+        XCTAssertEqual(first.importedTodos, 2)
+        XCTAssertEqual(first.pendingSources, ["weekly-plans.json"])
+        XCTAssertFalse(first.issues.isEmpty)
+        XCTAssertEqual(first.backups.count, 2)
+        XCTAssertEqual(store.entries.count, 2)
+        XCTAssertEqual(store.migrationState?.sources.map(\.fileName), ["todos.json"])
+        XCTAssertEqual(store.migrationState?.pendingSources?.map(\.fileName), ["weekly-plans.json"])
+        XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+        XCTAssertEqual(try Data(contentsOf: weeklyURL), badWeekly)
+        let todoIDs = Set(store.entries.map(\.id))
+
+        // Simulate relaunch with the failed legacy file fixed.
+        let weeklyData = try fixtureData("legacy/weekly-plans-v1.json")
+        try weeklyData.write(to: weeklyURL)
+        let relaunched = makeStore()
+        relaunched.load()
+        XCTAssertEqual(relaunched.loadState, .loaded)
+        XCTAssertEqual(relaunched.entries.count, 2)
+        let second = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: relaunched,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(60) }
+        XCTAssertNil(second.error)
+        XCTAssertTrue(second.performed)
+        XCTAssertEqual(second.importedTodos, 0)
+        XCTAssertEqual(second.importedOccurrences, 1)
+        XCTAssertEqual(second.importedTemplates, 1)
+        XCTAssertEqual(second.importedReviews, 1)
+        XCTAssertEqual(second.pendingSources, [])
+        XCTAssertTrue(second.issues.isEmpty)
+        XCTAssertEqual(second.backups.count, 1)
+        XCTAssertTrue(Set(relaunched.entries.map(\.id)).isSuperset(of: todoIDs))
+        XCTAssertEqual(relaunched.entries.filter { $0.legacyDetail?.source == "旧版待办" }.count, 2)
+        let occurrenceID = try XCTUnwrap(UUID(uuidString: "dddddddd-0000-4000-8000-000000000001"))
+        XCTAssertEqual(relaunched.entries.filter { $0.id == occurrenceID }.count, 1)
+        XCTAssertEqual(
+            relaunched.migrationState?.sources.map(\.fileName),
+            ["todos.json", "weekly-plans.json"]
+        )
+        XCTAssertNil(relaunched.migrationState?.pendingSources)
+        XCTAssertEqual(relaunched.entries.count, 5)
+        XCTAssertEqual(try Data(contentsOf: weeklyURL), weeklyData)
+
+        let third = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: relaunched,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(120) }
+        XCTAssertFalse(third.performed)
+        XCTAssertEqual(relaunched.entries.count, 5)
+    }
+
+    func testLegacyBuildEmptyPlaceholderStillRetriesMigration() throws {
+        let placeholder = try JSONSerialization.data(
+            withJSONObject: [
+                "version": 1,
+                "entries": [],
+                "collections": [],
+                "dailyReflections": [],
+                "monthlyReflections": []
+            ],
+            options: [.prettyPrinted, .sortedKeys]
+        )
+        try placeholder.write(to: fileURL)
+        let todosData = try fixtureData("legacy/todos-v1.json")
+        try todosData.write(to: directory.appendingPathComponent("todos.json"))
+
+        let store = makeStore()
+        store.load()
+        XCTAssertEqual(store.loadState, .loaded)
+        XCTAssertTrue(store.isEmptyJournal)
+        let report = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock }
+        XCTAssertNil(report.error)
+        XCTAssertTrue(report.performed)
+        XCTAssertEqual(report.importedTodos, 2)
+        XCTAssertEqual(report.pendingSources, [])
+        XCTAssertEqual(store.entries.count, 2)
+        XCTAssertEqual(store.migrationState?.sources.map(\.fileName), ["todos.json"])
+
+        let again = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(60) }
+        XCTAssertFalse(again.performed)
+        XCTAssertEqual(store.entries.count, 2)
+    }
+
+    func testSharedLegacyFixturesMigrateLosslessly() throws {
+        let todosData = try fixtureData("legacy/todos-v1.json")
+        let weeklyData = try fixtureData("legacy/weekly-plans-v1.json")
+        let todosURL = directory.appendingPathComponent("todos.json")
+        let weeklyURL = directory.appendingPathComponent("weekly-plans.json")
+        try todosData.write(to: todosURL)
+        try weeklyData.write(to: weeklyURL)
+
+        let store = makeStore()
+        let report = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock }
+        XCTAssertNil(report.error)
+        XCTAssertTrue(report.performed)
+        XCTAssertEqual(report.importedTodos, 2)
+        XCTAssertEqual(report.importedOccurrences, 1)
+        XCTAssertEqual(report.importedTemplates, 1)
+        XCTAssertEqual(report.importedReviews, 1)
+        XCTAssertEqual(report.backups.count, 2)
+        XCTAssertEqual(report.pendingSources, [])
+        XCTAssertTrue(report.issues.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+        XCTAssertEqual(try Data(contentsOf: weeklyURL), weeklyData)
+
+        let categoryID = try XCTUnwrap(UUID(uuidString: "bbbbbbbb-0000-4000-8000-000000000001"))
+        let occurrenceID = try XCTUnwrap(UUID(uuidString: "dddddddd-0000-4000-8000-000000000001"))
+        XCTAssertEqual(store.entries.count, 5)
+        XCTAssertEqual(store.collections.first { $0.name == "阅读" }?.id, categoryID)
+        XCTAssertEqual(store.entries.filter { $0.legacyDetail?.source == "旧版待办" }.count, 2)
+        let firstTodo = try XCTUnwrap(store.entries.first { $0.text == "旧版待办：整理书桌" })
+        XCTAssertTrue(firstTodo.legacyDetail?.rawJSON?.contains("legacyExtra") == true)
+        XCTAssertTrue(firstTodo.legacyDetail?.rawJSON?.contains("keep-me") == true)
+        let occurrence = try XCTUnwrap(store.entry(id: occurrenceID))
+        XCTAssertEqual(occurrence.location, .daily(LocalDate(year: 2026, month: 12, day: 21)))
+        XCTAssertTrue(occurrence.collectionIds.contains(categoryID))
+        XCTAssertTrue(occurrence.legacyDetail?.summary.contains("手动实际 5 分钟") == true)
+        XCTAssertTrue(occurrence.legacyDetail?.rawJSON?.contains("effectiveSeconds") == true)
+        XCTAssertTrue(occurrence.legacyDetail?.rawJSON?.contains("timerAudit") == true)
+        let monthly = try XCTUnwrap(store.monthlyReflection(for: JournalMonth(year: 2026, month: 12)))
+        XCTAssertTrue(monthly.review.contains("本周不错"))
+        XCTAssertTrue(monthly.nextFocus.contains("继续阅读"))
+        XCTAssertTrue(monthly.legacyDetail?.rawJSON?.contains("exceptions") == true)
+        XCTAssertTrue(monthly.legacyDetail?.rawJSON?.contains("weekAudit") == true)
+        XCTAssertTrue(store.collections.contains { $0.name == "旧版周期模板" })
+        XCTAssertTrue(store.collections.contains { $0.name == "旧版周计划归档" })
+    }
+
+    func testSharedJournalFixturePreservesRelationshipsLegacyAndReflections() throws {
+        let fixture = try fixtureData("journal/v1-full.json")
+        try fixture.write(to: fileURL)
+        let store = makeStore()
+        store.load()
+        XCTAssertEqual(store.loadState, .loaded)
+        XCTAssertEqual(store.entries.count, 7)
+        XCTAssertEqual(store.collections.count, 1)
+        XCTAssertEqual(store.dailyReflections.count, 1)
+        XCTAssertEqual(store.monthlyReflections.count, 1)
+
+        let eventID = try XCTUnwrap(UUID(uuidString: "22222222-2222-4222-8222-222222222222"))
+        let taskID = try XCTUnwrap(UUID(uuidString: "33333333-3333-4333-8333-333333333333"))
+        let sourceID = try XCTUnwrap(UUID(uuidString: "55555555-5555-4555-8555-555555555555"))
+        let targetID = try XCTUnwrap(UUID(uuidString: "66666666-6666-4666-8666-666666666666"))
+        let legacyID = try XCTUnwrap(UUID(uuidString: "88888888-8888-4888-8888-888888888888"))
+        let noteID = try XCTUnwrap(UUID(uuidString: "44444444-4444-4444-8444-444444444444"))
+
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let eventCreatedAt = try XCTUnwrap(fractional.date(from: "2026-12-21T01:00:00.000Z"))
+        let eventUpdatedAt = try XCTUnwrap(fractional.date(from: "2026-12-21T01:00:00.000Z"))
+        XCTAssertEqual(store.entry(id: eventID)?.createdAt, eventCreatedAt)
+        XCTAssertEqual(store.entry(id: eventID)?.updatedAt, eventUpdatedAt)
+        XCTAssertEqual(store.entry(id: taskID)?.eventId, eventID)
+        XCTAssertEqual(store.entry(id: sourceID)?.state, .migrated)
+        XCTAssertEqual(store.entry(id: sourceID)?.migratedToId, targetID)
+        XCTAssertEqual(store.entry(id: targetID)?.migratedFromId, sourceID)
+        XCTAssertEqual(store.entry(id: legacyID)?.state, .completed)
+        XCTAssertTrue(store.entry(id: legacyID)?.legacyDetail?.rawJSON?.contains("\"effectiveSeconds\":1680") == true)
+        XCTAssertEqual(store.dailyReflection(on: LocalDate(year: 2026, month: 12, day: 23))?.text, "今天推进顺利")
+        XCTAssertEqual(
+            store.monthlyReflection(for: JournalMonth(year: 2026, month: 12))?.review,
+            "本月完成迁移准备"
+        )
+
+        XCTAssertTrue(store.updateEntry(id: noteID, text: "会议纪要要点（已核对）"))
+        let reloaded = makeStore()
+        reloaded.load()
+        XCTAssertEqual(reloaded.loadState, .loaded)
+        XCTAssertEqual(reloaded.entries.count, 7)
+        XCTAssertEqual(reloaded.entry(id: noteID)?.text, "会议纪要要点（已核对）")
+        XCTAssertEqual(reloaded.entry(id: eventID)?.createdAt, eventCreatedAt)
+        XCTAssertEqual(reloaded.entry(id: eventID)?.updatedAt, eventUpdatedAt)
+        XCTAssertEqual(reloaded.entry(id: taskID)?.eventId, eventID)
+        XCTAssertEqual(reloaded.entry(id: sourceID)?.migratedToId, targetID)
+        XCTAssertEqual(reloaded.entry(id: targetID)?.migratedFromId, sourceID)
+        XCTAssertTrue(reloaded.entry(id: legacyID)?.legacyDetail?.rawJSON?.contains("\"effectiveSeconds\":1680") == true)
+        XCTAssertEqual(reloaded.dailyReflections.count, 1)
+        XCTAssertEqual(reloaded.monthlyReflections.count, 1)
+    }
+
+    func testSharedPendingMigrationFixtureResumesWeeklyImport() throws {
+        let pendingData = try fixtureData("journal/v1-pending-migration.json")
+        try pendingData.write(to: fileURL)
+        let weeklyData = try fixtureData("legacy/weekly-plans-v1.json")
+        try weeklyData.write(to: directory.appendingPathComponent("weekly-plans.json"))
+
+        let store = makeStore()
+        store.load()
+        XCTAssertEqual(store.loadState, .loaded)
+        XCTAssertEqual(store.entries.count, 1)
+        XCTAssertEqual(store.migrationState?.sources.map(\.fileName), ["todos.json"])
+        XCTAssertEqual(store.migrationState?.pendingSources?.map(\.fileName), ["weekly-plans.json"])
+
+        let report = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock }
+        XCTAssertNil(report.error)
+        XCTAssertTrue(report.performed)
+        XCTAssertEqual(report.importedTodos, 0)
+        XCTAssertEqual(report.importedOccurrences, 1)
+        XCTAssertEqual(report.importedTemplates, 1)
+        XCTAssertEqual(report.importedReviews, 1)
+        XCTAssertEqual(report.pendingSources, [])
+        XCTAssertEqual(store.entries.count, 4)
+        XCTAssertEqual(
+            store.migrationState?.sources.map(\.fileName),
+            ["todos.json", "weekly-plans.json"]
+        )
+        XCTAssertNil(store.migrationState?.pendingSources)
+        XCTAssertEqual(store.entries.filter { $0.legacyDetail?.source == "旧版待办" }.count, 1)
     }
 }
 

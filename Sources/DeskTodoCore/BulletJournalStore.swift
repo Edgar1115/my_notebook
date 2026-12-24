@@ -12,20 +12,56 @@ public struct JournalMigrationSource: Codable, Equatable {
     }
 }
 
+public struct JournalMigrationPendingSource: Codable, Equatable {
+    public var fileName: String
+    public var lastError: String
+    public var lastAttemptAt: Date
+
+    public init(fileName: String, lastError: String, lastAttemptAt: Date = Date()) {
+        self.fileName = fileName
+        self.lastError = lastError
+        self.lastAttemptAt = lastAttemptAt
+    }
+}
+
 public struct JournalMigrationState: Codable, Equatable {
     public var migratedAt: Date
     public var sources: [JournalMigrationSource]
     public var issues: [String]
+    /// Legacy files that still need a retry. `nil` (older state files) means
+    /// retry eligibility is inferred from files not present in `sources`.
+    public var pendingSources: [JournalMigrationPendingSource]?
 
     public init(
         migratedAt: Date = Date(),
         sources: [JournalMigrationSource] = [],
-        issues: [String] = []
+        issues: [String] = [],
+        pendingSources: [JournalMigrationPendingSource]? = nil
     ) {
         self.migratedAt = migratedAt
         self.sources = sources
         self.issues = issues
+        self.pendingSources = pendingSources
     }
+}
+
+public enum JournalLoadState: Equatable {
+    /// `load()` has not been called yet.
+    case notLoaded
+    /// No `journal.json` exists. Loading never creates an empty file; callers
+    /// must explicitly initialize a fresh journal when appropriate.
+    case missing
+    /// The current-version journal was read normally.
+    case loaded
+    /// Unreadable JSON/format was copied to a backup before starting empty.
+    /// `writesBlocked` is true when even that backup copy failed.
+    case recoveredFromCorruption(backupFileName: String?, writesBlocked: Bool)
+    /// A well-formed file declared a different schema version. The original
+    /// file is never backed up, replaced, or overwritten.
+    case unsupportedVersion(Int)
+    /// A current-version file contains fields this build does not understand.
+    /// Refusing writes avoids silently dropping data on the next save.
+    case unsupportedSchema(String)
 }
 
 struct JournalMigrationPayload {
@@ -57,16 +93,17 @@ public final class BulletJournalStore {
         let migrationState: JournalMigrationState?
     }
 
+    private struct FileVersionProbe: Decodable {
+        var version: Int
+    }
+
     private enum StoreError: Error, CustomStringConvertible {
-        case unsupportedVersion(Int)
         case writesBlocked
 
         var description: String {
             switch self {
-            case .unsupportedVersion(let version):
-                return "版本不受支持（v\(version)）"
             case .writesBlocked:
-                return "原始数据文件无法备份，已禁止覆盖原文件"
+                return "数据文件处于写保护状态，已禁止覆盖原文件"
             }
         }
     }
@@ -80,6 +117,7 @@ public final class BulletJournalStore {
     public private(set) var dailyReflections: [JournalDailyReflection] = []
     public private(set) var monthlyReflections: [JournalMonthlyReflection] = []
     public private(set) var migrationState: JournalMigrationState?
+    public private(set) var loadState: JournalLoadState = .notLoaded
     public private(set) var lastLoadIssue: String?
     public private(set) var lastSaveError: String?
 
@@ -132,35 +170,206 @@ public final class BulletJournalStore {
 
     // MARK: - Persistence
 
+    /// True only when there is no user content and no migration bookkeeping.
+    public var isEmptyJournal: Bool {
+        entries.isEmpty
+            && collections.isEmpty
+            && dailyReflections.isEmpty
+            && monthlyReflections.isEmpty
+            && migrationState == nil
+    }
+
+    /// Migration imports mutate the journal and therefore must not run against
+    /// an unreadable or unsupported file or a store whose writes are blocked.
+    var canRunLegacyMigration: Bool {
+        guard !writesBlocked else { return false }
+        switch loadState {
+        case .notLoaded, .missing, .loaded:
+            return true
+        case .recoveredFromCorruption(_, let writesBlocked):
+            return !writesBlocked
+        case .unsupportedVersion, .unsupportedSchema:
+            return false
+        }
+    }
+
     public func load() {
         lastLoadIssue = nil
         lastSaveError = nil
         writesBlocked = false
+        entries = []
+        collections = []
+        dailyReflections = []
+        monthlyReflections = []
+        migrationState = nil
         guard fileManager.fileExists(atPath: fileURL.path) else {
-            entries = []
-            collections = []
-            dailyReflections = []
-            monthlyReflections = []
-            migrationState = nil
-            // Create the versioned journal file immediately so the data
-            // location is stable even before the first entry is logged.
-            try? persist()
+            loadState = .missing
             return
         }
         do {
             let data = try Data(contentsOf: fileURL)
-            let envelope = try decoder.decode(FileEnvelope.self, from: data)
-            guard envelope.version == Self.currentVersion else {
-                throw StoreError.unsupportedVersion(envelope.version)
+            // Probe the version before decoding the payload. A newer/unknown
+            // version is valid data we do not understand; it must be treated
+            // differently from a corrupt file and must never be overwritten.
+            let probe = try decoder.decode(FileVersionProbe.self, from: data)
+            guard probe.version == Self.currentVersion else {
+                loadState = .unsupportedVersion(probe.version)
+                writesBlocked = true
+                lastLoadIssue = "日志数据版本不受支持（v\(probe.version)，当前支持 v\(Self.currentVersion)），已禁止写入以保护原文件"
+                return
             }
+            if let issue = Self.unknownKeyIssue(in: data) {
+                loadState = .unsupportedSchema(issue)
+                writesBlocked = true
+                lastLoadIssue = "日志包含当前版本无法识别的数据字段（\(issue)），已禁止写入以保护原文件"
+                return
+            }
+            let envelope = try decoder.decode(FileEnvelope.self, from: data)
             entries = envelope.entries
             collections = envelope.collections
             dailyReflections = envelope.dailyReflections
             monthlyReflections = envelope.monthlyReflections
             migrationState = envelope.migrationState
+            loadState = .loaded
         } catch {
-            recoverFromCorruptFile(reason: (error as? StoreError)?.description ?? "格式错误")
+            recoverFromCorruptFile(reason: "格式错误")
         }
+    }
+
+    /// Creates the initial empty journal only for a genuinely fresh data
+    /// directory. Missing files are never created implicitly by `load()`.
+    @discardableResult
+    public func initializeEmptyJournalIfNeeded() -> Bool {
+        guard loadState == .missing, !fileManager.fileExists(atPath: fileURL.path) else {
+            return false
+        }
+        do {
+            try persist()
+            loadState = .loaded
+            lastLoadIssue = nil
+            lastSaveError = nil
+            return true
+        } catch {
+            lastSaveError = "初始化日志失败：\(error.localizedDescription)"
+            onError?(lastSaveError!)
+            return false
+        }
+    }
+
+    private static func firstUnknownKey(
+        in dictionary: [String: Any],
+        allowed: Set<String>,
+        path: String
+    ) -> String? {
+        dictionary.keys.sorted().first { !allowed.contains($0) }.map { "\(path).\($0)" }
+    }
+
+    /// Rejects unknown keys in a v1 journal instead of letting synthesized
+    /// Codable silently discard them on the next save.
+    private static func unknownKeyIssue(in data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let key = firstUnknownKey(
+            in: root,
+            allowed: ["version", "entries", "collections", "dailyReflections", "monthlyReflections", "migrationState"],
+            path: "$"
+        ) { return key }
+
+        let legacyKeys: Set<String> = ["source", "summary", "rawJSON"]
+        let monthKeys: Set<String> = ["year", "month"]
+
+        if let entries = root["entries"] as? [[String: Any]] {
+            for (index, entry) in entries.enumerated() {
+                let path = "$.entries[\(index)]"
+                if let key = firstUnknownKey(
+                    in: entry,
+                    allowed: [
+                        "id", "kind", "state", "text", "location", "collectionIds",
+                        "eventId", "createdAt", "updatedAt", "migratedFromId",
+                        "migratedToId", "legacyDetail"
+                    ],
+                    path: path
+                ) { return key }
+                if let location = entry["location"] as? [String: Any] {
+                    if let key = firstUnknownKey(
+                        in: location,
+                        allowed: ["kind", "date", "month", "collectionId"],
+                        path: "\(path).location"
+                    ) { return key }
+                    if let month = location["month"] as? [String: Any],
+                       let key = firstUnknownKey(in: month, allowed: monthKeys, path: "\(path).location.month") {
+                        return key
+                    }
+                }
+                if let legacy = entry["legacyDetail"] as? [String: Any],
+                   let key = firstUnknownKey(in: legacy, allowed: legacyKeys, path: "\(path).legacyDetail") {
+                    return key
+                }
+            }
+        }
+        if let collections = root["collections"] as? [[String: Any]] {
+            for (index, collection) in collections.enumerated() {
+                if let key = firstUnknownKey(
+                    in: collection,
+                    allowed: ["id", "name", "colorHex", "isArchived", "createdAt", "updatedAt"],
+                    path: "$.collections[\(index)]"
+                ) { return key }
+            }
+        }
+        if let daily = root["dailyReflections"] as? [[String: Any]] {
+            for (index, reflection) in daily.enumerated() {
+                if let key = firstUnknownKey(
+                    in: reflection,
+                    allowed: ["date", "text", "updatedAt"],
+                    path: "$.dailyReflections[\(index)]"
+                ) { return key }
+            }
+        }
+        if let monthly = root["monthlyReflections"] as? [[String: Any]] {
+            for (index, reflection) in monthly.enumerated() {
+                let path = "$.monthlyReflections[\(index)]"
+                if let key = firstUnknownKey(
+                    in: reflection,
+                    allowed: ["month", "review", "nextFocus", "updatedAt", "legacyDetail"],
+                    path: path
+                ) { return key }
+                if let month = reflection["month"] as? [String: Any],
+                   let key = firstUnknownKey(in: month, allowed: monthKeys, path: "\(path).month") {
+                    return key
+                }
+                if let legacy = reflection["legacyDetail"] as? [String: Any],
+                   let key = firstUnknownKey(in: legacy, allowed: legacyKeys, path: "\(path).legacyDetail") {
+                    return key
+                }
+            }
+        }
+        if let migration = root["migrationState"] as? [String: Any] {
+            if let key = firstUnknownKey(
+                in: migration,
+                allowed: ["migratedAt", "sources", "issues", "pendingSources"],
+                path: "$.migrationState"
+            ) { return key }
+            if let sources = migration["sources"] as? [[String: Any]] {
+                for (index, source) in sources.enumerated() {
+                    if let key = firstUnknownKey(
+                        in: source,
+                        allowed: ["fileName", "backupFileName", "itemCount"],
+                        path: "$.migrationState.sources[\(index)]"
+                    ) { return key }
+                }
+            }
+            if let pending = migration["pendingSources"] as? [[String: Any]] {
+                for (index, source) in pending.enumerated() {
+                    if let key = firstUnknownKey(
+                        in: source,
+                        allowed: ["fileName", "lastError", "lastAttemptAt"],
+                        path: "$.migrationState.pendingSources[\(index)]"
+                    ) { return key }
+                }
+            }
+        }
+        return nil
     }
 
     private func recoverFromCorruptFile(reason: String) {
@@ -172,16 +381,23 @@ public final class BulletJournalStore {
         let stamp = Int(now().timeIntervalSince1970)
         let base = fileURL.deletingPathExtension().lastPathComponent
         let ext = fileURL.pathExtension.isEmpty ? "json" : fileURL.pathExtension
-        let backupURL = fileURL.deletingLastPathComponent()
-            .appendingPathComponent("\(base).corrupt-\(stamp).\(ext)")
+        let directory = fileURL.deletingLastPathComponent()
+        var backupURL = directory.appendingPathComponent("\(base).corrupt-\(stamp).\(ext)")
+        var suffix = 2
+        while fileManager.fileExists(atPath: backupURL.path) {
+            backupURL = directory.appendingPathComponent("\(base).corrupt-\(stamp)-\(suffix).\(ext)")
+            suffix += 1
+        }
         do {
-            if fileManager.fileExists(atPath: backupURL.path) {
-                try fileManager.removeItem(at: backupURL)
-            }
             try fileManager.copyItem(at: fileURL, to: backupURL)
+            loadState = .recoveredFromCorruption(
+                backupFileName: backupURL.lastPathComponent,
+                writesBlocked: false
+            )
             lastLoadIssue = "日志文件损坏（\(reason)），已备份为 \(backupURL.lastPathComponent) 并重新开始"
         } catch {
             writesBlocked = true
+            loadState = .recoveredFromCorruption(backupFileName: nil, writesBlocked: true)
             lastLoadIssue = "日志文件损坏（\(reason)），且备份失败，已禁止写入以保护原文件"
         }
     }
@@ -231,6 +447,9 @@ public final class BulletJournalStore {
     private func commit(restoring previous: Snapshot) -> Bool {
         do {
             try persist()
+            if loadState == .missing {
+                loadState = .loaded
+            }
             lastSaveError = nil
             onChange?()
             return true
