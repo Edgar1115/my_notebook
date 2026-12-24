@@ -637,3 +637,89 @@ fn batch_commits_multiple_changes_once_and_rolls_back_whole_batch() {
     assert_eq!(revision_of(&session), after_commit_revision);
     assert_eq!(fs::read(&journal_path).unwrap(), saved);
 }
+
+#[test]
+fn write_and_batch_with_snapshot_keep_operation_lock_through_inspection() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal_path = directory.path().join("journal.json");
+    fs::write(&journal_path, fixture("journal/v1-full.json")).unwrap();
+    let session = open_session(&journal_path, false).unwrap();
+    session.load().unwrap();
+    let revision = revision_of(&session);
+    let operation_lock_path = directory.path().join("journal.lock");
+
+    let inspected = session
+        .write_with_snapshot(
+            revision,
+            |store| {
+                store
+                    .add_collection("同锁快照", None)
+                    .map(|_| ())
+                    .ok_or(SessionError::Storage("写入失败".to_string()))
+            },
+            |store, ()| {
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&operation_lock_path)
+                    .unwrap();
+                assert!(
+                    FileExt::try_lock(&probe).is_err(),
+                    "operation lock must remain held while building the snapshot"
+                );
+                (store.revision(), store.collections().len())
+            },
+        )
+        .unwrap();
+    assert_eq!(inspected, (revision + 1, 2));
+
+    let batch_revision = revision_of(&session);
+    let batch_inspected = session
+        .batch_with_snapshot(
+            batch_revision,
+            |data, now| {
+                data.add_entry(
+                    JournalEntryKind::Note,
+                    "批量同锁快照",
+                    JournalEntryLocation::Daily {
+                        date: LocalDate::new(2026, 12, 23),
+                    },
+                    &[],
+                    None,
+                    now,
+                )
+                .map(|_| ())
+                .ok_or(SessionError::Rejected("批量写入失败".to_string()))
+            },
+            |store, ()| {
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&operation_lock_path)
+                    .unwrap();
+                assert!(
+                    FileExt::try_lock(&probe).is_err(),
+                    "operation lock must remain held while inspecting a batch"
+                );
+                (
+                    store.revision(),
+                    store
+                        .entries()
+                        .iter()
+                        .filter(|entry| entry.text == "批量同锁快照")
+                        .count(),
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(batch_inspected, (batch_revision + 1, 1));
+
+    let before_error = revision_of(&session);
+    let rejected = session.write_with_snapshot(
+        before_error,
+        |_| Err::<(), _>(SessionError::Rejected("不写入".to_string())),
+        |_, _| panic!("snapshot callback must not run after error"),
+    );
+    assert!(matches!(rejected, Err(SessionError::Rejected(_))));
+    assert_eq!(revision_of(&session), before_error);
+}

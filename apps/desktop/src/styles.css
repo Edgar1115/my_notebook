@@ -258,6 +258,62 @@ button:disabled {
   min-width: 5.75rem;
 }
 
+/* System notices (load issues and migration reports) */
+
+.notice {
+  flex: none;
+  margin: 0.25rem 1rem 0;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.625rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  max-height: 8.5rem;
+  overflow-y: auto;
+}
+
+.notice-info {
+  border: 1px solid rgba(31, 68, 230, 0.24);
+  background: rgba(31, 68, 230, 0.06);
+}
+
+.notice-error {
+  border: 1px solid rgba(210, 71, 59, 0.34);
+  background: rgba(210, 71, 59, 0.07);
+}
+
+.notice-title {
+  margin: 0;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.notice-error .notice-title {
+  color: var(--danger);
+}
+
+.notice-text {
+  margin: 0;
+  font-size: 0.6875rem;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.notice-error .notice-text {
+  color: var(--danger);
+}
+
+.notice-detail {
+  margin: 0;
+  font-size: 0.65rem;
+  line-height: 1.5;
+  color: var(--ink-tertiary);
+  overflow-wrap: anywhere;
+}
+
 /* Scroll area */
 
 .scroll-area {
@@ -746,7 +802,8 @@ button:disabled {
     padding-right: 0.75rem;
   }
 
-  .protection-banner {
+  .protection-banner,
+  .notice {
     margin-left: 0.75rem;
     margin-right: 0.75rem;
   }

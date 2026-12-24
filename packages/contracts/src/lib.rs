@@ -2,7 +2,9 @@ use desktodo_core::{
     JournalCollection, JournalDailyReflection, JournalEntry, JournalEntryKind,
     JournalMigrationState, JournalMonthlyReflection, LocalDate,
 };
-use desktodo_storage_json::{DataMode, JournalLoadState, JournalStore, WriteProtectionKind};
+use desktodo_storage_json::{
+    DataMode, JournalLoadState, JournalMigrationReport, JournalStore, WriteProtectionKind,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -13,6 +15,7 @@ pub const COMMAND_ADD_RAPID_ENTRY: &str = "add_rapid_entry";
 pub const COMMAND_TOGGLE_TASK_COMPLETION: &str = "toggle_task_completion";
 pub const COMMAND_DELETE_ENTRY: &str = "delete_entry";
 pub const COMMAND_SHIFT_LOCAL_DATE: &str = "shift_local_date";
+pub const COMMAND_GET_STARTUP_MIGRATION_REPORT: &str = "get_startup_migration_report";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +95,43 @@ pub struct ShiftLocalDateRequest {
     pub offset_days: i32,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationReportView {
+    pub performed: bool,
+    pub imported_todos: i64,
+    pub imported_occurrences: i64,
+    pub imported_templates: i64,
+    pub imported_reviews: i64,
+    pub backups: Vec<String>,
+    pub issues: Vec<String>,
+    pub error: Option<String>,
+    pub pending_sources: Vec<String>,
+}
+
+impl From<JournalMigrationReport> for MigrationReportView {
+    fn from(report: JournalMigrationReport) -> Self {
+        Self {
+            performed: report.performed,
+            imported_todos: report.imported_todos,
+            imported_occurrences: report.imported_occurrences,
+            imported_templates: report.imported_templates,
+            imported_reviews: report.imported_reviews,
+            backups: report.backups,
+            issues: report.issues,
+            error: report.error,
+            pending_sources: report.pending_sources,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationOutcomeView {
+    pub snapshot: JournalSnapshot,
+    pub report: MigrationReportView,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalSnapshot {
@@ -99,6 +139,7 @@ pub struct JournalSnapshot {
     pub file_exists: bool,
     pub load_state: String,
     pub load_issue: Option<String>,
+    pub corrupt_backup_file_name: Option<String>,
     pub write_protection: Option<WriteProtectionView>,
     pub read_only: bool,
     pub writable: bool,
@@ -147,11 +188,18 @@ impl JournalSnapshot {
         data_directory: &Path,
         mode: DataMode,
     ) -> Self {
+        let corrupt_backup_file_name = match store.load_state() {
+            JournalLoadState::RecoveredFromCorruption {
+                backup_file_name, ..
+            } => backup_file_name.clone(),
+            _ => None,
+        };
         Self {
             data_directory: data_directory.to_string_lossy().to_string(),
             file_exists: store.file_exists(),
             load_state: load_state_name(store.load_state()).to_string(),
             load_issue: store.last_load_issue().map(ToString::to_string),
+            corrupt_backup_file_name,
             write_protection: store
                 .write_protection()
                 .map(|protection| WriteProtectionView {
@@ -302,11 +350,27 @@ pub fn generate_typescript_contract() -> String {
         "  date: string;",
         "  offsetDays: number;",
         "}",
+        "export interface MigrationReportView {",
+        "  performed: boolean;",
+        "  importedTodos: number;",
+        "  importedOccurrences: number;",
+        "  importedTemplates: number;",
+        "  importedReviews: number;",
+        "  backups: string[];",
+        "  issues: string[];",
+        "  error: string | null;",
+        "  pendingSources: string[];",
+        "}",
+        "export interface MigrationOutcomeView {",
+        "  snapshot: JournalSnapshot;",
+        "  report: MigrationReportView;",
+        "}",
         "export interface JournalSnapshot {",
         "  dataDirectory: string;",
         "  fileExists: boolean;",
         "  loadState: JournalLoadState;",
         "  loadIssue: string | null;",
+        "  corruptBackupFileName: string | null;",
         "  writeProtection: WriteProtectionView | null;",
         "  readOnly: boolean;",
         "  writable: boolean;",
@@ -327,6 +391,7 @@ pub fn generate_typescript_contract() -> String {
         "  toggleTaskCompletion: \"toggle_task_completion\",",
         "  deleteEntry: \"delete_entry\",",
         "  shiftLocalDate: \"shift_local_date\",",
+        "  getStartupMigrationReport: \"get_startup_migration_report\",",
         "} as const;",
         "",
     ]
@@ -416,6 +481,7 @@ mod tests {
             object_keys(&value),
             strings(&[
                 "collections",
+                "corruptBackupFileName",
                 "dailyReflections",
                 "dataDirectory",
                 "dataMode",
@@ -650,6 +716,47 @@ mod tests {
         assert!(generate_typescript_contract().contains("\"externalModification\""));
         fs::remove_dir_all(directory).ok();
     }
+    #[test]
+    fn stage_2_1_followup_migration_contracts_are_serialized_and_listed() {
+        let ts = generate_typescript_contract();
+        assert!(ts.contains(&format!("\"{COMMAND_GET_STARTUP_MIGRATION_REPORT}\"")));
+        let report: MigrationReportView = JournalMigrationReport {
+            performed: true,
+            imported_todos: 2,
+            imported_occurrences: 3,
+            imported_templates: 1,
+            imported_reviews: 4,
+            backups: vec!["todos.backup-1.json".into()],
+            issues: vec!["weekly-plans.json 迁移失败：格式错误".into()],
+            error: Some("部分失败".into()),
+            pending_sources: vec!["weekly-plans.json".into()],
+        }
+        .into();
+        let report_value = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            object_keys(&report_value),
+            strings(&[
+                "backups",
+                "error",
+                "importedOccurrences",
+                "importedReviews",
+                "importedTemplates",
+                "importedTodos",
+                "issues",
+                "pendingSources",
+                "performed",
+            ])
+        );
+        assert_eq!(report_value["pendingSources"][0], "weekly-plans.json");
+        for key in [
+            "corruptBackupFileName",
+            "importedOccurrences",
+            "pendingSources",
+        ] {
+            assert!(ts.contains(key), "TypeScript contract missing key {key}");
+        }
+    }
+
     #[test]
     fn stage_2_1_request_contracts_serialize_camel_case_and_commands_are_listed() {
         let ts = generate_typescript_contract();

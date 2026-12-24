@@ -1,12 +1,11 @@
 import {
-  useEffect,
   useRef,
-  useState,
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
 } from "react";
 import type { JournalEntryKind } from "@desktodo/contracts";
+import type { RapidDraft } from "../../app/uiState";
 import type { RapidLogSubmission } from "./types";
 
 const KINDS: { kind: JournalEntryKind; label: string }[] = [
@@ -35,37 +34,45 @@ function isComposingKey(
 
 export function RapidLogPanel({
   pageDate,
+  draft,
+  onDraftChange,
   disabled,
   busy,
   onSubmit,
+  showKindSelector = true,
+  showRecordDate = true,
+  placeholder = "写下一件事、事件或笔记…",
+  submitLabel = "记录",
+  inputLabel = "快速记录内容",
 }: {
   pageDate: string;
+  draft: RapidDraft;
+  onDraftChange: (patch: Partial<RapidDraft>) => void;
   disabled: boolean;
   busy: boolean;
   onSubmit: (input: RapidLogSubmission) => Promise<boolean>;
+  showKindSelector?: boolean;
+  showRecordDate?: boolean;
+  placeholder?: string;
+  submitLabel?: string;
+  inputLabel?: string;
 }) {
-  const [kind, setKind] = useState<JournalEntryKind>("task");
-  const [recordDate, setRecordDate] = useState(pageDate);
-  const [draft, setDraft] = useState("");
   const compositionRef = useRef(false);
-
-  useEffect(() => {
-    setRecordDate(pageDate);
-  }, [pageDate]);
-
   const controlsDisabled = disabled || busy;
+  const recordDateValue = draft.recordDate || pageDate;
+  const kind = showKindSelector ? draft.kind : "task";
 
   async function submitDraft() {
     if (controlsDisabled) return;
-    const submitted = draft;
-    const accepted = await onSubmit({
+    const submitted = draft.text;
+    await onSubmit({
       kind,
       rawText: submitted,
-      recordDate: kind === "note" ? null : recordDate || null,
+      recordDate:
+        showRecordDate && kind !== "note"
+          ? draft.recordDate || pageDate || null
+          : null,
     });
-    if (accepted) {
-      setDraft((current) => (current === submitted ? "" : current));
-    }
   }
 
   function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
@@ -83,25 +90,27 @@ export function RapidLogPanel({
 
   return (
     <section className="rapid-panel" aria-label="快速记录">
-      <div className="kind-row">
-        <div className="kind-buttons" role="group" aria-label="条目类型">
-          {KINDS.map((option) => (
-            <button
-              key={option.kind}
-              type="button"
-              className={`pill-button kind-button${kind === option.kind ? " active" : ""}`}
-              aria-pressed={kind === option.kind}
-              disabled={controlsDisabled}
-              onClick={() => setKind(option.kind)}
-            >
-              {option.label}
-            </button>
-          ))}
+      {showKindSelector ? (
+        <div className="kind-row">
+          <div className="kind-buttons" role="group" aria-label="条目类型">
+            {KINDS.map((option) => (
+              <button
+                key={option.kind}
+                type="button"
+                className={`pill-button kind-button${kind === option.kind ? " active" : ""}`}
+                aria-pressed={kind === option.kind}
+                disabled={controlsDisabled}
+                onClick={() => onDraftChange({ kind: option.kind })}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <p className="kind-hint">{EXPLANATION[kind]}</p>
         </div>
-        <p className="kind-hint">{EXPLANATION[kind]}</p>
-      </div>
+      ) : null}
 
-      {kind !== "note" ? (
+      {showRecordDate && kind !== "note" ? (
         <div className="record-date-row">
           <label htmlFor="rapid-record-date">记录日期</label>
           <input
@@ -109,9 +118,9 @@ export function RapidLogPanel({
             className="date-picker"
             type="date"
             aria-label="记录日期"
-            value={recordDate}
+            value={recordDateValue}
             disabled={controlsDisabled}
-            onChange={(event) => setRecordDate(event.target.value)}
+            onChange={(event) => onDraftChange({ recordDate: event.target.value })}
           />
         </div>
       ) : null}
@@ -121,13 +130,13 @@ export function RapidLogPanel({
           <input
             className="rapid-input"
             type="text"
-            aria-label="快速记录内容"
-            placeholder="写下一件事、事件或笔记…"
-            value={draft}
+            aria-label={inputLabel}
+            placeholder={placeholder}
+            value={draft.text}
             disabled={disabled}
             autoComplete="off"
             spellCheck={false}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => onDraftChange({ text: event.target.value })}
             onCompositionStart={() => {
               compositionRef.current = true;
             }}
@@ -141,7 +150,7 @@ export function RapidLogPanel({
             className="pill-button prominent submit-button"
             disabled={controlsDisabled}
           >
-            记录
+            {submitLabel}
           </button>
         </div>
       </form>

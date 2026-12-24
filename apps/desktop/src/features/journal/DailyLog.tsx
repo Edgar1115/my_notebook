@@ -1,4 +1,5 @@
 import type { JournalEntry, JournalSnapshot, LocalDateView } from "@desktodo/contracts";
+import type { RapidDraft } from "../../app/uiState";
 import { JournalEntryRow } from "./JournalEntryRow";
 import { RapidLogPanel } from "./RapidLogPanel";
 import type { Feedback, RapidLogSubmission } from "./types";
@@ -37,6 +38,8 @@ function groupDailyEntries(entries: JournalEntry[]): DisplayEntry[] {
 export function DailyLog({
   snapshot,
   dateView,
+  draft,
+  onDraftChange,
   busy,
   feedback,
   onShiftDate,
@@ -48,6 +51,8 @@ export function DailyLog({
 }: {
   snapshot: JournalSnapshot;
   dateView: LocalDateView;
+  draft: RapidDraft;
+  onDraftChange: (patch: Partial<RapidDraft>) => void;
   busy: boolean;
   feedback: Feedback | null;
   onShiftDate: (offsetDays: number) => void;
@@ -67,6 +72,10 @@ export function DailyLog({
     snapshot.collections.map((collection) => [collection.id, collection.name]),
   );
   const writable = snapshot.writable;
+  const isToday = dateView.date === snapshot.today.date;
+  const recordTitle = isToday
+    ? "今日记录"
+    : `${dateView.longDate.split(" · ")[0]}记录`;
 
   return (
     <section className="page daily-page" aria-label="日记">
@@ -120,6 +129,8 @@ export function DailyLog({
 
       <RapidLogPanel
         pageDate={dateView.date}
+        draft={draft}
+        onDraftChange={onDraftChange}
         disabled={!writable}
         busy={busy}
         onSubmit={onSubmitRapid}
@@ -134,10 +145,14 @@ export function DailyLog({
         </p>
       ) : null}
 
-      <h3 className="section-label">今日记录（{dailyEntries.length}）</h3>
+      <h3 className="section-label">
+        {recordTitle}（{dailyEntries.length}）
+      </h3>
       {displayEntries.length === 0 ? (
         <p className="hint empty-hint">
-          今天还没有记录。用上方的 •、○、– 写下第一行。
+          {isToday
+            ? "今天还没有记录。用上方的 •、○、– 写下第一行。"
+            : "这一天还没有记录。用上方的 •、○、– 写下第一行。"}
         </p>
       ) : (
         <div className="entry-list">

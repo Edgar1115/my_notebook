@@ -5,6 +5,8 @@ import {
   type DeleteEntryRequest,
   type JournalSnapshot,
   type LocalDateView,
+  type MigrationOutcomeView,
+  type MigrationReportView,
   type ShiftLocalDateRequest,
   type ToggleTaskCompletionRequest,
 } from "@desktodo/contracts";
@@ -19,7 +21,8 @@ export type SnapshotLoader = () => Promise<JournalSnapshot>;
 export interface JournalBridge {
   loadSnapshot: SnapshotLoader;
   reloadJournal: () => Promise<JournalSnapshot>;
-  retryMigration: () => Promise<JournalSnapshot>;
+  loadStartupMigrationReport: () => Promise<MigrationReportView | null>;
+  retryMigration: () => Promise<MigrationOutcomeView>;
   addRapidEntry: (request: AddRapidEntryRequest) => Promise<JournalSnapshot>;
   toggleTaskCompletion: (
     request: ToggleTaskCompletionRequest,
@@ -31,7 +34,10 @@ export interface JournalBridge {
 export const tauriJournalBridge: JournalBridge = {
   loadSnapshot: () => invoke<JournalSnapshot>(COMMANDS.getJournalSnapshot),
   reloadJournal: () => invoke<JournalSnapshot>(COMMANDS.reloadJournal),
-  retryMigration: () => invoke<JournalSnapshot>(COMMANDS.retryMigration),
+  loadStartupMigrationReport: () =>
+    invoke<MigrationReportView | null>(COMMANDS.getStartupMigrationReport),
+  retryMigration: () =>
+    invoke<MigrationOutcomeView>(COMMANDS.retryMigration),
   addRapidEntry: (request) =>
     invoke<JournalSnapshot>(COMMANDS.addRapidEntry, { request }),
   toggleTaskCompletion: (request) =>

@@ -1,10 +1,10 @@
 use crate::AppState;
 use desktodo_contracts::{
-    AddRapidEntryRequest, DeleteEntryRequest, JournalSnapshot, LocalDateView,
-    ShiftLocalDateRequest, ToggleTaskCompletionRequest,
+    AddRapidEntryRequest, DeleteEntryRequest, JournalSnapshot, LocalDateView, MigrationOutcomeView,
+    MigrationReportView, ShiftLocalDateRequest, ToggleTaskCompletionRequest,
 };
 use desktodo_core::{parse_rapid_log, JournalEntryKind, JournalEntryLocation, LocalDate};
-use desktodo_storage_json::{DataMode, JournalSession, SessionError};
+use desktodo_storage_json::{DataMode, JournalSession, JournalStore, SessionError};
 use std::path::Path;
 use tauri::State;
 use uuid::Uuid;
@@ -19,17 +19,24 @@ fn snapshot_of(
         .map_err(|error| error.to_string())
 }
 
-fn mutation_snapshot(
+/// Runs a single-write operation and returns its result snapshot from inside
+/// the same lock boundary. A committed save can therefore never be reported
+/// as a failure because a separate snapshot acquisition contended for locks.
+pub(crate) fn write_snapshot_with(
     session: &JournalSession,
     data_directory: &Path,
     mode: DataMode,
-    operation: impl FnOnce() -> Result<(), SessionError>,
+    expected_revision: u64,
+    operation: impl FnOnce(&mut JournalStore) -> Result<(), SessionError>,
 ) -> Result<JournalSnapshot, String> {
-    operation().map_err(|error| error.to_string())?;
-    snapshot_of(session, data_directory, mode)
+    session
+        .write_with_snapshot(expected_revision, operation, |store, ()| {
+            JournalSnapshot::from_store_with_mode(store, data_directory, mode)
+        })
+        .map_err(|error| error.to_string())
 }
 
-fn parse_entry_id(raw: &str) -> Result<Uuid, SessionError> {
+pub(crate) fn parse_entry_id(raw: &str) -> Result<Uuid, SessionError> {
     Uuid::parse_str(raw).map_err(|_| SessionError::Rejected("条目编号无效".to_string()))
 }
 
@@ -46,35 +53,35 @@ pub(crate) fn add_rapid_entry_with(
         raw_text,
         record_date,
     } = request;
-    mutation_snapshot(session, data_directory, mode, || {
-        session.write(expected_revision, |store| {
-            let page_date = LocalDate::from_iso(&page_date)
-                .ok_or_else(|| SessionError::Rejected("日期格式无效".to_string()))?;
-            let target_date = if kind != JournalEntryKind::Note {
-                match record_date.as_deref() {
-                    Some(raw) => LocalDate::from_iso(raw)
-                        .ok_or_else(|| SessionError::Rejected("记录日期格式无效".to_string()))?,
-                    None => page_date,
-                }
-            } else {
-                page_date
-            };
-            let parsed = parse_rapid_log(&raw_text, kind)
-                .ok_or_else(|| SessionError::Rejected("请输入有效内容".to_string()))?;
-            let added = store.add_entry(
-                parsed.kind,
-                &parsed.text,
-                JournalEntryLocation::Daily { date: target_date },
-                &[],
-                None,
-            );
-            if added.is_some() {
-                Ok(())
-            } else {
-                let message = store.last_save_error().unwrap_or("记录失败").to_string();
-                Err(SessionError::Rejected(message))
+    write_snapshot_with(session, data_directory, mode, expected_revision, |store| {
+        let page_date = LocalDate::from_iso(&page_date)
+            .filter(LocalDate::is_valid)
+            .ok_or_else(|| SessionError::Rejected("日期格式无效".to_string()))?;
+        let target_date = if kind != JournalEntryKind::Note {
+            match record_date.as_deref() {
+                Some(raw) => LocalDate::from_iso(raw)
+                    .filter(LocalDate::is_valid)
+                    .ok_or_else(|| SessionError::Rejected("记录日期格式无效".to_string()))?,
+                None => page_date,
             }
-        })
+        } else {
+            page_date
+        };
+        let parsed = parse_rapid_log(&raw_text, kind)
+            .ok_or_else(|| SessionError::Rejected("请输入有效内容".to_string()))?;
+        let added = store.add_entry(
+            parsed.kind,
+            &parsed.text,
+            JournalEntryLocation::Daily { date: target_date },
+            &[],
+            None,
+        );
+        if added.is_some() {
+            Ok(())
+        } else {
+            let message = store.last_save_error().unwrap_or("记录失败").to_string();
+            Err(SessionError::Rejected(message))
+        }
     })
 }
 
@@ -84,9 +91,13 @@ pub(crate) fn toggle_task_completion_with(
     mode: DataMode,
     request: ToggleTaskCompletionRequest,
 ) -> Result<JournalSnapshot, String> {
-    mutation_snapshot(session, data_directory, mode, || {
-        let id = parse_entry_id(&request.entry_id)?;
-        session.write(request.expected_revision, |store| {
+    let id = parse_entry_id(&request.entry_id).map_err(|error| error.to_string())?;
+    write_snapshot_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        |store| {
             if store.toggle_task_completion(id) {
                 Ok(())
             } else {
@@ -96,8 +107,8 @@ pub(crate) fn toggle_task_completion_with(
                     .to_string();
                 Err(SessionError::Rejected(message))
             }
-        })
-    })
+        },
+    )
 }
 
 pub(crate) fn delete_entry_with(
@@ -106,17 +117,21 @@ pub(crate) fn delete_entry_with(
     mode: DataMode,
     request: DeleteEntryRequest,
 ) -> Result<JournalSnapshot, String> {
-    mutation_snapshot(session, data_directory, mode, || {
-        let id = parse_entry_id(&request.entry_id)?;
-        session.write(request.expected_revision, |store| {
+    let id = parse_entry_id(&request.entry_id).map_err(|error| error.to_string())?;
+    write_snapshot_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        |store| {
             if store.delete_entry(id) {
                 Ok(())
             } else {
                 let message = store.last_save_error().unwrap_or("删除失败").to_string();
                 Err(SessionError::Rejected(message))
             }
-        })
-    })
+        },
+    )
 }
 
 pub(crate) fn reload_journal_with(
@@ -124,17 +139,29 @@ pub(crate) fn reload_journal_with(
     data_directory: &Path,
     mode: DataMode,
 ) -> Result<JournalSnapshot, String> {
-    session.load().map_err(|error| error.to_string())?;
-    snapshot_of(session, data_directory, mode)
+    session
+        .load_with_snapshot(|store| {
+            JournalSnapshot::from_store_with_mode(store, data_directory, mode)
+        })
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn retry_migration_with(
     session: &JournalSession,
     data_directory: &Path,
     mode: DataMode,
-) -> Result<JournalSnapshot, String> {
-    session.migrate().map_err(|error| error.to_string())?;
-    snapshot_of(session, data_directory, mode)
+) -> Result<MigrationOutcomeView, String> {
+    session
+        .migrate_with_snapshot(|store, report| MigrationOutcomeView {
+            snapshot: JournalSnapshot::from_store_with_mode(store, data_directory, mode),
+            report: report.into(),
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn get_startup_migration_report(state: State<'_, AppState>) -> Option<MigrationReportView> {
+    state.startup_migration_report.clone()
 }
 
 #[tauri::command]
@@ -152,7 +179,7 @@ pub fn reload_journal(state: State<'_, AppState>) -> Result<JournalSnapshot, Str
 /// Retry legacy migration from the write-protection banner when the Rust
 /// snapshot reports `canRetryMigration`.
 #[tauri::command]
-pub fn retry_migration(state: State<'_, AppState>) -> Result<JournalSnapshot, String> {
+pub fn retry_migration(state: State<'_, AppState>) -> Result<MigrationOutcomeView, String> {
     retry_migration_with(&state.session, &state.data_directory, state.data_mode)
 }
 
@@ -201,7 +228,9 @@ pub fn delete_entry(
 /// dates in Rust and returns the Swift-compatible weekday/long date labels.
 #[tauri::command]
 pub fn shift_local_date(request: ShiftLocalDateRequest) -> Result<LocalDateView, String> {
-    let date = LocalDate::from_iso(&request.date).ok_or_else(|| "日期格式无效".to_string())?;
+    let date = LocalDate::from_iso(&request.date)
+        .filter(LocalDate::is_valid)
+        .ok_or_else(|| "日期格式无效".to_string())?;
     let shifted = date
         .checked_adding_days(i64::from(request.offset_days))
         .filter(LocalDate::is_valid)
@@ -777,14 +806,20 @@ mod tests {
         assert!(!missing.file_exists);
 
         let migrated = retry_migration_with(&session, directory.path(), DataMode::Test).unwrap();
-        assert!(migrated.file_exists);
-        assert!(!migrated.entries.is_empty());
-        assert!(migrated.migration_state.is_some());
-        assert!(migrated.revision > missing.revision);
+        assert!(migrated.report.performed);
+        assert!(migrated.report.error.is_none());
+        assert!(migrated.snapshot.file_exists);
+        assert!(!migrated.snapshot.entries.is_empty());
+        assert!(migrated.snapshot.migration_state.is_some());
+        assert!(migrated.snapshot.revision > missing.revision);
 
         let repeated = retry_migration_with(&session, directory.path(), DataMode::Test).unwrap();
-        assert_eq!(repeated.entries.len(), migrated.entries.len());
-        let state = repeated.migration_state.as_ref().unwrap();
+        assert!(!repeated.report.performed);
+        assert_eq!(
+            repeated.snapshot.entries.len(),
+            migrated.snapshot.entries.len()
+        );
+        let state = repeated.snapshot.migration_state.as_ref().unwrap();
         assert!(state
             .pending_sources
             .as_ref()

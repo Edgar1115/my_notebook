@@ -212,10 +212,31 @@ impl JournalSession {
 
     /// Explicitly load (or reload) the journal from disk. Never writes.
     pub fn load(&self) -> Result<(), SessionError> {
+        self.load_with_snapshot(|_| ())
+    }
+
+    /// Loads from disk and builds the result while still holding both the
+    /// in-process and inter-process locks, so a returned snapshot can never
+    /// race a later mutation.
+    pub fn load_with_snapshot<R>(
+        &self,
+        inspect: impl FnOnce(&JournalStore) -> R,
+    ) -> Result<R, SessionError> {
         let mut store = self.lock_store();
         let _guard = self.acquire_operation_lock()?;
         store.load();
-        Ok(())
+        Ok(inspect(&store))
+    }
+
+    /// Creates the initial empty journal for a genuinely fresh directory
+    /// under the operation lock. Returns whether a file was created.
+    pub fn initialize_empty_journal_if_needed(&self) -> Result<bool, SessionError> {
+        if self.read_only {
+            return Err(SessionError::ReadOnly);
+        }
+        let mut store = self.lock_store();
+        let _guard = self.acquire_operation_lock()?;
+        Ok(store.initialize_empty_journal_if_needed())
     }
 
     /// Read-only inspection under the same serialization barrier. If the
@@ -262,13 +283,28 @@ impl JournalSession {
         expected_revision: u64,
         operation: impl FnOnce(&mut JournalStore) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
+        self.write_with_snapshot(expected_revision, operation, |_, value| value)
+    }
+
+    /// Runs a single-write operation and builds its result snapshot under the
+    /// same in-process and inter-process locks. The snapshot callback only
+    /// runs after a successful commit (or no-op), so a save can never be
+    /// reported as failed merely because a separate snapshot acquisition
+    /// could not get the lock.
+    pub fn write_with_snapshot<T, R>(
+        &self,
+        expected_revision: u64,
+        operation: impl FnOnce(&mut JournalStore) -> Result<T, SessionError>,
+        inspect: impl FnOnce(&JournalStore, T) -> R,
+    ) -> Result<R, SessionError> {
         if self.read_only {
             return Err(SessionError::ReadOnly);
         }
         let mut store = self.lock_store();
         let _guard = self.acquire_operation_lock()?;
         self.prepare_write(&mut store, expected_revision)?;
-        operation(&mut store)
+        let value = operation(&mut store)?;
+        Ok(inspect(&store, value))
     }
 
     /// Batch transaction boundary: the closure edits a working copy of
@@ -281,6 +317,16 @@ impl JournalSession {
         expected_revision: u64,
         operation: impl FnOnce(&mut JournalData, DateTime<Utc>) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
+        self.batch_with_snapshot(expected_revision, operation, |_, value| value)
+    }
+
+    /// Batch transaction plus result snapshot under one lock boundary.
+    pub fn batch_with_snapshot<T, R>(
+        &self,
+        expected_revision: u64,
+        operation: impl FnOnce(&mut JournalData, DateTime<Utc>) -> Result<T, SessionError>,
+        inspect: impl FnOnce(&JournalStore, T) -> R,
+    ) -> Result<R, SessionError> {
         if self.read_only {
             return Err(SessionError::ReadOnly);
         }
@@ -297,18 +343,24 @@ impl JournalSession {
                 return Err(error);
             }
         };
-        if store.data == before_data {
-            return Ok(result);
-        }
-        if !store.commit(before, false) {
+        if store.data != before_data && !store.commit(before, false) {
             return Err(session_write_error(&store));
         }
-        Ok(result)
+        Ok(inspect(&store, result))
     }
 
     /// Serialized legacy migration transaction. Read-only preview never runs
     /// migration, creates backups or writes journal files.
     pub fn migrate(&self) -> Result<JournalMigrationReport, SessionError> {
+        self.migrate_with_snapshot(|_, report| report)
+    }
+
+    /// Runs legacy migration and exposes the refreshed store and report under
+    /// the same lock boundary, so retry callers never need a second lock.
+    pub fn migrate_with_snapshot<R>(
+        &self,
+        inspect: impl FnOnce(&JournalStore, JournalMigrationReport) -> R,
+    ) -> Result<R, SessionError> {
         if self.read_only {
             return Err(SessionError::ReadOnly);
         }
@@ -317,6 +369,7 @@ impl JournalSession {
         if *store.load_state() == JournalLoadState::NotLoaded || store.has_external_change() {
             store.load();
         }
-        Ok(migrate_if_needed(&self.data_directory, &mut store))
+        let report = migrate_if_needed(&self.data_directory, &mut store);
+        Ok(inspect(&store, report))
     }
 }

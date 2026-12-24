@@ -1,12 +1,26 @@
-import { useCallback, useEffect, useState } from "react";
-import type { JournalSnapshot } from "@desktodo/contracts";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type {
+  JournalSnapshot,
+  MigrationReportView,
+} from "@desktodo/contracts";
 import { useAppearanceSettings } from "./app/appearance";
+import { millisecondsUntilNextLocalMidnight } from "./app/dateRefresh";
+import {
+  dailyDraftScope,
+  selectDraft,
+  useJournalUiState,
+  type JournalMode,
+  type PrimaryTab,
+} from "./app/uiState";
 import { tauriJournalBridge, type JournalBridge } from "./bridge/journal";
 import { DailyLog } from "./features/journal/DailyLog";
 import type { Feedback, RapidLogSubmission } from "./features/journal/types";
-
-type PrimaryTab = "journal" | "collections" | "index";
-type JournalMode = "daily" | "monthly" | "future";
 
 const PRIMARY_TABS: { id: PrimaryTab; label: string }[] = [
   { id: "journal", label: "日志" },
@@ -62,31 +76,150 @@ function PlaceholderPage({ title, message }: { title: string; message: string })
   );
 }
 
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.filter((value) => value.trim().length > 0))];
+}
+
+function SystemNotices({
+  snapshot,
+  startupReport,
+}: {
+  snapshot: JournalSnapshot;
+  startupReport: MigrationReportView | null;
+}) {
+  const loadIssue = snapshot.loadIssue;
+  const recovered = snapshot.loadState === "recoveredFromCorruption";
+  const recoveredWithBackup = recovered && Boolean(snapshot.corruptBackupFileName);
+  const loadIssueIsError = Boolean(loadIssue) && !recoveredWithBackup;
+
+  const migrationIssues = uniqueStrings([
+    ...(startupReport?.issues ?? []),
+    ...(snapshot.migrationState?.issues ?? []),
+  ]);
+  const pendingSources = uniqueStrings([
+    ...(startupReport?.pendingSources ?? []),
+    ...(snapshot.migrationState?.pendingSources?.map((source) => source.fileName) ?? []),
+  ]);
+  const migrationError = startupReport?.error ?? null;
+  const migrationBackups = uniqueStrings([
+    ...(startupReport?.backups ?? []),
+    ...(snapshot.migrationState?.sources.map((source) => source.backupFileName) ?? []),
+  ]);
+  const performed = startupReport?.performed ?? false;
+  const hasMigrationProblems = Boolean(
+    migrationError || migrationIssues.length > 0 || pendingSources.length > 0,
+  );
+  const showMigrationNotice =
+    performed ||
+    hasMigrationProblems ||
+    Boolean(startupReport) ||
+    Boolean(snapshot.migrationState);
+
+  return (
+    <>
+      {loadIssue ? (
+        <section
+          className={`notice ${loadIssueIsError ? "notice-error" : "notice-info"}`}
+          role={loadIssueIsError ? "alert" : "status"}
+          aria-label="日志状态提示"
+        >
+          <p className="notice-text">{loadIssue}</p>
+          {snapshot.corruptBackupFileName ? (
+            <p className="notice-detail">
+              损坏日志备份：{snapshot.corruptBackupFileName}
+            </p>
+          ) : null}
+        </section>
+      ) : null}
+
+      {showMigrationNotice ? (
+        <section
+          className={`notice ${
+            hasMigrationProblems ? "notice-error" : "notice-info"
+          }`}
+          role={hasMigrationProblems ? "alert" : "status"}
+          aria-label="迁移报告"
+        >
+          <p className="notice-title">
+            {migrationError
+              ? "旧版数据迁移失败"
+              : pendingSources.length > 0 || migrationIssues.length > 0
+                ? "部分旧版数据迁移未完成"
+                : "旧版数据迁移完成"}
+          </p>
+          {migrationError ? (
+            <p className="notice-text">错误：{migrationError}</p>
+          ) : null}
+          {migrationIssues.map((issue) => (
+            <p className="notice-text" key={issue}>
+              {issue}
+            </p>
+          ))}
+          {pendingSources.length > 0 ? (
+            <p className="notice-detail">
+              待迁移文件：{pendingSources.join("、")}
+            </p>
+          ) : null}
+          {performed && !hasMigrationProblems ? (
+            <p className="notice-text">
+              导入待办 {startupReport?.importedTodos ?? 0} 条、日程{" "}
+              {startupReport?.importedOccurrences ?? 0} 条、模板{" "}
+              {startupReport?.importedTemplates ?? 0} 条、复盘{" "}
+              {startupReport?.importedReviews ?? 0} 条
+            </p>
+          ) : null}
+          {migrationBackups.length > 0 ? (
+            <p className="notice-detail">迁移备份：{migrationBackups.join("、")}</p>
+          ) : null}
+          {!startupReport ? (
+            <p className="notice-detail">日志中保留了旧版数据迁移记录。</p>
+          ) : null}
+        </section>
+      ) : null}
+    </>
+  );
+}
+
 export function App({
   bridge = tauriJournalBridge,
 }: {
   bridge?: JournalBridge;
 }) {
   const { settings: appearance } = useAppearanceSettings();
+  const [ui, dispatch] = useJournalUiState();
   const [snapshot, setSnapshot] = useState<JournalSnapshot | null>(null);
-  const [dateView, setDateView] = useState<JournalSnapshot["today"] | null>(null);
+  const [startupReport, setStartupReport] = useState<MigrationReportView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<PrimaryTab>("journal");
-  const [journalMode, setJournalMode] = useState<JournalMode>("daily");
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const lastTodayRef = useRef<string | null>(null);
+  const scrollAreaRef = useRef<HTMLDivElement>(null);
+
+  const activeTab = ui.primaryTab;
+  const journalMode = ui.journalMode;
+  const dailyDate = ui.dailyDate;
+  const scrollKey =
+    activeTab === "journal" ? `journal-${journalMode}` : activeTab;
 
   useEffect(() => {
     let active = true;
     bridge
       .loadSnapshot()
       .then((loaded) => {
-        if (!active) return;
-        setSnapshot(loaded);
-        setDateView(loaded.today);
+        if (active) setSnapshot(loaded);
       })
       .catch((error: unknown) => {
         if (active) setLoadError(errorMessage(error));
+      });
+    bridge
+      .loadStartupMigrationReport()
+      .then((report) => {
+        if (active) setStartupReport(report);
+      })
+      .catch(() => {
+        // Startup reports are supplemental; snapshot/load errors surface elsewhere.
       });
     return () => {
       active = false;
@@ -94,22 +227,22 @@ export function App({
   }, [bridge]);
 
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-      if (event.key === "1") {
-        event.preventDefault();
-        setActiveTab("journal");
-      } else if (event.key === "2") {
-        event.preventDefault();
-        setActiveTab("collections");
-      } else if (event.key === "3") {
-        event.preventDefault();
-        setActiveTab("index");
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+    if (!snapshot) return;
+    const previousToday = lastTodayRef.current;
+    if (!dailyDate) {
+      dispatch({ type: "initializeToday", today: snapshot.today });
+      lastTodayRef.current = snapshot.today.date;
+      return;
+    }
+    if (previousToday && previousToday !== snapshot.today.date) {
+      dispatch({
+        type: "todayChanged",
+        previousTodayDate: previousToday,
+        today: snapshot.today,
+      });
+    }
+    lastTodayRef.current = snapshot.today.date;
+  }, [snapshot, dailyDate]);
 
   const resyncSnapshot = useCallback(async () => {
     try {
@@ -120,12 +253,81 @@ export function App({
     }
   }, [bridge]);
 
+  const refreshCurrentDate = useCallback(async (): Promise<boolean> => {
+    if (busyRef.current) return false;
+    try {
+      const latest = await bridge.loadSnapshot();
+      setSnapshot(latest);
+    } catch {
+      // A background refresh must not replace the visible session with an error.
+    }
+    return true;
+  }, [bridge]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    let active = true;
+    let timer: number | undefined;
+    const schedule = (delay: number) => {
+      timer = window.setTimeout(() => {
+        void refreshCurrentDate().then((attempted) => {
+          if (!active) return;
+          if (attempted) {
+            schedule(millisecondsUntilNextLocalMidnight(new Date()));
+          } else {
+            schedule(30000);
+          }
+        });
+      }, delay);
+    };
+    schedule(millisecondsUntilNextLocalMidnight(new Date()));
+    const handleFocus = () => {
+      void refreshCurrentDate();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") void refreshCurrentDate();
+    };
+    window.addEventListener("focus", handleFocus);
+    window.addEventListener("pageshow", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      window.removeEventListener("focus", handleFocus);
+      window.removeEventListener("pageshow", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [snapshot !== null, refreshCurrentDate]);
+
+  useLayoutEffect(() => {
+    const area = scrollAreaRef.current;
+    if (!area) return;
+    area.scrollTop = ui.scrollPositions[scrollKey] ?? 0;
+  }, [scrollKey]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key === "1") {
+        event.preventDefault();
+        dispatch({ type: "setPrimaryTab", tab: "journal" });
+      } else if (event.key === "2") {
+        event.preventDefault();
+        dispatch({ type: "setPrimaryTab", tab: "collections" });
+      } else if (event.key === "3") {
+        event.preventDefault();
+        dispatch({ type: "setPrimaryTab", tab: "index" });
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
   async function retryLoad() {
     setLoadError(null);
     try {
       const loaded = await bridge.loadSnapshot();
       setSnapshot(loaded);
-      setDateView(loaded.today);
     } catch (error: unknown) {
       setLoadError(errorMessage(error));
     }
@@ -136,7 +338,7 @@ export function App({
     setBusy(true);
     try {
       const next = await bridge.shiftLocalDate({ date, offsetDays });
-      setDateView(next);
+      dispatch({ type: "setDailyDate", date: next });
       setFeedback(null);
     } catch (error: unknown) {
       setFeedback({ tone: "error", text: errorMessage(error) });
@@ -146,8 +348,9 @@ export function App({
   }
 
   async function handleAddRapid(input: RapidLogSubmission): Promise<boolean> {
-    if (!snapshot || !dateView || busy) return false;
-    const pageDate = dateView.date;
+    if (!snapshot || !dailyDate || busy) return false;
+    const pageDate = dailyDate.date;
+    const scope = dailyDraftScope(pageDate);
     setBusy(true);
     try {
       const next = await bridge.addRapidEntry({
@@ -158,6 +361,11 @@ export function App({
         recordDate: input.recordDate,
       });
       setSnapshot(next);
+      dispatch({
+        type: "clearDraftIfSubmitted",
+        scope,
+        submittedText: input.rawText,
+      });
       const targetDate =
         input.kind === "note" ? pageDate : (input.recordDate ?? pageDate);
       setFeedback(
@@ -215,10 +423,14 @@ export function App({
     if (!snapshot?.writeProtection || busy) return;
     setBusy(true);
     try {
-      const next = snapshot.writeProtection.canRetryMigration
-        ? await bridge.retryMigration()
-        : await bridge.reloadJournal();
-      setSnapshot(next);
+      if (snapshot.writeProtection.canRetryMigration) {
+        const outcome = await bridge.retryMigration();
+        setSnapshot(outcome.snapshot);
+        setStartupReport(outcome.report);
+      } else {
+        const next = await bridge.reloadJournal();
+        setSnapshot(next);
+      }
       setFeedback(null);
     } catch (error: unknown) {
       setFeedback({ tone: "error", text: errorMessage(error) });
@@ -226,6 +438,16 @@ export function App({
     } finally {
       setBusy(false);
     }
+  }
+
+  function changeScrollPosition() {
+    const area = scrollAreaRef.current;
+    if (!area) return;
+    dispatch({
+      type: "setScrollPosition",
+      key: scrollKey,
+      top: area.scrollTop,
+    });
   }
 
   if (loadError) {
@@ -242,7 +464,7 @@ export function App({
     );
   }
 
-  if (!snapshot || !dateView) {
+  if (!snapshot || !dailyDate) {
     return (
       <main className="app-shell app-shell-centered">
         <p className="state-text" role="status">
@@ -253,6 +475,7 @@ export function App({
   }
 
   const [todayYear, todayMonth, todayDay] = snapshot.today.date.split("-");
+  const dailyDraft = selectDraft(ui, dailyDraftScope(dailyDate.date));
 
   return (
     <main
@@ -284,7 +507,7 @@ export function App({
               type="button"
               className={`primary-tab${activeTab === tab.id ? " active" : ""}`}
               aria-current={activeTab === tab.id ? "page" : undefined}
-              onClick={() => setActiveTab(tab.id)}
+              onClick={() => dispatch({ type: "setPrimaryTab", tab: tab.id })}
             >
               {tab.label}
             </button>
@@ -308,7 +531,13 @@ export function App({
         </section>
       ) : null}
 
-      <div className="scroll-area">
+      <SystemNotices snapshot={snapshot} startupReport={startupReport} />
+
+      <div
+        className="scroll-area"
+        ref={scrollAreaRef}
+        onScroll={changeScrollPosition}
+      >
         {feedback && (activeTab !== "journal" || journalMode !== "daily") ? (
           <p
             className={`feedback feedback-${feedback.tone}`}
@@ -327,7 +556,7 @@ export function App({
                   className={`pill-button journal-tab${journalMode === mode.id ? " active" : ""}`}
                   aria-pressed={journalMode === mode.id}
                   onClick={() => {
-                    setJournalMode(mode.id);
+                    dispatch({ type: "setJournalMode", mode: mode.id });
                     setFeedback(null);
                   }}
                 >
@@ -339,10 +568,18 @@ export function App({
             {journalMode === "daily" ? (
               <DailyLog
                 snapshot={snapshot}
-                dateView={dateView}
+                dateView={dailyDate}
+                draft={dailyDraft}
+                onDraftChange={(patch) =>
+                  dispatch({
+                    type: "updateDraft",
+                    scope: dailyDraftScope(dailyDate.date),
+                    patch,
+                  })
+                }
                 busy={busy}
                 feedback={feedback}
-                onShiftDate={(offsetDays) => void requestDate(dateView.date, offsetDays)}
+                onShiftDate={(offsetDays) => void requestDate(dailyDate.date, offsetDays)}
                 onSelectDate={(date) => void requestDate(date, 0)}
                 onGoToday={() => void requestDate(snapshot.today.date, 0)}
                 onSubmitRapid={handleAddRapid}

@@ -1,5 +1,5 @@
 use desktodo_storage_json::DataMode;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -20,48 +20,45 @@ pub struct DataPlan {
     pub use_instance_lock: bool,
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    normalized.push("..");
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
-}
-
-/// Resolves the longest existing ancestor (following symlinks) so a test
-/// directory cannot alias a protected data directory through `..` or a link.
+/// Resolves an absolute path left-to-right, following symlinks at the moment
+/// each component is visited. Processing `..` only after resolving earlier
+/// components prevents a symlink plus `..` from aliasing a protected path.
 fn normalize_path(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    let lexical = lexical_normalize(&absolute);
-    let mut ancestor = lexical.as_path();
-    let mut suffix: Vec<OsString> = Vec::new();
-    loop {
-        if let Ok(mut resolved) = fs::canonicalize(ancestor) {
-            for part in suffix.iter().rev() {
+    let mut resolved = PathBuf::new();
+    let mut rooted = false;
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                resolved.push(prefix.as_os_str());
+                rooted = true;
+            }
+            Component::RootDir => {
+                resolved.push(component.as_os_str());
+                rooted = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if rooted {
+                    let _ = resolved.pop();
+                } else {
+                    resolved.push("..");
+                }
+            }
+            Component::Normal(part) => {
                 resolved.push(part);
+                if let Ok(canonical) = fs::canonicalize(&resolved) {
+                    resolved = canonical;
+                    rooted = resolved.has_root();
+                }
             }
-            return resolved;
-        }
-        match (ancestor.file_name(), ancestor.parent()) {
-            (Some(name), Some(parent)) => {
-                suffix.push(name.to_os_string());
-                ancestor = parent;
-            }
-            _ => return lexical,
         }
     }
+    resolved
 }
 
 fn path_key(path: &Path) -> String {
@@ -498,6 +495,38 @@ mod tests {
         );
         let sibling = root.join("custom-test");
         assert!(DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(sibling)).is_ok());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_mode_rejects_symlink_with_parent_traversal_aliasing_protected_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("symlink-parent");
+        let app_dir = root.join("app");
+        let nested = app_dir.join("nested");
+        let sibling = app_dir.join("sibling");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let link = root.join("link");
+        symlink(&nested, &link).unwrap();
+
+        let aliased = link.join("..").join("sibling");
+        assert_eq!(
+            normalize_path(&aliased),
+            fs::canonicalize(&sibling).unwrap(),
+            "symlink must resolve before the following `..` is applied"
+        );
+        assert!(
+            DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(aliased)).is_err(),
+            "symlink followed by `..` must not bypass protected directory checks"
+        );
+        let parent_alias = link.join("..");
+        assert!(
+            DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(parent_alias)).is_err(),
+            "symlink followed by `..` must stay inside the protected tree"
+        );
         fs::remove_dir_all(root).ok();
     }
 }

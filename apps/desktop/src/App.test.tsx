@@ -1,4 +1,12 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AddRapidEntryRequest,
@@ -6,6 +14,8 @@ import type {
   JournalEntry,
   JournalSnapshot,
   LocalDateView,
+  MigrationOutcomeView,
+  MigrationReportView,
   ShiftLocalDateRequest,
   ToggleTaskCompletionRequest,
 } from "@desktodo/contracts";
@@ -17,6 +27,13 @@ import {
   fontScalePercent,
   normalizeAppearanceSettings,
 } from "./app/appearance";
+import { millisecondsUntilNextLocalMidnight } from "./app/dateRefresh";
+import {
+  createInitialUiState,
+  dailyDraftScope,
+  journalUiReducer,
+  selectDraft,
+} from "./app/uiState";
 
 afterEach(() => {
   cleanup();
@@ -89,6 +106,7 @@ const baseSnapshot: JournalSnapshot = {
   fileExists: true,
   loadState: "loaded",
   loadIssue: null,
+  corruptBackupFileName: null,
   writeProtection: null,
   readOnly: false,
   writable: true,
@@ -126,11 +144,32 @@ function dateView(date: string, offsetDays: number): LocalDateView {
   };
 }
 
+function emptyReport(overrides: Partial<MigrationReportView> = {}): MigrationReportView {
+  return {
+    performed: false,
+    importedTodos: 0,
+    importedOccurrences: 0,
+    importedTemplates: 0,
+    importedReviews: 0,
+    backups: [],
+    issues: [],
+    error: null,
+    pendingSources: [],
+    ...overrides,
+  };
+}
+
 function makeBridge(initial: JournalSnapshot = baseSnapshot) {
   return {
     loadSnapshot: vi.fn(async () => initial),
     reloadJournal: vi.fn(async () => initial),
-    retryMigration: vi.fn(async () => initial),
+    loadStartupMigrationReport: vi.fn(async () => null as MigrationReportView | null),
+    retryMigration: vi.fn(
+      async (): Promise<MigrationOutcomeView> => ({
+        snapshot: initial,
+        report: emptyReport(),
+      }),
+    ),
     addRapidEntry: vi.fn(async (_request: AddRapidEntryRequest) => initial),
     toggleTaskCompletion: vi.fn(
       async (_request: ToggleTaskCompletionRequest) => initial,
@@ -533,7 +572,9 @@ describe("stage 2.1 daily log interactions", () => {
       });
     });
     expect(await screen.findByText("2027年1月1日 · 星期五")).toBeTruthy();
-    expect(screen.getByText("今天还没有记录。用上方的 •、○、– 写下第一行。")).toBeTruthy();
+    expect(screen.getByText("这一天还没有记录。用上方的 •、○、– 写下第一行。")).toBeTruthy();
+    expect(screen.getByText("2027年1月1日记录（0）")).toBeTruthy();
+    expect(screen.queryByText("今日记录（0）")).toBeNull();
     expect(screen.getByLabelText("记录日期")).toHaveProperty("value", "2027-01-01");
   });
 });
@@ -589,7 +630,10 @@ describe("stage 2.1 write protection, readonly and appearance", () => {
         canRetryMigration: true,
       },
     });
-    bridge.retryMigration.mockResolvedValue({ ...baseSnapshot, revision: 8 });
+    bridge.retryMigration.mockResolvedValue({
+      snapshot: { ...baseSnapshot, revision: 8 },
+      report: emptyReport({ performed: true }),
+    });
     await renderApp(bridge);
 
     fireEvent.click(screen.getByRole("button", { name: "重新尝试迁移" }));
@@ -664,5 +708,277 @@ describe("stage 2.1 write protection, readonly and appearance", () => {
     await renderApp();
     expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1");
     expect(document.documentElement.dataset.appearance).toBe("paper");
+  });
+});
+
+
+describe("stage 2.1 follow-up unified state, feedback and date refresh", () => {
+  it("keeps rapid drafts across journal and primary page switches, per date", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+
+    const input = screen.getByLabelText("快速记录内容");
+    fireEvent.change(input, { target: { value: "尚未提交的草稿" } });
+    fireEvent.click(screen.getByRole("button", { name: "○ 事件" }));
+    fireEvent.change(screen.getByLabelText("记录日期"), {
+      target: { value: "2026-12-28" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    expect(screen.getByText("月日志将在后续阶段迁移。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "合集" }));
+    expect(screen.getByText("合集将在后续阶段迁移。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "日志" }));
+    expect(
+      screen.getByRole("button", { name: "月日志" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "日记" }));
+    expect(screen.getByLabelText("快速记录内容")).toHaveProperty(
+      "value",
+      "尚未提交的草稿",
+    );
+    expect(screen.getByRole("button", { name: "○ 事件" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(screen.getByLabelText("记录日期")).toHaveProperty("value", "2026-12-28");
+
+    fireEvent.click(screen.getByRole("button", { name: "后一天 ›" }));
+    await waitFor(() => {
+      expect(bridge.shiftLocalDate).toHaveBeenCalledWith({
+        date: "2026-12-23",
+        offsetDays: 1,
+      });
+    });
+    expect(screen.getByLabelText("快速记录内容")).toHaveProperty("value", "");
+
+    fireEvent.click(screen.getByRole("button", { name: "‹ 前一天" }));
+    await waitFor(() => {
+      expect(bridge.shiftLocalDate).toHaveBeenLastCalledWith({
+        date: "2026-12-24",
+        offsetDays: -1,
+      });
+    });
+    expect(screen.getByLabelText("快速记录内容")).toHaveProperty(
+      "value",
+      "尚未提交的草稿",
+    );
+  });
+
+  it("clears only submitted text after save succeeds while keeping newer typing", async () => {
+    const bridge = makeBridge();
+    let resolveSave: ((snapshot: JournalSnapshot) => void) | undefined;
+    bridge.addRapidEntry.mockImplementationOnce(
+      () =>
+        new Promise<JournalSnapshot>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    await renderApp(bridge);
+
+    const input = screen.getByLabelText("快速记录内容");
+    fireEvent.change(input, { target: { value: "已提交文本" } });
+    fireEvent.click(screen.getByRole("button", { name: "记录" }));
+    expect(bridge.addRapidEntry).toHaveBeenCalledWith(
+      expect.objectContaining({ rawText: "已提交文本" }),
+    );
+
+    fireEvent.change(input, { target: { value: "保存期间的新草稿" } });
+    await act(async () => {
+      resolveSave?.({ ...baseSnapshot, revision: 8 });
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("快速记录内容")).toHaveProperty(
+        "value",
+        "保存期间的新草稿",
+      );
+    });
+  });
+
+  it("preserves scroll positions independently for each page", async () => {
+    await renderApp();
+    const area = document.querySelector(".scroll-area") as HTMLDivElement;
+    area.scrollTop = 135;
+    fireEvent.scroll(area);
+
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await waitFor(() => expect(area.scrollTop).toBe(0));
+    area.scrollTop = 42;
+    fireEvent.scroll(area);
+
+    fireEvent.click(screen.getByRole("button", { name: "合集" }));
+    await waitFor(() => expect(area.scrollTop).toBe(0));
+    area.scrollTop = 18;
+    fireEvent.scroll(area);
+
+    fireEvent.click(screen.getByRole("button", { name: "日志" }));
+    fireEvent.click(screen.getByRole("button", { name: "日记" }));
+    await waitFor(() => expect(area.scrollTop).toBe(135));
+
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await waitFor(() => expect(area.scrollTop).toBe(42));
+  });
+
+  it("shows loadIssue and recovered corrupt backup feedback", async () => {
+    const bridge = makeBridge();
+    bridge.loadSnapshot.mockResolvedValue({
+      ...baseSnapshot,
+      loadState: "recoveredFromCorruption",
+      loadIssue: "日志文件损坏（格式错误），已备份为 journal.corrupt-1.json 并重新开始",
+      corruptBackupFileName: "journal.corrupt-1.json",
+      entries: [],
+    });
+    await renderApp(bridge);
+    const notice = screen.getByRole("status", { name: "日志状态提示" });
+    expect(notice.textContent).toContain("日志文件损坏（格式错误）");
+    expect(notice.textContent).toContain("损坏日志备份：journal.corrupt-1.json");
+  });
+
+  it("renders partial startup migration errors, pending sources and retry outcome", async () => {
+    const bridge = makeBridge();
+    const partialReport = emptyReport({
+      performed: true,
+      importedTodos: 2,
+      issues: ["weekly-plans.json 迁移失败：格式错误；原文件与备份未改动，将在下次启动重试"],
+      pendingSources: ["weekly-plans.json"],
+    });
+    bridge.loadStartupMigrationReport.mockResolvedValue(partialReport);
+    const loaded: JournalSnapshot = {
+      ...baseSnapshot,
+      writable: false,
+      writeProtection: {
+        kind: "legacyMigrationFailed",
+        title: "旧版数据迁移未完成",
+        message: "存在待迁移数据",
+        canRetryMigration: true,
+      },
+    };
+    bridge.loadSnapshot.mockResolvedValue(loaded);
+    bridge.retryMigration.mockResolvedValue({
+      snapshot: { ...baseSnapshot, revision: 9 },
+      report: emptyReport({
+        performed: true,
+        importedTodos: 3,
+        importedOccurrences: 1,
+      }),
+    });
+    await renderApp(bridge);
+
+    const reportNotice = await screen.findByRole("alert", { name: "迁移报告" });
+    expect(reportNotice.textContent).toContain("部分旧版数据迁移未完成");
+    expect(reportNotice.textContent).toContain("weekly-plans.json 迁移失败");
+    expect(reportNotice.textContent).toContain("待迁移文件：weekly-plans.json");
+
+    fireEvent.click(screen.getByRole("button", { name: "重新尝试迁移" }));
+    await waitFor(() => expect(bridge.retryMigration).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert", { name: "数据写保护提示" })).toBeNull();
+    });
+    const completed = await screen.findByRole("status", { name: "迁移报告" });
+    expect(completed.textContent).toContain("旧版数据迁移完成");
+    expect(completed.textContent).toContain("导入待办 3 条");
+  });
+
+  it("refreshes today on window reactivation without changing a browsed historical date", async () => {
+    const bridge = makeBridge();
+    const nextToday = dateView("2026-12-24", 0);
+    const refreshedSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      today: nextToday,
+    };
+    bridge.loadSnapshot
+      .mockResolvedValueOnce(baseSnapshot)
+      .mockResolvedValueOnce(refreshedSnapshot)
+      .mockResolvedValue({ ...refreshedSnapshot, today: dateView("2026-12-25", 0) });
+    await renderApp(bridge);
+    expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy();
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("2026年12月24日 · 星期四")).toBeTruthy();
+    });
+    expect(screen.getByText("24", { selector: ".day-number" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "‹ 前一天" }));
+    await waitFor(() => {
+      expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy();
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("pageshow"));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("25", { selector: ".day-number" })).toBeTruthy();
+    });
+    expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy();
+  });
+
+  it("schedules a refresh at local midnight and calculates the delay", async () => {
+    const now = new Date(2026, 11, 23, 23, 59, 58, 0);
+    expect(millisecondsUntilNextLocalMidnight(now)).toBe(3000);
+    expect(millisecondsUntilNextLocalMidnight(new Date(2026, 11, 31, 12, 0, 0, 0))).toBe(
+      12 * 60 * 60 * 1000 + 1000,
+    );
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(now);
+    const bridge = makeBridge();
+    const tomorrow = dateView("2026-12-24", 0);
+    bridge.loadSnapshot
+      .mockResolvedValueOnce(baseSnapshot)
+      .mockResolvedValue({ ...baseSnapshot, today: tomorrow });
+    try {
+      render(<App bridge={bridge} />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      expect(bridge.loadSnapshot).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByText("2026年12月24日 · 星期四")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reducer clears only the submitted draft and preserves newer text", () => {
+    let state = createInitialUiState();
+    const scope = dailyDraftScope("2026-12-23");
+    state = journalUiReducer(state, {
+      type: "updateDraft",
+      scope,
+      patch: { text: "提交中" },
+    });
+    state = journalUiReducer(state, {
+      type: "clearDraftIfSubmitted",
+      scope,
+      submittedText: "提交中",
+    });
+    expect(selectDraft(state, scope).text).toBe("");
+    state = journalUiReducer(state, {
+      type: "updateDraft",
+      scope,
+      patch: { text: "提交中" },
+    });
+    state = journalUiReducer(state, {
+      type: "updateDraft",
+      scope,
+      patch: { text: "更新内容" },
+    });
+    state = journalUiReducer(state, {
+      type: "clearDraftIfSubmitted",
+      scope,
+      submittedText: "提交中",
+    });
+    expect(selectDraft(state, scope).text).toBe("更新内容");
   });
 });

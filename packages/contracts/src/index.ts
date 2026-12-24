@@ -121,11 +121,27 @@ export interface ShiftLocalDateRequest {
   date: string;
   offsetDays: number;
 }
+export interface MigrationReportView {
+  performed: boolean;
+  importedTodos: number;
+  importedOccurrences: number;
+  importedTemplates: number;
+  importedReviews: number;
+  backups: string[];
+  issues: string[];
+  error: string | null;
+  pendingSources: string[];
+}
+export interface MigrationOutcomeView {
+  snapshot: JournalSnapshot;
+  report: MigrationReportView;
+}
 export interface JournalSnapshot {
   dataDirectory: string;
   fileExists: boolean;
   loadState: JournalLoadState;
   loadIssue: string | null;
+  corruptBackupFileName: string | null;
   writeProtection: WriteProtectionView | null;
   readOnly: boolean;
   writable: boolean;
@@ -146,4 +162,5 @@ export const COMMANDS = {
   toggleTaskCompletion: "toggle_task_completion",
   deleteEntry: "delete_entry",
   shiftLocalDate: "shift_local_date",
+  getStartupMigrationReport: "get_startup_migration_report",
 } as const;

@@ -1,9 +1,11 @@
 pub mod adapters;
 pub mod commands;
 
+use adapters::paths::DataPlan;
 use chrono::Utc;
+use desktodo_contracts::MigrationReportView;
 use desktodo_core::LocalTimeZone;
-use desktodo_storage_json::{DataMode, JournalSession};
+use desktodo_storage_json::{has_legacy_files, DataMode, JournalSession};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::Manager;
@@ -13,6 +15,51 @@ pub struct AppState {
     pub data_directory: PathBuf,
     pub data_mode: DataMode,
     pub read_only: bool,
+    pub startup_migration_report: Option<MigrationReportView>,
+}
+
+/// Owns the writable startup sequence so migration is checked before any
+/// ordinary UI write can block a pending legacy import. Only the plan's
+/// dedicated directory is inspected; Swift user data is never accessed.
+pub(crate) fn bootstrap(plan: DataPlan) -> Result<AppState, String> {
+    plan.prepare()?;
+    let legacy_present = has_legacy_files(&plan.directory);
+    let session = JournalSession::open(
+        &plan.journal_path,
+        LocalTimeZone::system(),
+        Arc::new(Utc::now),
+        plan.read_only,
+    )
+    .map_err(|error| error.to_string())?;
+    if plan.seed_sample && !legacy_present {
+        plan.seed_sample_if_needed()?;
+    }
+    session.load().map_err(|error| error.to_string())?;
+    let mut startup_migration_report = None;
+    if !plan.read_only {
+        if !legacy_present {
+            session
+                .initialize_empty_journal_if_needed()
+                .map_err(|error| error.to_string())?;
+        }
+        let report = session
+            .migrate_with_snapshot(|_, report| report)
+            .map_err(|error| error.to_string())?;
+        if report.performed
+            || report.error.is_some()
+            || !report.issues.is_empty()
+            || !report.pending_sources.is_empty()
+        {
+            startup_migration_report = Some(report.into());
+        }
+    }
+    Ok(AppState {
+        session: Arc::new(session),
+        data_directory: plan.directory,
+        data_mode: plan.mode,
+        read_only: plan.read_only,
+        startup_migration_report,
+    })
 }
 
 pub fn run() {
@@ -21,31 +68,15 @@ pub fn run() {
             let app_data_dir = app.path().app_data_dir()?;
             let plan = adapters::paths::DataPlan::from_environment(app_data_dir)
                 .map_err(adapters::paths::io_error)?;
-            plan.prepare().map_err(adapters::paths::io_error)?;
-            let session = JournalSession::open(
-                &plan.journal_path,
-                LocalTimeZone::system(),
-                Arc::new(Utc::now),
-                plan.read_only,
-            )
-            .map_err(|error| adapters::paths::io_error(error.to_string()))?;
-            plan.seed_sample_if_needed()
-                .map_err(adapters::paths::io_error)?;
-            session
-                .load()
-                .map_err(|error| adapters::paths::io_error(error.to_string()))?;
-            app.manage(AppState {
-                session: Arc::new(session),
-                data_directory: plan.directory,
-                data_mode: plan.mode,
-                read_only: plan.read_only,
-            });
+            let state = bootstrap(plan).map_err(adapters::paths::io_error)?;
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::journal::get_journal_snapshot,
             commands::journal::reload_journal,
             commands::journal::retry_migration,
+            commands::journal::get_startup_migration_report,
             commands::journal::add_rapid_entry,
             commands::journal::toggle_task_completion,
             commands::journal::delete_entry,
@@ -53,4 +84,166 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running DeskTodo Tauri preview");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn fixtures_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures")
+    }
+
+    fn test_plan(dir: &Path) -> DataPlan {
+        DataPlan::resolve(
+            dir.join("com.desktodo.tauri"),
+            DataMode::Test,
+            Some(dir.join("data")),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bootstrap_migrates_pending_legacy_files_before_normal_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = test_plan(root.path());
+        plan.prepare().unwrap();
+        fs::copy(
+            fixtures_dir().join("legacy/todos-v1.json"),
+            plan.directory.join("todos.json"),
+        )
+        .unwrap();
+        fs::copy(
+            fixtures_dir().join("legacy/weekly-plans-v1.json"),
+            plan.directory.join("weekly-plans.json"),
+        )
+        .unwrap();
+
+        let state = bootstrap(plan).unwrap();
+        let report = state
+            .startup_migration_report
+            .as_ref()
+            .expect("startup migration report should be retained");
+        assert!(report.performed);
+        assert!(report.error.is_none());
+        assert!(report.pending_sources.is_empty());
+        let snapshot = state
+            .session
+            .snapshot(|store| {
+                desktodo_contracts::JournalSnapshot::from_store_with_mode(
+                    store,
+                    &state.data_directory,
+                    state.data_mode,
+                )
+            })
+            .unwrap();
+        assert!(!snapshot.entries.is_empty());
+        assert!(snapshot.migration_state.is_some());
+        assert!(snapshot.writable);
+    }
+
+    #[test]
+    fn bootstrap_retains_partial_migration_report_and_next_retry_finishes_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = test_plan(root.path());
+        plan.prepare().unwrap();
+        fs::write(
+            plan.directory.join("todos.json"),
+            fs::read(fixtures_dir().join("legacy/todos-v1.json")).unwrap(),
+        )
+        .unwrap();
+        fs::write(plan.directory.join("weekly-plans.json"), b"{ broken").unwrap();
+
+        let state = bootstrap(plan).unwrap();
+        let report = state
+            .startup_migration_report
+            .as_ref()
+            .expect("partial failure must surface report");
+        assert!(report.performed);
+        assert!(report
+            .pending_sources
+            .iter()
+            .any(|name| name == "weekly-plans.json"));
+        assert!(report.error.is_some() || !report.issues.is_empty());
+        // Ordinary writes remain possible after partial migration and must not
+        // prevent a later retry from importing the pending source.
+        let snapshot = state
+            .session
+            .snapshot(|store| {
+                desktodo_contracts::JournalSnapshot::from_store_with_mode(
+                    store,
+                    &state.data_directory,
+                    state.data_mode,
+                )
+            })
+            .unwrap();
+        assert!(snapshot.writable);
+        let outcome = commands::journal::add_rapid_entry_with(
+            &state.session,
+            &state.data_directory,
+            state.data_mode,
+            desktodo_contracts::AddRapidEntryRequest {
+                expected_revision: snapshot.revision,
+                page_date: snapshot.today.date.clone(),
+                kind: desktodo_core::JournalEntryKind::Task,
+                raw_text: "普通写入不阻断迁移".into(),
+                record_date: None,
+            },
+        )
+        .unwrap();
+        assert!(outcome
+            .entries
+            .iter()
+            .any(|entry| entry.text == "普通写入不阻断迁移"));
+
+        fs::write(
+            state.data_directory.join("weekly-plans.json"),
+            fs::read(fixtures_dir().join("legacy/weekly-plans-v1.json")).unwrap(),
+        )
+        .unwrap();
+        let retried = commands::journal::retry_migration_with(
+            &state.session,
+            &state.data_directory,
+            state.data_mode,
+        )
+        .unwrap();
+        assert!(retried.report.performed);
+        assert!(retried.report.pending_sources.is_empty());
+        assert!(retried
+            .snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.text == "普通写入不阻断迁移"));
+    }
+
+    #[test]
+    fn bootstrap_demo_skips_sample_seed_when_legacy_data_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let app_dir = root.path().join("com.desktodo.tauri");
+        let plan = DataPlan::resolve(app_dir, DataMode::Demo, None).unwrap();
+        plan.prepare().unwrap();
+        fs::write(
+            plan.directory.join("todos.json"),
+            fs::read(fixtures_dir().join("legacy/todos-v1.json")).unwrap(),
+        )
+        .unwrap();
+        let state = bootstrap(plan).unwrap();
+        assert!(state.startup_migration_report.is_some());
+        let snapshot = state
+            .session
+            .snapshot(|store| {
+                desktodo_contracts::JournalSnapshot::from_store_with_mode(
+                    store,
+                    &state.data_directory,
+                    state.data_mode,
+                )
+            })
+            .unwrap();
+        assert!(!snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.text.contains("写周报") && entry.legacy_detail.is_none()));
+    }
 }
