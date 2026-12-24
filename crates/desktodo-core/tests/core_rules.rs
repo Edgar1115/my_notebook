@@ -1,5 +1,6 @@
 use chrono::{TimeZone, Utc};
 use desktodo_core::*;
+use uuid::Uuid;
 
 fn at(year: i32, month: u32, day: u32, hour: u32) -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(year, month, day, hour, 0, 0)
@@ -215,7 +216,8 @@ fn entries_states_migration_and_relations() {
         JournalEntryLocation::Daily { date: day2 }
     );
 
-    // Future destination marks source scheduled; moving back reopens a scheduled task.
+    // Future destination marks the source scheduled (history), while its open
+    // future target keeps the legal move/restore path.
     let future = journal
         .add_entry(
             JournalEntryKind::Task,
@@ -236,11 +238,24 @@ fn entries_states_migration_and_relations() {
         journal.entry(future.id).unwrap().state,
         JournalEntryState::Scheduled
     );
+    assert_eq!(
+        journal.entry(future.id).unwrap().migrated_to_id,
+        Some(target.id)
+    );
     assert_eq!(target.location, future_dest);
-    assert!(journal.move_entry(future.id, JournalEntryLocation::Daily { date: day2 }, t0));
+    assert!(!journal.move_entry(future.id, JournalEntryLocation::Daily { date: day2 }, t0));
     assert_eq!(
         journal.entry(future.id).unwrap().state,
+        JournalEntryState::Scheduled
+    );
+    assert!(journal.move_entry(target.id, JournalEntryLocation::Daily { date: day2 }, t0));
+    assert_eq!(
+        journal.entry(target.id).unwrap().state,
         JournalEntryState::Open
+    );
+    assert_eq!(
+        journal.entry(target.id).unwrap().migrated_from_id,
+        Some(future.id)
     );
 
     // Deleting an event detaches assigned tasks.
@@ -282,6 +297,144 @@ fn entries_states_migration_and_relations() {
     assert_eq!(journal.entry(assigned.id).unwrap().event_id, None);
     assert_eq!(
         journal.entry(event2.id).unwrap().state,
+        JournalEntryState::Open
+    );
+}
+
+#[test]
+fn migration_history_cannot_be_reactivated_and_chains_preserve_links() {
+    let mut journal = empty();
+    let day = LocalDate::new(2026, 12, 23);
+    let future = JournalEntryLocation::Future {
+        month: JournalMonth::new(2027, 1),
+    };
+    let monthly = JournalEntryLocation::Monthly {
+        month: JournalMonth::new(2027, 2),
+    };
+    let t0 = at(2026, 12, 23, 12);
+
+    let source = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "连续迁移",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let first = journal
+        .migrate_entry(source.id, future.clone(), t0)
+        .unwrap();
+    assert_eq!(
+        journal.entry(source.id).unwrap().state,
+        JournalEntryState::Scheduled
+    );
+    assert_eq!(
+        journal.entry(source.id).unwrap().migrated_to_id,
+        Some(first.id)
+    );
+
+    // Consecutive migration is allowed on the open target. Every earlier link
+    // stays intact, and duplicate migration of a history record cannot
+    // overwrite the existing target link.
+    let second = journal
+        .migrate_entry(first.id, monthly.clone(), t0)
+        .unwrap();
+    assert_eq!(
+        journal.entry(source.id).unwrap().migrated_to_id,
+        Some(first.id)
+    );
+    assert_eq!(
+        journal.entry(first.id).unwrap().migrated_from_id,
+        Some(source.id)
+    );
+    assert_eq!(
+        journal.entry(first.id).unwrap().migrated_to_id,
+        Some(second.id)
+    );
+    assert_eq!(
+        journal.entry(first.id).unwrap().state,
+        JournalEntryState::Migrated
+    );
+    assert_eq!(
+        journal.entry(second.id).unwrap().migrated_from_id,
+        Some(first.id)
+    );
+    assert_eq!(journal.entry(second.id).unwrap().migrated_to_id, None);
+    assert!(journal.entry(second.id).unwrap().is_open_task());
+
+    for history_id in [source.id, first.id] {
+        assert!(journal
+            .migrate_entry(history_id, future.clone(), t0)
+            .is_none());
+        assert!(!journal.move_entry(history_id, JournalEntryLocation::Daily { date: day }, t0));
+        assert!(!journal.reopen_entry(history_id, t0));
+        assert!(!journal.cancel_entry(history_id, t0));
+        assert!(!journal.toggle_task_completion(history_id, t0));
+        assert!(!journal.set_task_state(history_id, JournalEntryState::Open, t0));
+    }
+    assert_eq!(
+        journal.entry(source.id).unwrap().migrated_to_id,
+        Some(first.id)
+    );
+    assert_eq!(
+        journal.entry(first.id).unwrap().migrated_to_id,
+        Some(second.id)
+    );
+
+    // A historical file may contain an `open` record that already has a
+    // migratedToId. It must not count as an open task or become active via
+    // move/reopen/migrate; the in-memory record itself is left untouched.
+    let history_id = Uuid::new_v4();
+    journal.entries.push(JournalEntry::new(
+        history_id,
+        JournalEntryKind::Task,
+        JournalEntryState::Open,
+        "历史遗留开放迁移记录",
+        JournalEntryLocation::Daily { date: day },
+        Vec::new(),
+        None,
+        t0,
+        None,
+        None,
+        Some(second.id),
+        None,
+    ));
+    let legacy = journal.entry(history_id).unwrap().clone();
+    assert!(!legacy.is_open_task());
+    assert!(legacy.is_migration_history());
+    assert!(journal
+        .open_tasks(&JournalEntryLocation::Daily { date: day })
+        .is_empty());
+    assert!(journal
+        .migrate_entry(history_id, future.clone(), t0)
+        .is_none());
+    assert!(!journal.move_entry(history_id, monthly.clone(), t0));
+    assert!(!journal.reopen_entry(history_id, t0));
+    assert!(!journal.toggle_task_completion(history_id, t0));
+    assert_eq!(journal.entry(history_id).unwrap(), &legacy);
+
+    // A future-log task moved without migration can still move back and reopens.
+    let movable = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "普通未来任务",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert!(journal.move_entry(movable.id, future.clone(), t0));
+    assert_eq!(
+        journal.entry(movable.id).unwrap().state,
+        JournalEntryState::Scheduled
+    );
+    assert_eq!(journal.entry(movable.id).unwrap().migrated_to_id, None);
+    assert!(journal.move_entry(movable.id, JournalEntryLocation::Daily { date: day }, t0));
+    assert_eq!(
+        journal.entry(movable.id).unwrap().state,
         JournalEntryState::Open
     );
 }

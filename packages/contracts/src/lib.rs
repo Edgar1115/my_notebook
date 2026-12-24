@@ -437,6 +437,7 @@ pub struct JournalSnapshot {
     pub load_issue: Option<String>,
     pub corrupt_backup_file_name: Option<String>,
     pub write_protection: Option<WriteProtectionView>,
+    pub can_retry_migration: bool,
     pub read_only: bool,
     pub writable: bool,
     pub revision: u64,
@@ -490,20 +491,32 @@ impl JournalSnapshot {
             } => backup_file_name.clone(),
             _ => None,
         };
+        let write_protection = store
+            .write_protection()
+            .map(|protection| WriteProtectionView {
+                kind: protection_kind_name(protection.kind).to_string(),
+                title: protection.title,
+                message: protection.message,
+                can_retry_migration: protection.can_retry_migration,
+            });
+        let can_retry_migration = if store.is_read_only() || mode.is_read_only() {
+            false
+        } else {
+            write_protection
+                .as_ref()
+                .is_some_and(|protection| protection.can_retry_migration)
+                || store
+                    .migration_state()
+                    .is_some_and(|state| state.needs_retry())
+        };
         Self {
             data_directory: data_directory.to_string_lossy().to_string(),
             file_exists: store.file_exists(),
             load_state: load_state_name(store.load_state()).to_string(),
             load_issue: store.last_load_issue().map(ToString::to_string),
             corrupt_backup_file_name,
-            write_protection: store
-                .write_protection()
-                .map(|protection| WriteProtectionView {
-                    kind: protection_kind_name(protection.kind).to_string(),
-                    title: protection.title,
-                    message: protection.message,
-                    can_retry_migration: protection.can_retry_migration,
-                }),
+            write_protection,
+            can_retry_migration,
             read_only: store.is_read_only(),
             writable: store.is_writable(),
             revision: store.revision(),
@@ -750,6 +763,7 @@ pub fn generate_typescript_contract() -> String {
         "  loadIssue: string | null;",
         "  corruptBackupFileName: string | null;",
         "  writeProtection: WriteProtectionView | null;",
+        "  canRetryMigration: boolean;",
         "  readOnly: boolean;",
         "  writable: boolean;",
         "  revision: number;",
@@ -868,6 +882,7 @@ mod tests {
         assert_eq!(
             object_keys(&value),
             strings(&[
+                "canRetryMigration",
                 "collections",
                 "corruptBackupFileName",
                 "dailyReflections",
@@ -898,6 +913,7 @@ mod tests {
         assert_eq!(value["today"]["date"].as_str().unwrap().len(), 10);
         assert_eq!(value["dataMode"], "test");
         assert!(value["writeProtection"].is_null());
+        assert_eq!(value["canRetryMigration"], false);
         assert_eq!(value["entries"].as_array().unwrap().len(), 7);
 
         let mut location_kinds = BTreeSet::new();
@@ -1082,6 +1098,7 @@ mod tests {
         assert_eq!(value["readOnly"], true);
         assert_eq!(value["dataMode"], "readOnlyPreview");
         assert!(value["writeProtection"].is_null());
+        assert_eq!(value["canRetryMigration"], false);
 
         let mut writable = JournalStore::with_offset(&stored, 0);
         writable.load();
@@ -1102,6 +1119,50 @@ mod tests {
             serde_json::to_value(JournalSnapshot::from_store(&writable, &directory)).unwrap();
         assert_eq!(value["writeProtection"]["kind"], "externalModification");
         assert!(generate_typescript_contract().contains("\"externalModification\""));
+
+        // Partial legacy migration leaves a writable journal whose only retry
+        // signal is migrationState; the snapshot must still expose it, while a
+        // read-only preview must never claim migration can be retried.
+        let partial_dir = temp_directory("partial-retry");
+        let partial_path = partial_dir.join("journal.json");
+        let partial_json = serde_json::json!({
+            "version": 1,
+            "entries": [],
+            "collections": [],
+            "dailyReflections": [],
+            "monthlyReflections": [],
+            "migrationState": {
+                "migratedAt": "2026-12-23T00:00:00.000Z",
+                "sources": [],
+                "issues": [],
+                "pendingSources": [{
+                    "fileName": "weekly-plans.json",
+                    "lastError": "格式错误",
+                    "lastAttemptAt": "2026-12-23T00:00:00.000Z"
+                }]
+            }
+        });
+        fs::write(&partial_path, partial_json.to_string()).unwrap();
+        let mut partial_store = JournalStore::with_offset(&partial_path, 0);
+        partial_store.load();
+        let partial =
+            JournalSnapshot::from_store_with_mode(&partial_store, &partial_dir, DataMode::Test);
+        assert!(partial.writable);
+        assert!(partial.write_protection.is_none());
+        assert!(partial.can_retry_migration);
+        assert!(partial
+            .migration_state
+            .as_ref()
+            .is_some_and(JournalMigrationState::needs_retry));
+        let mut partial_readonly = JournalStore::with_offset(&partial_path, 0).with_read_only(true);
+        partial_readonly.load();
+        let readonly_partial = JournalSnapshot::from_store_with_mode(
+            &partial_readonly,
+            &partial_dir,
+            DataMode::ReadOnlyPreview,
+        );
+        assert!(!readonly_partial.can_retry_migration);
+        fs::remove_dir_all(partial_dir).ok();
         fs::remove_dir_all(directory).ok();
     }
     #[test]

@@ -42,7 +42,11 @@ import {
   fontScalePercent,
   normalizeAppearanceSettings,
 } from "./app/appearance";
-import { millisecondsUntilNextLocalMidnight } from "./app/dateRefresh";
+import {
+  BACKGROUND_REFRESH_RETRY_MS,
+  millisecondsUntilNextLocalMidnight,
+} from "./app/dateRefresh";
+import { shouldApplySnapshot } from "./app/snapshotOrder";
 import {
   createInitialUiState,
   dailyDraftScope,
@@ -123,6 +127,7 @@ const baseSnapshot: JournalSnapshot = {
   loadIssue: null,
   corruptBackupFileName: null,
   writeProtection: null,
+  canRetryMigration: false,
   readOnly: false,
   writable: true,
   revision: 7,
@@ -1895,5 +1900,377 @@ describe("stage 2.2 future log, inline migration and task transitions", () => {
     expect(
       (await screen.findByTestId("entry-task-child")).querySelector(".entry-text.done"),
     ).toBeNull();
+  });
+});
+
+describe("stage 2.2 review follow-up", () => {
+  it("limits historical migration records in the UI while keeping legal future moves", async () => {
+    const futureMonth = { year: 2027, month: 1 };
+    const snapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      entries: [
+        makeEntry({
+          id: "history-open",
+          text: "历史开放迁移记录",
+          state: "open",
+          location: { kind: "future", month: futureMonth },
+          migratedToId: "migration-target",
+        }),
+        makeEntry({
+          id: "history-scheduled",
+          text: "已计划迁移来源",
+          state: "scheduled",
+          location: { kind: "future", month: futureMonth },
+          migratedToId: "migration-target",
+        }),
+        makeEntry({
+          id: "migration-target",
+          text: "迁移目标",
+          state: "open",
+          location: { kind: "future", month: futureMonth },
+          migratedFromId: "history-open",
+        }),
+      ],
+    };
+    const bridge = makeBridge(snapshot);
+    await renderApp(bridge);
+    fireEvent.click(screen.getByRole("button", { name: "未来日志" }));
+    await screen.findByText("2026年12月 – 2027年5月");
+
+    for (const id of ["history-open", "history-scheduled"]) {
+      const row = screen.getByTestId(`entry-${id}`);
+      for (const label of ["完成", "取消", "迁移", "计划", "移到"]) {
+        expect(within(row).queryByRole("button", { name: label })).toBeNull();
+      }
+      expect(within(row).getByRole("button", { name: "删除" })).toBeTruthy();
+    }
+    const target = screen.getByTestId("entry-migration-target");
+    expect(within(target).getByRole("button", { name: "完成" })).toBeTruthy();
+    expect(within(target).getByRole("button", { name: "移到" })).toBeTruthy();
+    expect(within(target).getByRole("button", { name: "迁移" })).toBeTruthy();
+  });
+
+  it("offers retry migration for a writable journal with pending sources and hides it in readonly", async () => {
+    const partialReport = emptyReport({
+      performed: true,
+      importedTodos: 2,
+      issues: ["weekly-plans.json 迁移失败：格式错误；原文件与备份未改动，将在下次启动重试"],
+      pendingSources: ["weekly-plans.json"],
+    });
+    const pendingMigrationState = {
+      migratedAt: "2026-12-23T01:00:00.000Z",
+      sources: [],
+      issues: partialReport.issues,
+      pendingSources: [
+        {
+          fileName: "weekly-plans.json",
+          lastError: "格式错误",
+          lastAttemptAt: "2026-12-23T01:00:00.000Z",
+        },
+      ],
+    };
+    const bridge = makeBridge();
+    bridge.loadStartupMigrationReport.mockResolvedValue(partialReport);
+    bridge.loadSnapshot.mockResolvedValue({
+      ...baseSnapshot,
+      writable: true,
+      writeProtection: null,
+      canRetryMigration: true,
+      migrationState: pendingMigrationState,
+    } as JournalSnapshot);
+    bridge.retryMigration.mockResolvedValue({
+      snapshot: {
+        ...baseSnapshot,
+        revision: 8,
+        writable: true,
+        canRetryMigration: false,
+        migrationState: {
+          ...pendingMigrationState,
+          issues: [],
+          pendingSources: [],
+        },
+      },
+      report: emptyReport({ performed: true, importedOccurrences: 1 }),
+    });
+    await renderApp(bridge);
+
+    const reportNotice = await screen.findByRole("alert", { name: "迁移报告" });
+    const input = screen.getByLabelText("快速记录内容");
+    expect(input).toHaveProperty("disabled", false);
+    expect(screen.getByRole("button", { name: "记录" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+    fireEvent.click(
+      within(reportNotice).getByRole("button", { name: "重新尝试迁移" }),
+    );
+    await waitFor(() => expect(bridge.retryMigration).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "重新尝试迁移" })).toBeNull();
+    });
+    const completed = await screen.findByRole("status", { name: "迁移报告" });
+    expect(completed.textContent).toContain("旧版数据迁移完成");
+    expect(screen.getByLabelText("快速记录内容")).toHaveProperty(
+      "disabled",
+      false,
+    );
+
+    cleanup();
+    const readonlyBridge = makeBridge();
+    readonlyBridge.loadStartupMigrationReport.mockResolvedValue(partialReport);
+    readonlyBridge.loadSnapshot.mockResolvedValue({
+      ...baseSnapshot,
+      readOnly: true,
+      writable: false,
+      dataMode: "readOnlyPreview",
+      canRetryMigration: true,
+      migrationState: pendingMigrationState,
+    } as JournalSnapshot);
+    await renderApp(readonlyBridge);
+    await screen.findByRole("alert", { name: "迁移报告" });
+    expect(
+      screen.queryByRole("button", { name: "重新尝试迁移" }),
+    ).toBeNull();
+    expect(readonlyBridge.retryMigration).not.toHaveBeenCalled();
+  });
+
+  it("ignores older out-of-order refresh responses with the same or lower revision", async () => {
+    expect(
+      shouldApplySnapshot(baseSnapshot, { ...baseSnapshot, revision: 8 }, 1, 5),
+    ).toBe(true);
+    expect(
+      shouldApplySnapshot(baseSnapshot, { ...baseSnapshot, revision: 6 }, 9, 1),
+    ).toBe(false);
+    expect(shouldApplySnapshot(baseSnapshot, baseSnapshot, 5, 5)).toBe(false);
+    expect(shouldApplySnapshot(baseSnapshot, baseSnapshot, 6, 5)).toBe(true);
+
+    const bridge = makeBridge();
+    let resolveOlder: ((value: JournalSnapshot) => void) | undefined;
+    let resolveNewer: ((value: JournalSnapshot) => void) | undefined;
+    bridge.loadSnapshot
+      .mockResolvedValueOnce(baseSnapshot)
+      .mockImplementationOnce(
+        () =>
+          new Promise<JournalSnapshot>((resolve) => {
+            resolveOlder = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<JournalSnapshot>((resolve) => {
+            resolveNewer = resolve;
+          }),
+      );
+    await renderApp(bridge);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    expect(bridge.loadSnapshot).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      resolveNewer?.({
+        ...baseSnapshot,
+        revision: 7,
+        today: dateView("2026-12-25", 0),
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("25", { selector: ".day-number" })).toBeTruthy();
+    });
+    await act(async () => {
+      resolveOlder?.({
+        ...baseSnapshot,
+        revision: 7,
+        today: dateView("2026-12-24", 0),
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("25", { selector: ".day-number" })).toBeTruthy();
+    expect(screen.queryByText("24", { selector: ".day-number" })).toBeNull();
+
+    cleanup();
+    const mutationBridge = makeBridge();
+    let resolveRefresh: ((value: JournalSnapshot) => void) | undefined;
+    let resolveMutation: ((value: JournalSnapshot) => void) | undefined;
+    mutationBridge.loadSnapshot
+      .mockResolvedValueOnce(baseSnapshot)
+      .mockImplementationOnce(
+        () =>
+          new Promise<JournalSnapshot>((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+    mutationBridge.toggleTaskCompletion.mockImplementationOnce(
+      () =>
+        new Promise<JournalSnapshot>((resolve) => {
+          resolveMutation = resolve;
+        }),
+    );
+    await renderApp(mutationBridge);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    fireEvent.click(
+      within(screen.getByTestId("entry-task-open")).getByRole("button", {
+        name: "完成",
+      }),
+    );
+    await act(async () => {
+      resolveMutation?.({
+        ...baseSnapshot,
+        revision: 8,
+        entries: baseEntries.map((entry) =>
+          entry.id === "task-open" ? { ...entry, state: "completed" } : entry,
+        ),
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("entry-task-open")).getByRole("button", {
+          name: "重开",
+        }),
+      ).toBeTruthy();
+    });
+    await act(async () => {
+      resolveRefresh?.({
+        ...baseSnapshot,
+        revision: 7,
+        today: dateView("2026-12-24", 0),
+      });
+      await Promise.resolve();
+    });
+    expect(
+      within(screen.getByTestId("entry-task-open")).getByRole("button", {
+        name: "重开",
+      }),
+    ).toBeTruthy();
+    expect(screen.getByText("23", { selector: ".day-number" })).toBeTruthy();
+    expect(screen.queryByText("24", { selector: ".day-number" })).toBeNull();
+  });
+
+  it("retries a failed midnight refresh after a bounded delay and preserves history drafts", async () => {
+    const now = new Date(2026, 11, 23, 23, 59, 58, 0);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(now);
+    const bridge = makeBridge();
+    const tomorrow = dateView("2026-12-24", 0);
+    bridge.loadSnapshot
+      .mockResolvedValueOnce(baseSnapshot)
+      .mockRejectedValueOnce(new Error("bridge temporarily offline"))
+      .mockResolvedValue({
+        ...baseSnapshot,
+        today: tomorrow,
+      });
+    try {
+      render(<App bridge={bridge} />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy();
+      fireEvent.change(screen.getByLabelText("快速记录内容"), {
+        target: { value: "午夜前草稿" },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      expect(bridge.loadSnapshot).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy();
+      expect(screen.getByLabelText("快速记录内容")).toHaveProperty(
+        "value",
+        "午夜前草稿",
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(BACKGROUND_REFRESH_RETRY_MS - 101);
+      });
+      expect(bridge.loadSnapshot).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(bridge.loadSnapshot).toHaveBeenCalledTimes(3);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByText("2026年12月24日 · 星期四")).toBeTruthy();
+      // The old day's draft remains attached to its date and is restored when
+      // navigating back to the now-historical day.
+      fireEvent.click(screen.getByRole("button", { name: "‹ 前一天" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy();
+      expect(screen.getByLabelText("快速记录内容")).toHaveProperty(
+        "value",
+        "午夜前草稿",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("restores monthly and future scroll only after async content is laid out", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    const area = document.querySelector(".scroll-area") as HTMLDivElement;
+    area.scrollTop = 120;
+    fireEvent.scroll(area);
+
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await screen.findByText("2026年12月 · 月日志");
+    await waitFor(() => expect(area.scrollTop).toBe(0));
+    area.scrollTop = 40;
+    fireEvent.scroll(area);
+    fireEvent.click(screen.getByRole("button", { name: "日记" }));
+    await waitFor(() => expect(area.scrollTop).toBe(120));
+
+    let resolveCalendar: ((view: MonthCalendarView) => void) | undefined;
+    bridge.getMonthCalendar.mockImplementationOnce(
+      () =>
+        new Promise<MonthCalendarView>((resolve) => {
+          resolveCalendar = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    expect(area.scrollTop).toBe(0);
+    // Simulate the browser clamping the initial short placeholder and firing a
+    // scroll event; it must not overwrite the stored origin.
+    area.scrollTop = 0;
+    fireEvent.scroll(area);
+    await act(async () => {
+      resolveCalendar?.(makeCalendarView({ year: 2026, month: 12 }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(area.scrollTop).toBe(40));
+
+    fireEvent.click(screen.getByRole("button", { name: "日记" }));
+    await waitFor(() => expect(area.scrollTop).toBe(120));
+    fireEvent.click(screen.getByRole("button", { name: "未来日志" }));
+    await screen.findByText("2026年12月 – 2027年5月");
+    area.scrollTop = 55;
+    fireEvent.scroll(area);
+    fireEvent.click(screen.getByRole("button", { name: "日记" }));
+    await waitFor(() => expect(area.scrollTop).toBe(120));
+
+    let resolveRange: ((view: FutureRangeView) => void) | undefined;
+    bridge.getFutureRange.mockImplementationOnce(
+      () =>
+        new Promise<FutureRangeView>((resolve) => {
+          resolveRange = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "未来日志" }));
+    expect(area.scrollTop).toBe(0);
+    area.scrollTop = 0;
+    fireEvent.scroll(area);
+    await act(async () => {
+      resolveRange?.(makeFutureRange({ year: 2026, month: 12 }, 0));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(area.scrollTop).toBe(55));
   });
 });

@@ -15,7 +15,11 @@ import type {
   TaskActionOptionsView,
 } from "@desktodo/contracts";
 import { useAppearanceSettings } from "./app/appearance";
-import { millisecondsUntilNextLocalMidnight } from "./app/dateRefresh";
+import {
+  BACKGROUND_REFRESH_RETRY_MS,
+  millisecondsUntilNextLocalMidnight,
+} from "./app/dateRefresh";
+import { shouldApplySnapshot } from "./app/snapshotOrder";
 import {
   dailyDraftScope,
   futureDraftScope,
@@ -48,6 +52,8 @@ const JOURNAL_MODES: { id: JournalMode; label: string }[] = [
   { id: "monthly", label: "月日志" },
   { id: "future", label: "未来日志" },
 ];
+
+const ASYNC_SCROLL_KEYS = new Set(["journal-monthly", "journal-future"]);
 
 const FOOTER_SUMMARY: Record<PrimaryTab, string> = {
   journal: "日志 · 快速记录 • 任务  ○ 事件  – 笔记",
@@ -98,9 +104,15 @@ function uniqueStrings(values: string[]): string[] {
 function SystemNotices({
   snapshot,
   startupReport,
+  canRetryMigration,
+  busy,
+  onRetryMigration,
 }: {
   snapshot: JournalSnapshot;
   startupReport: MigrationReportView | null;
+  canRetryMigration: boolean;
+  busy: boolean;
+  onRetryMigration: () => void;
 }) {
   const loadIssue = snapshot.loadIssue;
   const recovered = snapshot.loadState === "recoveredFromCorruption";
@@ -189,6 +201,18 @@ function SystemNotices({
           {!startupReport ? (
             <p className="notice-detail">日志中保留了旧版数据迁移记录。</p>
           ) : null}
+          {canRetryMigration && !snapshot.writeProtection ? (
+            <div className="notice-actions">
+              <button
+                type="button"
+                className="pill-button prominent"
+                disabled={busy}
+                onClick={onRetryMigration}
+              >
+                重新尝试迁移
+              </button>
+            </div>
+          ) : null}
         </section>
       ) : null}
     </>
@@ -213,6 +237,14 @@ export function App({
   snapshotRef.current = snapshot;
   const lastTodayRef = useRef<string | null>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const scrollPositionsRef = useRef(ui.scrollPositions);
+  scrollPositionsRef.current = ui.scrollPositions;
+  const [contentReadyKey, setContentReadyKey] = useState<string | null>(null);
+  const restoringRef = useRef<{ key: string; target: number } | null>(null);
+  const programmaticTopRef = useRef<number | null>(null);
+  const requestSeqRef = useRef(0);
+  const appliedSeqRef = useRef(0);
 
   const activeTab = ui.primaryTab;
   const journalMode = ui.journalMode;
@@ -220,12 +252,38 @@ export function App({
   const scrollKey =
     activeTab === "journal" ? `journal-${journalMode}` : activeTab;
 
+  const nextRequestSeq = useCallback(() => {
+    requestSeqRef.current += 1;
+    return requestSeqRef.current;
+  }, []);
+
+  const applySnapshot = useCallback(
+    (candidate: JournalSnapshot, seq: number): boolean => {
+      if (
+        !shouldApplySnapshot(
+          snapshotRef.current,
+          candidate,
+          seq,
+          appliedSeqRef.current,
+        )
+      ) {
+        return false;
+      }
+      snapshotRef.current = candidate;
+      appliedSeqRef.current = Math.max(appliedSeqRef.current, seq);
+      setSnapshot(candidate);
+      return true;
+    },
+    [],
+  );
+
   useEffect(() => {
     let active = true;
+    const seq = nextRequestSeq();
     bridge
       .loadSnapshot()
       .then((loaded) => {
-        if (active) setSnapshot(loaded);
+        if (active) applySnapshot(loaded, seq);
       })
       .catch((error: unknown) => {
         if (active) setLoadError(errorMessage(error));
@@ -241,7 +299,7 @@ export function App({
     return () => {
       active = false;
     };
-  }, [bridge]);
+  }, [bridge, nextRequestSeq, applySnapshot]);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -262,24 +320,28 @@ export function App({
   }, [snapshot, dailyDate]);
 
   const resyncSnapshot = useCallback(async () => {
+    const seq = nextRequestSeq();
     try {
       const latest = await bridge.loadSnapshot();
-      setSnapshot(latest);
+      applySnapshot(latest, seq);
     } catch {
       // Keep the previous snapshot and the visible error feedback.
     }
-  }, [bridge]);
+  }, [bridge, nextRequestSeq, applySnapshot]);
 
   const refreshCurrentDate = useCallback(async (): Promise<boolean> => {
     if (busyRef.current) return false;
+    const seq = nextRequestSeq();
     try {
       const latest = await bridge.loadSnapshot();
-      setSnapshot(latest);
+      applySnapshot(latest, seq);
+      return true;
     } catch {
-      // A background refresh must not replace the visible session with an error.
+      // A background refresh must not replace the visible session with an error;
+      // the midnight scheduler retries after a bounded delay instead.
+      return false;
     }
-    return true;
-  }, [bridge]);
+  }, [bridge, nextRequestSeq, applySnapshot]);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -287,12 +349,12 @@ export function App({
     let timer: number | undefined;
     const schedule = (delay: number) => {
       timer = window.setTimeout(() => {
-        void refreshCurrentDate().then((attempted) => {
+        void refreshCurrentDate().then((succeeded) => {
           if (!active) return;
-          if (attempted) {
+          if (succeeded) {
             schedule(millisecondsUntilNextLocalMidnight(new Date()));
           } else {
-            schedule(30000);
+            schedule(BACKGROUND_REFRESH_RETRY_MS);
           }
         });
       }, delay);
@@ -316,11 +378,42 @@ export function App({
     };
   }, [snapshot !== null, refreshCurrentDate]);
 
+  const markContentReady = useCallback((key: string) => {
+    setContentReadyKey((current) => (current === key ? current : key));
+  }, []);
+
+  const writeScrollTop = useCallback((top: number) => {
+    const area = scrollAreaRef.current;
+    if (!area) return;
+    area.scrollTop = Math.max(0, top);
+    // Remember the clamped value actually applied by the browser so the
+    // resulting scroll event is not persisted as a user position.
+    programmaticTopRef.current = area.scrollTop;
+  }, []);
+
+  useLayoutEffect(() => {
+    const asyncKey = ASYNC_SCROLL_KEYS.has(scrollKey);
+    setContentReadyKey(asyncKey ? null : scrollKey);
+  }, [scrollKey]);
+
   useLayoutEffect(() => {
     const area = scrollAreaRef.current;
     if (!area) return;
-    area.scrollTop = ui.scrollPositions[scrollKey] ?? 0;
-  }, [scrollKey]);
+    const target = Math.max(0, scrollPositionsRef.current[scrollKey] ?? 0);
+    const waitingForAsync =
+      ASYNC_SCROLL_KEYS.has(scrollKey) && contentReadyKey !== scrollKey;
+    restoringRef.current = { key: scrollKey, target };
+    if (waitingForAsync && target > 0) {
+      // Clear any carry-over offset from the previous page without recording
+      // the transient (height-clamped) value while async content is pending.
+      if (area.scrollTop !== 0) writeScrollTop(0);
+      return;
+    }
+    // Runs after React committed the DOM (including async page content), so
+    // layout is ready and scrollHeight reflects the final page height.
+    writeScrollTop(target);
+    restoringRef.current = null;
+  }, [scrollKey, contentReadyKey, writeScrollTop]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -342,9 +435,10 @@ export function App({
 
   async function retryLoad() {
     setLoadError(null);
+    const seq = nextRequestSeq();
     try {
       const loaded = await bridge.loadSnapshot();
-      setSnapshot(loaded);
+      applySnapshot(loaded, seq);
     } catch (error: unknown) {
       setLoadError(errorMessage(error));
     }
@@ -375,9 +469,10 @@ export function App({
       if (!current || busyRef.current) return false;
       busyRef.current = true;
       setBusy(true);
+      const seq = nextRequestSeq();
       try {
         const next = await operation(current.revision);
-        setSnapshot(next);
+        applySnapshot(next, seq);
         setFeedback(options?.feedback ?? null);
         return true;
       } catch (error: unknown) {
@@ -389,24 +484,26 @@ export function App({
         setBusy(false);
       }
     },
-    [resyncSnapshot],
+    [applySnapshot, nextRequestSeq, resyncSnapshot],
   );
 
   async function handleAddRapid(input: RapidLogSubmission): Promise<boolean> {
-    if (!snapshot || !dailyDate || busyRef.current) return false;
+    const current = snapshotRef.current;
+    if (!current || !dailyDate || busyRef.current) return false;
     const pageDate = dailyDate.date;
     const scope = dailyDraftScope(pageDate);
     busyRef.current = true;
     setBusy(true);
+    const seq = nextRequestSeq();
     try {
       const next = await bridge.addRapidEntry({
-        expectedRevision: snapshot.revision,
+        expectedRevision: current.revision,
         pageDate,
         kind: input.kind,
         rawText: input.rawText,
         recordDate: input.recordDate,
       });
-      setSnapshot(next);
+      applySnapshot(next, seq);
       dispatch({
         type: "clearDraftIfSubmitted",
         scope,
@@ -430,19 +527,16 @@ export function App({
     }
   }
 
-  async function handleProtectionAction() {
-    if (!snapshot?.writeProtection || busyRef.current) return;
+  async function retryMigrationAction() {
+    const current = snapshotRef.current;
+    if (!current || current.readOnly || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
+    const seq = nextRequestSeq();
     try {
-      if (snapshot.writeProtection.canRetryMigration) {
-        const outcome = await bridge.retryMigration();
-        setSnapshot(outcome.snapshot);
-        setStartupReport(outcome.report);
-      } else {
-        const next = await bridge.reloadJournal();
-        setSnapshot(next);
-      }
+      const outcome = await bridge.retryMigration();
+      applySnapshot(outcome.snapshot, seq);
+      setStartupReport(outcome.report);
       setFeedback(null);
     } catch (error: unknown) {
       setFeedback({ tone: "error", text: errorMessage(error) });
@@ -453,13 +547,54 @@ export function App({
     }
   }
 
+  async function reloadJournalAction() {
+    const current = snapshotRef.current;
+    if (!current || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    const seq = nextRequestSeq();
+    try {
+      const next = await bridge.reloadJournal();
+      applySnapshot(next, seq);
+      setFeedback(null);
+    } catch (error: unknown) {
+      setFeedback({ tone: "error", text: errorMessage(error) });
+      await resyncSnapshot();
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function handleProtectionAction() {
+    const current = snapshotRef.current;
+    if (!current?.writeProtection || busyRef.current) return;
+    if (current.writeProtection.canRetryMigration && !current.readOnly) {
+      await retryMigrationAction();
+    } else {
+      await reloadJournalAction();
+    }
+  }
+
   function changeScrollPosition() {
     const area = scrollAreaRef.current;
     if (!area) return;
+    if (restoringRef.current?.key === scrollKey) {
+      // Async content is still settling; ignore height-clamped scroll events so
+      // the stored origin for this page is never overwritten with 0.
+      return;
+    }
+    const actual = area.scrollTop;
+    const expected = programmaticTopRef.current;
+    programmaticTopRef.current = null;
+    if (expected !== null && Math.abs(actual - expected) < 1) {
+      // Scroll event produced by our own restoration write.
+      return;
+    }
     dispatch({
       type: "setScrollPosition",
       key: scrollKey,
-      top: area.scrollTop,
+      top: actual,
     });
   }
 
@@ -576,6 +711,12 @@ export function App({
   const monthlyMonth = ui.monthlyMonth ?? monthFromDate(dailyDate.date);
   const futureAnchor = ui.futureAnchor ?? monthFromDate(dailyDate.date);
   const monthlyDraft = selectDraft(ui, monthlyDraftScope(monthlyMonth));
+  const canRetryMigration =
+    !snapshot.readOnly &&
+    (snapshot.canRetryMigration ||
+      snapshot.writeProtection?.canRetryMigration === true ||
+      Boolean(startupReport?.error) ||
+      Boolean(startupReport?.pendingSources.length));
 
   return (
     <main
@@ -626,27 +767,36 @@ export function App({
             disabled={busy}
             onClick={handleProtectionAction}
           >
-            {snapshot.writeProtection.canRetryMigration ? "重新尝试迁移" : "重新载入"}
+            {snapshot.writeProtection.canRetryMigration && !snapshot.readOnly
+              ? "重新尝试迁移"
+              : "重新载入"}
           </button>
         </section>
       ) : null}
 
-      <SystemNotices snapshot={snapshot} startupReport={startupReport} />
+      <SystemNotices
+        snapshot={snapshot}
+        startupReport={startupReport}
+        canRetryMigration={canRetryMigration}
+        busy={busy}
+        onRetryMigration={() => void retryMigrationAction()}
+      />
 
       <div
         className="scroll-area"
         ref={scrollAreaRef}
         onScroll={changeScrollPosition}
       >
-        {feedback && activeTab !== "journal" ? (
-          <p
-            className={`feedback feedback-${feedback.tone}`}
-            role={feedback.tone === "error" ? "alert" : "status"}
-          >
-            {feedback.text}
-          </p>
-        ) : null}
-        {activeTab === "journal" ? (
+        <div className="scroll-content" ref={contentRef}>
+          {feedback && activeTab !== "journal" ? (
+            <p
+              className={`feedback feedback-${feedback.tone}`}
+              role={feedback.tone === "error" ? "alert" : "status"}
+            >
+              {feedback.text}
+            </p>
+          ) : null}
+          {activeTab === "journal" ? (
           <>
             <nav className="journal-tabs" aria-label="日志视图">
               {JOURNAL_MODES.map((mode) => (
@@ -705,6 +855,7 @@ export function App({
                   setFeedback(null);
                 }}
                 onOpenDaily={openDailyFromMonthly}
+                onContentReady={markContentReady}
               />
             ) : (
               <FutureLog
@@ -725,6 +876,7 @@ export function App({
                   dispatch({ type: "setFutureAnchor", month });
                   setFeedback(null);
                 }}
+                onContentReady={markContentReady}
               />
             )}
           </>
@@ -733,6 +885,7 @@ export function App({
         ) : (
           <PlaceholderPage title="索引" message="索引将在后续阶段迁移。" />
         )}
+        </div>
       </div>
 
       <footer className="app-footer">

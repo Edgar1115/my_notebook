@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   EntryDestination,
   JournalEntry,
@@ -51,6 +51,7 @@ export function MonthlyLog({
   actions,
   onChangeMonth,
   onOpenDaily,
+  onContentReady,
 }: {
   snapshot: JournalSnapshot;
   month: JournalMonth;
@@ -61,6 +62,7 @@ export function MonthlyLog({
   actions: JournalActions;
   onChangeMonth: (month: JournalMonth) => void;
   onOpenDaily: (date: LocalDateView) => void;
+  onContentReady?: (key: string) => void;
 }) {
   const [calendar, setCalendar] = useState<MonthCalendarView | null>(null);
   const [calendarError, setCalendarError] = useState<string | null>(null);
@@ -87,6 +89,19 @@ export function MonthlyLog({
       active = false;
     };
   }, [month.year, month.month, snapshot.revision, snapshot.today.date, calendarReload]);
+
+  useLayoutEffect(() => {
+    if (
+      !calendar ||
+      calendar.month.year !== month.year ||
+      calendar.month.month !== month.month
+    ) {
+      return;
+    }
+    // The calendar and all month content are committed to the DOM; the App can
+    // now restore this page's saved scroll position with final layout height.
+    onContentReady?.("journal-monthly");
+  }, [calendar, month.year, month.month, onContentReady]);
 
   const monthPrefix = `${month.year}-${String(month.month).padStart(2, "0")}-`;
   const monthlyEntries = snapshot.entries.filter(

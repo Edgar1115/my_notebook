@@ -190,6 +190,11 @@ mod tests {
             })
             .unwrap();
         assert!(snapshot.writable);
+        assert!(snapshot.write_protection.is_none());
+        assert!(
+            snapshot.can_retry_migration,
+            "pendingSources must expose a retry action for a writable journal"
+        );
         let outcome = commands::journal::add_rapid_entry_with(
             &state.session,
             &state.data_directory,
@@ -221,11 +226,39 @@ mod tests {
         .unwrap();
         assert!(retried.report.performed);
         assert!(retried.report.pending_sources.is_empty());
+        assert!(!retried.snapshot.can_retry_migration);
         assert!(retried
             .snapshot
             .entries
             .iter()
             .any(|entry| entry.text == "普通写入不阻断迁移"));
+        assert!(retried
+            .snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.text != "普通写入不阻断迁移"));
+        // Retrying again is idempotent and never drops or duplicates user data.
+        let repeated = commands::journal::retry_migration_with(
+            &state.session,
+            &state.data_directory,
+            state.data_mode,
+        )
+        .unwrap();
+        assert!(!repeated.report.performed);
+        assert!(repeated.report.pending_sources.is_empty());
+        assert_eq!(
+            repeated.snapshot.entries.len(),
+            retried.snapshot.entries.len()
+        );
+        assert_eq!(
+            repeated
+                .snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.text == "普通写入不阻断迁移")
+                .count(),
+            1
+        );
     }
 
     #[test]

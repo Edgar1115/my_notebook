@@ -225,6 +225,7 @@ export interface JournalSnapshot {
   loadIssue: string | null;
   corruptBackupFileName: string | null;
   writeProtection: WriteProtectionView | null;
+  canRetryMigration: boolean;
   readOnly: boolean;
   writable: boolean;
   revision: number;

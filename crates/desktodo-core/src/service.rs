@@ -466,6 +466,7 @@ impl JournalData {
         };
         let entry = &self.entries[index];
         if entry.kind != JournalEntryKind::Task
+            || entry.migrated_to_id.is_some()
             || !matches!(
                 entry.state,
                 JournalEntryState::Open | JournalEntryState::Completed
@@ -499,6 +500,7 @@ impl JournalData {
         };
         let entry = &self.entries[index];
         if entry.kind != JournalEntryKind::Task
+            || entry.migrated_to_id.is_some()
             || entry.state == state
             || !matches!(
                 entry.state,
@@ -565,7 +567,10 @@ impl JournalData {
     ) -> Option<JournalEntry> {
         let index = self.entries.iter().position(|entry| entry.id == id)?;
         let source = self.entries[index].clone();
-        if !source.is_open_task() || source.location == destination {
+        if !source.is_open_task()
+            || source.migrated_to_id.is_some()
+            || source.location == destination
+        {
             return None;
         }
         if let JournalEntryLocation::Collection { collection_id } = destination {
@@ -606,6 +611,13 @@ impl JournalData {
             return false;
         };
         if self.entries[index].location == destination {
+            return false;
+        }
+        // Migrated/scheduled sources keep history pointing at their target;
+        // moving them would break the link or turn archived history into an
+        // active task again. A future-log task without `migratedToId` (including
+        // one merely moved into the future) remains legally movable.
+        if self.entries[index].is_migration_history() {
             return false;
         }
         if let JournalEntryLocation::Collection { collection_id } = destination {

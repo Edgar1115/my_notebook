@@ -828,6 +828,48 @@ mod tests {
     }
 
     #[test]
+    fn retry_migration_rejects_readonly_preview_without_writing_or_backups() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        fs::copy(
+            fixtures_dir().join("journal/v1-pending-migration.json"),
+            &path,
+        )
+        .unwrap();
+        fs::copy(
+            fixtures_dir().join("legacy/weekly-plans-v1.json"),
+            directory.path().join("weekly-plans.json"),
+        )
+        .unwrap();
+        let journal_before = fs::read(&path).unwrap();
+        let legacy_before = fs::read(directory.path().join("weekly-plans.json")).unwrap();
+        let files_before: Vec<String> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        let session = open_at(&path, true);
+        session.load().unwrap();
+        let error = retry_migration_with(&session, directory.path(), DataMode::ReadOnlyPreview)
+            .unwrap_err();
+        assert!(error.contains("只读预览模式禁止"), "unexpected: {error}");
+        let snapshot = snapshot(&session, directory.path(), DataMode::ReadOnlyPreview);
+        assert!(snapshot.read_only);
+        assert!(!snapshot.writable);
+        assert_eq!(snapshot.revision, 1);
+        assert!(!snapshot.can_retry_migration);
+        assert_eq!(fs::read(&path).unwrap(), journal_before);
+        assert_eq!(
+            fs::read(directory.path().join("weekly-plans.json")).unwrap(),
+            legacy_before
+        );
+        let files_after: Vec<String> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files_after, files_before);
+    }
+
+    #[test]
     fn shift_local_date_validates_and_crosses_month_year_boundaries() {
         let next = shift_local_date(ShiftLocalDateRequest {
             date: "2026-12-31".into(),

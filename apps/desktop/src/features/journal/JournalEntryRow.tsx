@@ -135,10 +135,18 @@ export function JournalEntryRow({
   const detail = [extraDetail, computedDetail]
     .filter((part): part is string => Boolean(part))
     .join(" · ");
-  const isOpenTask = entry.kind === "task" && entry.state === "open";
+  // A record with migratedToId (or state migrated even when a target was
+  // deleted) is migration history, not an active task. Its buttons must never
+  // offer reopen/move/migrate actions that Rust would reject.
+  const isMigrationHistory =
+    Boolean(entry.migratedToId) || entry.state === "migrated";
+  const isOpenTask =
+    entry.kind === "task" && entry.state === "open" && !entry.migratedToId;
   const canReopen =
     entry.kind === "task" &&
-    (entry.state === "completed" || entry.state === "cancelled");
+    (entry.state === "completed" || entry.state === "cancelled") &&
+    !entry.migratedToId;
+  const canMove = Boolean(onMove) && !isMigrationHistory;
 
   return (
     <article
@@ -235,12 +243,12 @@ export function JournalEntryRow({
               {entry.state === "cancelled" ? "恢复" : "重开"}
             </button>
           ) : null}
-          {onMove ? (
+          {canMove ? (
             <button
               type="button"
               className="pill-button"
               disabled={disabled}
-              onClick={() => onMove(entry.id)}
+              onClick={() => onMove?.(entry.id)}
             >
               移到
             </button>

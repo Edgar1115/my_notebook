@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   EntryDestination,
   FutureRangeView,
@@ -51,6 +51,7 @@ export function FutureLog({
   feedback,
   actions,
   onChangeAnchor,
+  onContentReady,
 }: {
   snapshot: JournalSnapshot;
   anchor: JournalMonth;
@@ -60,6 +61,7 @@ export function FutureLog({
   feedback: Feedback | null;
   actions: JournalActions;
   onChangeAnchor: (month: JournalMonth) => void;
+  onContentReady?: (key: string) => void;
 }) {
   const [range, setRange] = useState<FutureRangeView | null>(null);
   const [rangeError, setRangeError] = useState<string | null>(null);
@@ -86,6 +88,19 @@ export function FutureLog({
       active = false;
     };
   }, [anchor.year, anchor.month, rangeReload]);
+
+  useLayoutEffect(() => {
+    if (
+      !range ||
+      range.anchor.year !== anchor.year ||
+      range.anchor.month !== anchor.month
+    ) {
+      return;
+    }
+    // Six month cards are in the DOM after the async range response; restore
+    // scroll only now that the page has its full height.
+    onContentReady?.("journal-future");
+  }, [range, anchor.year, anchor.month, onContentReady]);
 
   const entriesById = new Map(snapshot.entries.map((entry) => [entry.id, entry]));
   const collectionNames = new Map(

@@ -835,6 +835,306 @@ mod tests {
     }
 
     #[test]
+    fn migration_history_restrictions_persist_across_restart_and_preserve_chains() {
+        let (directory, session, path) = setup(None);
+        let loaded = snapshot(&session, directory.path());
+        let after_add = add_daily(
+            &session,
+            directory.path(),
+            loaded.revision,
+            "2026-12-23",
+            "连续迁移任务",
+        );
+        let source = after_add
+            .entries
+            .iter()
+            .find(|entry| entry.text == "连续迁移任务")
+            .unwrap();
+        let source_id = source.id.to_string();
+
+        let first = migrate_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateEntryRequest {
+                expected_revision: after_add.revision,
+                entry_id: source_id.clone(),
+                destination: EntryDestination::Future {
+                    month: JournalMonth::new(2027, 1),
+                },
+            },
+        )
+        .unwrap();
+        let first_target = first
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == source_id)
+            .unwrap()
+            .migrated_to_id
+            .unwrap()
+            .to_string();
+
+        // Consecutive migration from the open future target is legal and keeps
+        // both directions of the chain intact.
+        let second = migrate_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateEntryRequest {
+                expected_revision: first.revision,
+                entry_id: first_target.clone(),
+                destination: EntryDestination::Monthly {
+                    month: JournalMonth::new(2027, 2),
+                },
+            },
+        )
+        .unwrap();
+        let second_target = second
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == first_target)
+            .unwrap()
+            .migrated_to_id
+            .unwrap()
+            .to_string();
+
+        drop(session);
+        let reopened = open_at(&path, false);
+        reopened.load().unwrap();
+        let persisted = snapshot(&reopened, directory.path());
+        let by_id = |id: &str| {
+            persisted
+                .entries
+                .iter()
+                .find(|entry| entry.id.to_string() == id)
+                .unwrap()
+        };
+        assert_eq!(by_id(&source_id).state, JournalEntryState::Scheduled);
+        assert_eq!(
+            by_id(&source_id).migrated_to_id.map(|id| id.to_string()),
+            Some(first_target.clone())
+        );
+        assert_eq!(by_id(&first_target).state, JournalEntryState::Migrated);
+        assert_eq!(
+            by_id(&first_target)
+                .migrated_from_id
+                .map(|id| id.to_string()),
+            Some(source_id.clone())
+        );
+        assert_eq!(
+            by_id(&first_target).migrated_to_id.map(|id| id.to_string()),
+            Some(second_target.clone())
+        );
+        assert_eq!(
+            by_id(&second_target)
+                .migrated_from_id
+                .map(|id| id.to_string()),
+            Some(first_target.clone())
+        );
+        assert_eq!(by_id(&second_target).state, JournalEntryState::Open);
+
+        let before_invalid = persisted.revision;
+        for history in [&source_id, &first_target] {
+            let move_error = move_entry_with(
+                &reopened,
+                directory.path(),
+                DataMode::Test,
+                MoveEntryRequest {
+                    expected_revision: before_invalid,
+                    entry_id: history.clone(),
+                    destination: EntryDestination::Daily {
+                        date: "2026-12-25".into(),
+                    },
+                },
+            )
+            .unwrap_err();
+            assert!(
+                move_error.contains("无法移动记录"),
+                "unexpected: {move_error}"
+            );
+            let reopen_error = reopen_entry_with(
+                &reopened,
+                directory.path(),
+                DataMode::Test,
+                ReopenEntryRequest {
+                    expected_revision: before_invalid,
+                    entry_id: history.clone(),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                reopen_error.contains("无法重开任务"),
+                "unexpected: {reopen_error}"
+            );
+            let migrate_error = migrate_entry_with(
+                &reopened,
+                directory.path(),
+                DataMode::Test,
+                MigrateEntryRequest {
+                    expected_revision: before_invalid,
+                    entry_id: history.clone(),
+                    destination: EntryDestination::Monthly {
+                        month: JournalMonth::new(2027, 3),
+                    },
+                },
+            )
+            .unwrap_err();
+            assert!(
+                migrate_error.contains("无法迁移任务"),
+                "unexpected: {migrate_error}"
+            );
+        }
+        let unchanged = snapshot(&reopened, directory.path());
+        assert_eq!(unchanged.revision, before_invalid);
+        assert_eq!(unchanged.entries.len(), persisted.entries.len());
+        assert_eq!(
+            unchanged
+                .entries
+                .iter()
+                .find(|entry| entry.id.to_string() == second_target)
+                .unwrap()
+                .migrated_from_id
+                .map(|id| id.to_string()),
+            Some(first_target.clone())
+        );
+
+        // The final open target still has legal future move/restore behavior
+        // while preserving its migratedFrom link.
+        let moved_future = move_entry_with(
+            &reopened,
+            directory.path(),
+            DataMode::Test,
+            MoveEntryRequest {
+                expected_revision: unchanged.revision,
+                entry_id: second_target.clone(),
+                destination: EntryDestination::Future {
+                    month: JournalMonth::new(2027, 1),
+                },
+            },
+        )
+        .unwrap();
+        let scheduled = moved_future
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == second_target)
+            .unwrap();
+        assert_eq!(scheduled.state, JournalEntryState::Scheduled);
+        let restored = move_entry_with(
+            &reopened,
+            directory.path(),
+            DataMode::Test,
+            MoveEntryRequest {
+                expected_revision: moved_future.revision,
+                entry_id: second_target.clone(),
+                destination: EntryDestination::Monthly {
+                    month: JournalMonth::new(2027, 2),
+                },
+            },
+        )
+        .unwrap();
+        let restored_entry = restored
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == second_target)
+            .unwrap();
+        assert_eq!(restored_entry.state, JournalEntryState::Open);
+        assert_eq!(
+            restored_entry.migrated_from_id.map(|id| id.to_string()),
+            Some(first_target)
+        );
+        drop(reopened);
+
+        // A historical file containing an `open` task that already points at a
+        // migrated target is left byte-for-byte untouched on load, and every
+        // reactivation path is rejected without rewriting the file.
+        let historical_dir = tempfile::tempdir().unwrap();
+        let historical_path = historical_dir.path().join("journal.json");
+        let raw = serde_json::json!({
+            "version": 1,
+            "entries": [
+                {
+                    "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "kind": "task",
+                    "state": "open",
+                    "text": "历史开放迁移记录",
+                    "location": { "kind": "daily", "date": "2026-12-23" },
+                    "collectionIds": [],
+                    "createdAt": "2026-12-23T01:00:00.000Z",
+                    "updatedAt": "2026-12-23T01:00:00.000Z",
+                    "migratedToId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+                },
+                {
+                    "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                    "kind": "task",
+                    "state": "open",
+                    "text": "历史迁移目标",
+                    "location": { "kind": "future", "month": { "year": 2027, "month": 1 } },
+                    "collectionIds": [],
+                    "createdAt": "2026-12-23T01:00:00.000Z",
+                    "updatedAt": "2026-12-23T01:00:00.000Z",
+                    "migratedFromId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+                }
+            ],
+            "collections": [],
+            "dailyReflections": [],
+            "monthlyReflections": []
+        });
+        fs::write(&historical_path, raw.to_string()).unwrap();
+        let bytes_before = fs::read(&historical_path).unwrap();
+        let historical = open_at(&historical_path, false);
+        historical.load().unwrap();
+        let loaded = snapshot(&historical, historical_dir.path());
+        assert_eq!(loaded.revision, 1);
+        assert_eq!(fs::read(&historical_path).unwrap(), bytes_before);
+        let history_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string();
+        for result in [
+            move_entry_with(
+                &historical,
+                historical_dir.path(),
+                DataMode::Test,
+                MoveEntryRequest {
+                    expected_revision: loaded.revision,
+                    entry_id: history_id.clone(),
+                    destination: EntryDestination::Monthly {
+                        month: JournalMonth::new(2027, 2),
+                    },
+                },
+            )
+            .map(|_| ()),
+            reopen_entry_with(
+                &historical,
+                historical_dir.path(),
+                DataMode::Test,
+                ReopenEntryRequest {
+                    expected_revision: loaded.revision,
+                    entry_id: history_id.clone(),
+                },
+            )
+            .map(|_| ()),
+            migrate_entry_with(
+                &historical,
+                historical_dir.path(),
+                DataMode::Test,
+                MigrateEntryRequest {
+                    expected_revision: loaded.revision,
+                    entry_id: history_id,
+                    destination: EntryDestination::Monthly {
+                        month: JournalMonth::new(2027, 3),
+                    },
+                },
+            )
+            .map(|_| ()),
+        ] {
+            assert!(result.is_err());
+        }
+        assert_eq!(
+            snapshot(&historical, historical_dir.path()).revision,
+            loaded.revision
+        );
+        assert_eq!(fs::read(&historical_path).unwrap(), bytes_before);
+    }
+
+    #[test]
     fn batch_migrates_month_open_tasks_once_and_rolls_back_on_failure() {
         let (directory, session, path) = setup(Some("journal/v1-full.json"));
         let initial = snapshot(&session, directory.path());

@@ -533,8 +533,19 @@ impl JournalEntry {
         }
     }
 
+    /// An effective open task. A record that already has a `migratedToId` is a
+    /// historical migration source (even if an older file left it `open`) and
+    /// must never be treated as an active task again.
     pub fn is_open_task(&self) -> bool {
-        self.kind == JournalEntryKind::Task && self.state == JournalEntryState::Open
+        self.kind == JournalEntryKind::Task
+            && self.state == JournalEntryState::Open
+            && self.migrated_to_id.is_none()
+    }
+
+    /// Historical migration source records are read-only history: they may be
+    /// deleted or displayed, but cannot move, reopen or migrate again.
+    pub fn is_migration_history(&self) -> bool {
+        self.migrated_to_id.is_some() || self.state == JournalEntryState::Migrated
     }
 
     pub fn is_archived_task_state(&self) -> bool {
@@ -655,6 +666,18 @@ pub struct JournalMigrationState {
     pub issues: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_sources: Option<Vec<JournalMigrationPendingSource>>,
+}
+
+impl JournalMigrationState {
+    /// Legacy sources still waiting for retry (or failure issues recorded for
+    /// them) mean migration can be retried even while the journal itself is
+    /// otherwise writable.
+    pub fn needs_retry(&self) -> bool {
+        self.pending_sources
+            .as_ref()
+            .is_some_and(|sources| !sources.is_empty())
+            || self.issues.iter().any(|issue| issue.contains("迁移失败"))
+    }
 }
 
 impl JournalMigrationState {

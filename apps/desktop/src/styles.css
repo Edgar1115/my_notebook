@@ -315,6 +315,13 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.2rem;
+}
+
 /* Scroll area */
 
 .scroll-area {
@@ -325,6 +332,10 @@ button:disabled {
   padding: 0.25rem 1rem 1rem;
   scrollbar-width: thin;
   scrollbar-color: rgba(23, 31, 49, 0.22) transparent;
+}
+
+.scroll-content {
+  min-height: 100%;
 }
 
 .page {
@@ -498,7 +509,7 @@ button:disabled {
   color: var(--accent);
 }
 
-.scroll-area > .feedback {
+.scroll-content > .feedback {
   margin: 0 0 0.5rem;
 }
 
