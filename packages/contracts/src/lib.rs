@@ -1,11 +1,12 @@
 use desktodo_core::{
-    JournalCollection, JournalDailyReflection, JournalEntry, JournalEntryKind,
-    JournalMigrationState, JournalMonthlyReflection, LocalDate,
+    JournalCollection, JournalDailyReflection, JournalData, JournalEntry, JournalEntryKind,
+    JournalEntryLocation, JournalMigrationState, JournalMonth, JournalMonthlyReflection, LocalDate,
 };
 use desktodo_storage_json::{
     DataMode, JournalLoadState, JournalMigrationReport, JournalStore, WriteProtectionKind,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const COMMAND_GET_JOURNAL_SNAPSHOT: &str = "get_journal_snapshot";
@@ -16,6 +17,16 @@ pub const COMMAND_TOGGLE_TASK_COMPLETION: &str = "toggle_task_completion";
 pub const COMMAND_DELETE_ENTRY: &str = "delete_entry";
 pub const COMMAND_SHIFT_LOCAL_DATE: &str = "shift_local_date";
 pub const COMMAND_GET_STARTUP_MIGRATION_REPORT: &str = "get_startup_migration_report";
+pub const COMMAND_ADD_MONTHLY_ENTRY: &str = "add_monthly_entry";
+pub const COMMAND_ADD_FUTURE_ENTRY: &str = "add_future_entry";
+pub const COMMAND_CANCEL_ENTRY: &str = "cancel_entry";
+pub const COMMAND_REOPEN_ENTRY: &str = "reopen_entry";
+pub const COMMAND_MIGRATE_ENTRY: &str = "migrate_entry";
+pub const COMMAND_MOVE_ENTRY: &str = "move_entry";
+pub const COMMAND_MIGRATE_MONTH_OPEN_TASKS: &str = "migrate_month_open_tasks";
+pub const COMMAND_GET_MONTH_CALENDAR: &str = "get_month_calendar";
+pub const COMMAND_GET_FUTURE_RANGE: &str = "get_future_range";
+pub const COMMAND_GET_TASK_ACTION_OPTIONS: &str = "get_task_action_options";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +97,291 @@ pub struct ToggleTaskCompletionRequest {
 pub struct DeleteEntryRequest {
     pub expected_revision: u64,
     pub entry_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddMonthlyEntryRequest {
+    pub expected_revision: u64,
+    pub month: JournalMonth,
+    pub kind: JournalEntryKind,
+    pub raw_text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddFutureEntryRequest {
+    pub expected_revision: u64,
+    pub month: JournalMonth,
+    pub kind: JournalEntryKind,
+    pub raw_text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelEntryRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReopenEntryRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum EntryDestination {
+    Daily { date: String },
+    Monthly { month: JournalMonth },
+    Future { month: JournalMonth },
+}
+
+impl EntryDestination {
+    pub fn into_location(self) -> Result<JournalEntryLocation, String> {
+        match self {
+            Self::Daily { date } => LocalDate::from_iso(&date)
+                .filter(|value| value.is_valid())
+                .map(|date| JournalEntryLocation::Daily { date })
+                .ok_or_else(|| "目标日期格式无效".to_string()),
+            Self::Monthly { month } => {
+                if !month.is_valid() {
+                    return Err("目标月份格式无效".to_string());
+                }
+                Ok(JournalEntryLocation::Monthly { month })
+            }
+            Self::Future { month } => {
+                if !month.is_valid() {
+                    return Err("目标月份格式无效".to_string());
+                }
+                Ok(JournalEntryLocation::Future { month })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrateEntryRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+    pub destination: EntryDestination,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveEntryRequest {
+    pub expected_revision: u64,
+    pub entry_id: String,
+    pub destination: EntryDestination,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrateMonthOpenTasksRequest {
+    pub expected_revision: u64,
+    pub month: JournalMonth,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthCalendarRequest {
+    pub month: JournalMonth,
+    pub offset_months: i32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthCalendarDayView {
+    pub date: LocalDateView,
+    pub day: u32,
+    pub is_today: bool,
+    pub has_entries: bool,
+    pub has_activity: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthCalendarView {
+    pub month: JournalMonth,
+    pub iso: String,
+    pub title: String,
+    pub leading_empty_count: usize,
+    pub days: Vec<MonthCalendarDayView>,
+}
+
+impl MonthCalendarView {
+    pub fn from_data(data: &JournalData, today: LocalDate, month: JournalMonth) -> Option<Self> {
+        if !month.is_valid() {
+            return None;
+        }
+        let counts: HashMap<LocalDate, usize> =
+            data.daily_entry_counts(month).into_iter().collect();
+        let active: HashSet<LocalDate> = data.active_dates(month).into_iter().collect();
+        let days = month
+            .days()
+            .into_iter()
+            .map(|date| MonthCalendarDayView {
+                date: LocalDateView::from_date(date),
+                day: date.day,
+                is_today: date == today,
+                has_entries: counts.get(&date).copied().unwrap_or(0) > 0,
+                has_activity: active.contains(&date),
+            })
+            .collect();
+        let leading_empty_count =
+            month.first_day().weekday_index_from_monday().unwrap_or(0) as usize;
+        Some(Self {
+            month,
+            iso: month.iso(),
+            title: month.title(),
+            leading_empty_count,
+            days,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthInfoView {
+    pub month: JournalMonth,
+    pub iso: String,
+    pub title: String,
+    pub first_day: LocalDateView,
+}
+
+impl MonthInfoView {
+    pub fn from_month(month: JournalMonth) -> Option<Self> {
+        month.is_valid().then(|| Self {
+            month,
+            iso: month.iso(),
+            title: month.title(),
+            first_day: LocalDateView::from_date(month.first_day()),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FutureRangeRequest {
+    pub anchor: JournalMonth,
+    pub offset_ranges: i32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FutureRangeView {
+    pub anchor: JournalMonth,
+    pub months: Vec<MonthInfoView>,
+    pub range_title: String,
+}
+
+impl FutureRangeView {
+    pub fn new(anchor: JournalMonth, offset_ranges: i32) -> Result<Self, String> {
+        if !anchor.is_valid() {
+            return Err("月份格式无效".to_string());
+        }
+        let offset = offset_ranges
+            .checked_mul(6)
+            .ok_or_else(|| "月份偏移超出范围".to_string())?;
+        let start = anchor
+            .checked_adding_months(offset)
+            .ok_or_else(|| "月份超出有效范围".to_string())?;
+        let mut months = Vec::with_capacity(6);
+        for index in 0..6 {
+            let month = start
+                .checked_adding_months(index)
+                .ok_or_else(|| "月份超出有效范围".to_string())?;
+            months
+                .push(MonthInfoView::from_month(month).ok_or_else(|| "月份格式无效".to_string())?);
+        }
+        let range_title = format!(
+            "{} – {}",
+            months
+                .first()
+                .map(|month| month.title.as_str())
+                .unwrap_or(""),
+            months
+                .last()
+                .map(|month| month.title.as_str())
+                .unwrap_or("")
+        );
+        Ok(Self {
+            anchor: start,
+            months,
+            range_title,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskActionPage {
+    Daily,
+    Monthly,
+    Future,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskActionOptionsRequest {
+    pub reference_month: JournalMonth,
+    pub view_month: JournalMonth,
+    pub view_date: Option<String>,
+    pub page: TaskActionPage,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskActionOptionsView {
+    pub months: Vec<MonthInfoView>,
+    pub default_date: LocalDateView,
+}
+
+impl TaskActionOptionsView {
+    pub fn new(request: &TaskActionOptionsRequest) -> Result<Self, String> {
+        if !request.reference_month.is_valid() {
+            return Err("参考月份格式无效".to_string());
+        }
+        if !request.view_month.is_valid() {
+            return Err("当前月份格式无效".to_string());
+        }
+        let mut months = Vec::with_capacity(6);
+        for index in 0..6 {
+            let month = request
+                .reference_month
+                .checked_adding_months(index)
+                .ok_or_else(|| "月份超出有效范围".to_string())?;
+            months
+                .push(MonthInfoView::from_month(month).ok_or_else(|| "月份格式无效".to_string())?);
+        }
+        let default_date = match request.page {
+            TaskActionPage::Daily => {
+                let raw = request
+                    .view_date
+                    .as_deref()
+                    .ok_or_else(|| "缺少日记日期".to_string())?;
+                let date = LocalDate::from_iso(raw)
+                    .filter(|value| value.is_valid())
+                    .ok_or_else(|| "日期格式无效".to_string())?;
+                date.checked_adding_days(1)
+                    .filter(|value| value.is_valid())
+                    .ok_or_else(|| "日期超出有效范围".to_string())?
+            }
+            TaskActionPage::Monthly => request
+                .view_month
+                .checked_adding_months(1)
+                .ok_or_else(|| "月份超出有效范围".to_string())?
+                .first_day(),
+            TaskActionPage::Future => request.view_month.first_day(),
+        };
+        Ok(Self {
+            months,
+            default_date: LocalDateView::from_date(default_date),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -346,6 +642,88 @@ pub fn generate_typescript_contract() -> String {
         "  expectedRevision: number;",
         "  entryId: string;",
         "}",
+        "export interface AddMonthlyEntryRequest {",
+        "  expectedRevision: number;",
+        "  month: JournalMonth;",
+        "  kind: JournalEntryKind;",
+        "  rawText: string;",
+        "}",
+        "export interface AddFutureEntryRequest {",
+        "  expectedRevision: number;",
+        "  month: JournalMonth;",
+        "  kind: JournalEntryKind;",
+        "  rawText: string;",
+        "}",
+        "export interface CancelEntryRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "}",
+        "export interface ReopenEntryRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "}",
+        "export type EntryDestination =",
+        "  | { kind: \"daily\"; date: string }",
+        "  | { kind: \"monthly\"; month: JournalMonth }",
+        "  | { kind: \"future\"; month: JournalMonth };",
+        "export interface MigrateEntryRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "  destination: EntryDestination;",
+        "}",
+        "export interface MoveEntryRequest {",
+        "  expectedRevision: number;",
+        "  entryId: string;",
+        "  destination: EntryDestination;",
+        "}",
+        "export interface MigrateMonthOpenTasksRequest {",
+        "  expectedRevision: number;",
+        "  month: JournalMonth;",
+        "}",
+        "export interface MonthCalendarRequest {",
+        "  month: JournalMonth;",
+        "  offsetMonths: number;",
+        "}",
+        "export interface MonthCalendarDayView {",
+        "  date: LocalDateView;",
+        "  day: number;",
+        "  isToday: boolean;",
+        "  hasEntries: boolean;",
+        "  hasActivity: boolean;",
+        "}",
+        "export interface MonthCalendarView {",
+        "  month: JournalMonth;",
+        "  iso: string;",
+        "  title: string;",
+        "  leadingEmptyCount: number;",
+        "  days: MonthCalendarDayView[];",
+        "}",
+        "export interface MonthInfoView {",
+        "  month: JournalMonth;",
+        "  iso: string;",
+        "  title: string;",
+        "  firstDay: LocalDateView;",
+        "}",
+        "export interface FutureRangeRequest {",
+        "  anchor: JournalMonth;",
+        "  offsetRanges: number;",
+        "}",
+        "export interface FutureRangeView {",
+        "  anchor: JournalMonth;",
+        "  months: MonthInfoView[];",
+        "  rangeTitle: string;",
+        "}",
+        "export type TaskActionPage = \"daily\" | \"monthly\" | \"future\";",
+        "export interface TaskActionOptionsRequest {",
+        "  referenceMonth: JournalMonth;",
+        "  viewMonth: JournalMonth;",
+        "  viewDate: string | null;",
+        "  page: TaskActionPage;",
+        "}",
+        "export interface TaskActionOptionsView {",
+        "  months: MonthInfoView[];",
+        "  defaultDate: LocalDateView;",
+        "}",
         "export interface ShiftLocalDateRequest {",
         "  date: string;",
         "  offsetDays: number;",
@@ -392,6 +770,16 @@ pub fn generate_typescript_contract() -> String {
         "  deleteEntry: \"delete_entry\",",
         "  shiftLocalDate: \"shift_local_date\",",
         "  getStartupMigrationReport: \"get_startup_migration_report\",",
+        "  addMonthlyEntry: \"add_monthly_entry\",",
+        "  addFutureEntry: \"add_future_entry\",",
+        "  cancelEntry: \"cancel_entry\",",
+        "  reopenEntry: \"reopen_entry\",",
+        "  migrateEntry: \"migrate_entry\",",
+        "  moveEntry: \"move_entry\",",
+        "  migrateMonthOpenTasks: \"migrate_month_open_tasks\",",
+        "  getMonthCalendar: \"get_month_calendar\",",
+        "  getFutureRange: \"get_future_range\",",
+        "  getTaskActionOptions: \"get_task_action_options\",",
         "} as const;",
         "",
     ]
@@ -717,9 +1105,59 @@ mod tests {
         fs::remove_dir_all(directory).ok();
     }
     #[test]
-    fn stage_2_1_followup_migration_contracts_are_serialized_and_listed() {
+    fn stage_2_1_followup_and_stage_2_2_contracts_are_serialized_and_listed() {
         let ts = generate_typescript_contract();
-        assert!(ts.contains(&format!("\"{COMMAND_GET_STARTUP_MIGRATION_REPORT}\"")));
+        for constant in [
+            COMMAND_GET_STARTUP_MIGRATION_REPORT,
+            COMMAND_ADD_MONTHLY_ENTRY,
+            COMMAND_ADD_FUTURE_ENTRY,
+            COMMAND_CANCEL_ENTRY,
+            COMMAND_REOPEN_ENTRY,
+            COMMAND_MIGRATE_ENTRY,
+            COMMAND_MOVE_ENTRY,
+            COMMAND_MIGRATE_MONTH_OPEN_TASKS,
+            COMMAND_GET_MONTH_CALENDAR,
+            COMMAND_GET_FUTURE_RANGE,
+            COMMAND_GET_TASK_ACTION_OPTIONS,
+        ] {
+            assert!(
+                ts.contains(&format!("\"{constant}\"")),
+                "missing {constant}"
+            );
+        }
+
+        let destination = serde_json::to_value(EntryDestination::Future {
+            month: JournalMonth::new(2027, 1),
+        })
+        .unwrap();
+        assert_eq!(
+            destination,
+            serde_json::json!({"kind": "future", "month": {"year": 2027, "month": 1}})
+        );
+        let request = serde_json::to_value(AddMonthlyEntryRequest {
+            expected_revision: 2,
+            month: JournalMonth::new(2026, 12),
+            kind: JournalEntryKind::Task,
+            raw_text: "• 月志".into(),
+        })
+        .unwrap();
+        assert_eq!(request["expectedRevision"], 2);
+        assert_eq!(
+            request["month"],
+            serde_json::json!({"year": 2026, "month": 12})
+        );
+        assert_eq!(request["rawText"], "• 月志");
+        let migrate = serde_json::to_value(MigrateEntryRequest {
+            expected_revision: 3,
+            entry_id: "entry-1".into(),
+            destination: EntryDestination::Daily {
+                date: "2026-12-25".into(),
+            },
+        })
+        .unwrap();
+        assert_eq!(migrate["entryId"], "entry-1");
+        assert_eq!(migrate["destination"]["kind"], "daily");
+
         let report: MigrationReportView = JournalMigrationReport {
             performed: true,
             imported_todos: 2,
@@ -748,8 +1186,20 @@ mod tests {
             ])
         );
         assert_eq!(report_value["pendingSources"][0], "weekly-plans.json");
+
+        let range = FutureRangeView::new(JournalMonth::new(2026, 11), 1).unwrap();
+        assert_eq!(range.anchor, JournalMonth::new(2027, 5));
+        assert_eq!(range.months.len(), 6);
+        assert_eq!(range.range_title, "2027年5月 – 2027年10月");
+        let ts = generate_typescript_contract();
         for key in [
             "corruptBackupFileName",
+            "leadingEmptyCount",
+            "hasActivity",
+            "offsetMonths",
+            "offsetRanges",
+            "rangeTitle",
+            "defaultDate",
             "importedOccurrences",
             "pendingSources",
         ] {

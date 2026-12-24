@@ -1,13 +1,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   COMMANDS,
+  type AddFutureEntryRequest,
+  type AddMonthlyEntryRequest,
   type AddRapidEntryRequest,
+  type CancelEntryRequest,
   type DeleteEntryRequest,
+  type FutureRangeRequest,
+  type FutureRangeView,
   type JournalSnapshot,
   type LocalDateView,
+  type MigrateEntryRequest,
+  type MigrateMonthOpenTasksRequest,
   type MigrationOutcomeView,
   type MigrationReportView,
+  type MonthCalendarRequest,
+  type MonthCalendarView,
+  type MoveEntryRequest,
+  type ReopenEntryRequest,
   type ShiftLocalDateRequest,
+  type TaskActionOptionsRequest,
+  type TaskActionOptionsView,
   type ToggleTaskCompletionRequest,
 } from "@desktodo/contracts";
 
@@ -29,6 +42,20 @@ export interface JournalBridge {
   ) => Promise<JournalSnapshot>;
   deleteEntry: (request: DeleteEntryRequest) => Promise<JournalSnapshot>;
   shiftLocalDate: (request: ShiftLocalDateRequest) => Promise<LocalDateView>;
+  addMonthlyEntry: (request: AddMonthlyEntryRequest) => Promise<JournalSnapshot>;
+  addFutureEntry: (request: AddFutureEntryRequest) => Promise<JournalSnapshot>;
+  cancelEntry: (request: CancelEntryRequest) => Promise<JournalSnapshot>;
+  reopenEntry: (request: ReopenEntryRequest) => Promise<JournalSnapshot>;
+  migrateEntry: (request: MigrateEntryRequest) => Promise<JournalSnapshot>;
+  moveEntry: (request: MoveEntryRequest) => Promise<JournalSnapshot>;
+  migrateMonthOpenTasks: (
+    request: MigrateMonthOpenTasksRequest,
+  ) => Promise<JournalSnapshot>;
+  getMonthCalendar: (request: MonthCalendarRequest) => Promise<MonthCalendarView>;
+  getFutureRange: (request: FutureRangeRequest) => Promise<FutureRangeView>;
+  getTaskActionOptions: (
+    request: TaskActionOptionsRequest,
+  ) => Promise<TaskActionOptionsView>;
 }
 
 export const tauriJournalBridge: JournalBridge = {
@@ -46,4 +73,24 @@ export const tauriJournalBridge: JournalBridge = {
     invoke<JournalSnapshot>(COMMANDS.deleteEntry, { request }),
   shiftLocalDate: (request) =>
     invoke<LocalDateView>(COMMANDS.shiftLocalDate, { request }),
+  addMonthlyEntry: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.addMonthlyEntry, { request }),
+  addFutureEntry: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.addFutureEntry, { request }),
+  cancelEntry: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.cancelEntry, { request }),
+  reopenEntry: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.reopenEntry, { request }),
+  migrateEntry: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.migrateEntry, { request }),
+  moveEntry: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.moveEntry, { request }),
+  migrateMonthOpenTasks: (request) =>
+    invoke<JournalSnapshot>(COMMANDS.migrateMonthOpenTasks, { request }),
+  getMonthCalendar: (request) =>
+    invoke<MonthCalendarView>(COMMANDS.getMonthCalendar, { request }),
+  getFutureRange: (request) =>
+    invoke<FutureRangeView>(COMMANDS.getFutureRange, { request }),
+  getTaskActionOptions: (request) =>
+    invoke<TaskActionOptionsView>(COMMANDS.getTaskActionOptions, { request }),
 };

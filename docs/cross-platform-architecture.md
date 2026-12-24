@@ -1,6 +1,6 @@
 # 跨平台迁移准备与架构设计
 
-> 状态：阶段 0 数据安全修复已完成并推送 `codex/cross-platform-prep`（`9029e4f`）；阶段 1 已完成并推送 `codex/cross-platform-core`（`99b7b25`）；阶段 2.0 已在 `codex/cross-platform-ui` 完成写入安全基础并补充审查收尾提交（`f9ce42c`）；阶段 2.1 已完成主窗口、壳层导航、日记日期切换、快速记录、条目列表、完成任务/删除、写保护与失败反馈、修订号校验与命令层注册，等待审查确认；阶段 2.2–2.6 尚未开始。
+> 状态：阶段 0 数据安全修复已完成并推送 `codex/cross-platform-prep`（`9029e4f`）；阶段 1 已完成并推送 `codex/cross-platform-core`（`99b7b25`）；阶段 2.0 已在 `codex/cross-platform-ui` 完成写入安全基础并补充审查收尾提交（`f9ce42c`）；阶段 2.1 已完成主窗口、壳层导航、日记日期切换、快速记录、条目列表、完成任务/删除、写保护与失败反馈、修订号校验与命令层注册，其收尾修复已独立提交 `14c34a9`；阶段 2.2 已完成月日志、月度日历、月度查询与任务展示、未来日志月份卡片/范围管理、行内任务操作面板、批量迁移与双向关联，等待审查确认；阶段 2.3–2.6 尚未开始（不提前开发完整合集管理）。
 >
 > 保留现有 Swift 项目完整可运行；不直接修改 `main`；不引入 SQLite、云同步、账户系统或移动端适配；不恢复已移除的番茄钟/周期任务/分类统计业务；不覆盖 Swift 原始用户数据目录。
 >
@@ -90,6 +90,23 @@
 - **命令层与契约**：`commands/journal.rs` 注册 `get_journal_snapshot`、`reload_journal`、`retry_migration`、`add_rapid_entry`、`toggle_task_completion`、`delete_entry`、`shift_local_date`；写入命令全部先经 `JournalSession::write(expected_revision, ...)` 的修订号/写保护/外部修改校验，单次原子提交并返回含新 `revision` 的快照。契约新增 `LocalDateView`、`AddRapidEntryRequest`、`ToggleTaskCompletionRequest`、`DeleteEntryRequest`、`ShiftLocalDateRequest` 与快照 `revision`/`today`/`writable` 字段；生成 TS 由 Rust 测试校验。
 - **前端桥接与反馈**：`bridge/journal.ts` 是唯一 Tauri invoke 入口，React 不直接读盘也不复制业务解析；任何修改失败后保留输入并调用 `load_snapshot` 刷新最新修订号与写保护状态（过期修订号重试使用新修订号）。`app/appearance.ts` 预留全局 `--font-scale`（0.75–2.0、步进 0.05）与 `data-appearance` 设置接口及 Hook，页面尺寸统一基于缩放。
 - **验证边界**：本阶段聚焦 macOS 本地执行的 Rust/Swift/前端/构建与临时目录冒烟；Windows/Linux 及真实三平台运行结果以 GitHub Actions 当前提交的实际记录为准，未做人工像素级全平台验收。
+
+### 1.7.1 阶段 2.1 收尾修复（独立提交 `14c34a9`）
+
+- **统一界面状态**：快速记录草稿、各页日期/月份/锚点、一级/二级页签与滚动位置提升到 `app/uiState.ts` 的 reducer；切换页面与保存失败均保留草稿，成功时仅当当前草稿仍等于已提交文本才清空（`clearDraftIfSubmitted`），避免覆盖新输入。
+- **同锁快照与迁移**：`JournalSession::{write_with_snapshot, batch_with_snapshot, migrate_with_snapshot, load_with_snapshot}` 在操作锁内提交并构建结果快照，修复修改成功但独立取快照失败被误报为保存失败、重试重复写入的问题。Tauri 启动 `bootstrap` 在播种 Demo 或空初始化前检查旧数据，存在待迁移数据时跳过播种并执行迁移；迁移错误、部分失败、待重试来源和损坏备份文件名通过 `get_startup_migration_report` / `retry_migration` 的 `MigrationOutcomeView` 返回界面。
+- **界面反馈与日期刷新**：`loadIssue`、损坏备份恢复、迁移错误/部分失败、写保护分别展示在 `SystemNotices`；跨午夜与窗口重新激活/可见性变化时由 `app/dateRefresh.ts` 重新获取快照，仅当用户仍在“今天”时更新当前日期，保留正在浏览的历史日期；历史日期日记页标题显示该日期 `记录（N）`。
+- **路径安全回归**：`normalize_path` 自左向右逐组件归一化并规范化已有前缀，修复 Test 模式符号链接与 `..` 混合路径绕过受保护目录检查的问题，并在 Unix 下加入回归测试。
+
+### 1.8 阶段 2.2 月日志与未来日志实现
+
+- **核心与命令层**：Rust core 增加 `JournalMonth::checked_adding_months`、`LocalDate::weekday_index_from_monday` 与 `JournalData::open_tasks_in_month`（仅统计该月日记内未完成任务）。`commands/planning.rs` 注册 `add_monthly_entry`、`add_future_entry`、`cancel_entry`、`reopen_entry`、`migrate_entry`、`move_entry`、`migrate_month_open_tasks`、`get_month_calendar`、`get_future_range`、`get_task_action_options`；所有写入校验 `expectedRevision`，任务状态流转、迁移来源/目标双向关联、月/未来记录按日期归属由 Rust 规则完成。批量迁移使用 Rust `batch_with_snapshot` 事务，一次修订号递增，失败整体回滚。
+- **契约与桥接**：`packages/contracts` 增加阶段 2.2 请求/视图 DTO 与命令常量并生成 TypeScript；`bridge/journal.ts` 仅作为 invoke 封装，React 不读写 `journal.json` 也不复制业务规则。
+- **月日志**：`MonthlyLog.tsx` 通过 `get_month_calendar` 按偏移切换月份并展示月份标题、图例、`MonthCalendar`（周一起始、活动圆点/计数、今天高亮、日期按钮）与月份快速记录；月日志条目列表与“该月日记未完成任务”列表均可行内完成/取消/重开/迁移/计划/移到未来/删除，批量按钮“全部迁移到下月”仅在存在待办时显示并调用 Rust 批量事务。
+- **未来日志**：`FutureLog.tsx` 通过 `get_future_range` 以六张 `.future-month-card` 月份卡片展示范围（数量、空态、条目），支持范围前后切换、每张卡片内快速记录，以及卡片内任务行内操作面板；月份切换保留各页面日期、月份、锚点、草稿和滚动位置。
+- **行内操作面板**：`useInlinePalette.ts` 按任务状态从 Rust `get_task_action_options` 获取可执行动作；`InlineActionPanel.tsx` 在条目下方行内展开，支持迁移目标、计划日期/月份、移到未来月份、移除计划，默认目标由 options 直接推导，不弹出独立窗口；失败保留面板与草稿并显示反馈。
+- **条目操作与关联展示**：`JournalEntryRow.tsx` 按状态提供完成/取消/重开/迁移/计划/移到未来/删除，详情展示合集、事件、嵌套任务、迁移来源与迁移目标，验证迁移双向关联；`useInlinePalette` 与 `JournalInlinePalette` 文案、按钮与空态对照 Swift `MonthlyLogView` / `FutureLogView` / `JournalInlinePalette`。
+- **验证边界**：本地 macOS 实际通过 Rust workspace 测试、clippy、React Vitest/构建与 Tauri debug 构建及独立临时目录冒烟；Windows/Linux 与三平台完整结果以 GitHub Actions 对阶段 2.2 提交的实际记录为准。
 
 ## 2. 数据兼容方案
 
@@ -255,16 +272,15 @@ desktop-stickyNote/
 
 ### 阶段 2.1：主界面与快速记录（已完成，等待审查）
 - 已完成紧凑主窗口、纸面视觉、一级/二级导航（合集/索引/月日志/未来日志占位）、日记日期切换、快速记录类型与前缀解析、记录日期、事件分组条目列表、完成/重开、删除二次确认、写保护横幅、失败反馈、中文输入法 Enter 防护、命令层修订号校验与全局字体缩放/外观接口预留。
-- 已完成 Rust 命令层/契约/前端回归测试，本地 macOS 通过；阶段 2.2+ 不提前开始。
+- 已完成 Rust 命令层/契约/前端回归测试，本地 macOS 通过；收尾修复已独立提交 `14c34a9`。
 
-### 阶段 2.2–2.6：后续界面交互迁移与验收（未开始）
+### 阶段 2.2：月日志与未来日志（已完成，等待审查）
+- 已完成月日志与月份切换、月度日历及日期跳转、月日志快速记录、月度待办查询、批量迁移事务；未来日志月份卡片、范围切换与快速记录；行内任务操作面板、完成/取消/重开/迁移/计划/移到未来，及迁移来源/目标双向关联维护。
+- 所有写入校验 `expectedRevision`；切换页面保留日期/月份/锚点/草稿/滚动位置；保存失败保留草稿与操作状态；不提前开发阶段 2.3 完整合集管理。
+
+### 阶段 2.3–2.6：后续界面交互迁移与验收（未开始）
 按功能切片迁移，每个切片独立提交，先补契约测试再迁移 UI：
-1. 顶部标签 + 日记/月日志/未来日志子页面切换（无多余弹窗）。
-2. 快速记录输入及 `• / ○ / –` 解析、日期选择、可选合集引用；条目类型说明。
-3. 行内编辑（点标题直接编辑、✓/×、点击外部提交、保持尺寸）、行内操作面板（迁移/计划/合集/归属事件、再次点击关闭、悬停态）。
-4. 任务/事件归属，事件分组二级展示，完成/取消/重开/迁移/双向关联。
-5. 合集页、合集内联批量编辑、索引搜索与目标跳转。
-6. 日/月反思草稿与滚动位置保持，跨日期/页面/保存失败重试。
+1. 合集页、合集内联批量编辑、合集引用、索引搜索与目标跳转（阶段 2.3）。
 7. 窗口自由缩放/多显示器几何、75%–200% 全局字体缩放、始终置顶、托盘、快捷键、单实例与后台行为。
 8. 全量对照验收后再考虑把新应用作为默认入口；Swift 应用保留为回归参照。
 
@@ -290,15 +306,14 @@ swift test
 - `--self-test`：351 项真实 AppKit 视图交互与布局检查通过，包含写保护横幅持续显示、重新载入/重新尝试迁移入口、保护状态下快速记录/反思/合集/未来日志修改控件禁用而窗口/页签仍可操作、原文件字节不变及结构不兼容写保护，验证界面交互未受影响。
 - 上述结果仅代表 macOS 本机 Swift 实现验证，不代表 Windows/Linux 或 Tauri 实现通过。
 
-### 6.2 共享契约、跨语言、时区与阶段 2.1 验收（本地 macOS 已实际执行）
+### 6.2 共享契约、跨语言、时区与阶段 2.1/2.2 验收（本地 macOS 已实际执行）
 
 - 共享 `fixtures/` 与 `fixtures/compat/cross-language-v1.json`：
   - Swift `CrossLanguageCompatibilityTests`（3 项）与 Rust `cross_language_compat.rs`（3 项）解码同一 manifest，分别断言：`v1-full.json` 的 UUID、毫秒 UTC 时间戳、任务/笔记/事件状态、合集引用、事件归属、迁移双链、日/月反思与 `legacyDetail.rawJSON` 历史内容完全一致；`todos-v1.json` + `weekly-plans-v1.json` 的导入数量、合集名称、迁移条目状态/位置/引用/只读摘要与原始 JSON 摘要一致；9 个失败/恢复样本（版本、未知字段、3 个未知枚举、3 个结构不兼容、损坏语法）的加载状态、`lastLoadIssue`、写保护类型、普通写入拒绝、原字节不变/损坏唯一备份一致。
   - 更细的往返、部分迁移重试、首次迁移失败锁、磁盘恢复重载、月度反思冲突合并与幂等测试同时存在于 Swift 与 Rust 各自测试中，读取同一组 fixture。
-- 契约：`desktodo-contracts` 的 5 项 Rust 测试校验提交的 `packages/contracts/src/index.ts` 与 Rust DTO 生成的 TypeScript 一致，验证 `JournalSnapshot` camelCase、`readOnly`/`dataMode`/`writable`/`revision`/`today`、`JournalDataMode`、`externalModification`、全部枚举、阶段 2.1 请求 DTO 与共享 fixture 字段表面。
-- 前端：16 项 Vitest 测试覆盖主窗口/标签与快捷键、日记条目分组、快速记录提交/类型/记录日期/失败保留/过期修订号刷新重试、IME 组合态 Enter 防护、完成任务/重开、删除确认与取消、日期切换、写保护/只读禁用、迁移重试/重载、加载失败重试与字体缩放/外观接口；`bridge/journal.ts` 只调用 Rust 命令，React 不含快速记录解析等业务规则副本。
-- 阶段 2.0 数据安全回归（Rust）：`safety_regressions` 9 项（NotLoaded 拒绝修改、只读有效/损坏/缺失/迁移不写入备份、外部修改/创建/删除拒绝过期覆盖、迁移前外部变化拒绝且不备份、时区迁移/索引/合集日期），`session_safety` 11 项（单实例锁、只读会话不创建/不持锁、显式加载与外部冲突拒绝、操作锁竞争、多线程并发写无丢失、并发迁移只执行一次、迁移重载外部日志、写保护拒绝、修订号拒绝过期提交/加载提交递增、批量事务一次提交与整体回滚），存储写入基础收尾单元测试 3 项（保存指纹来自写入字节与替换前二次核对、损坏恢复前外部修改阻止备份、只读损坏保留观察指纹），`timezone_compat` 5 项；`desktop` 数据路径模式 6 项（正式不播种、Demo 锁后独立播种一次且二次实例被拒、test 显式目录不播种且拒绝 Swift/Tauri 目录、readonly 不创建/修改、环境映射拒绝混用）。
-- 阶段 2.1 命令层与前端验证（仅 macOS 本地）：Rust workspace 合计 64 项（`desktodo-desktop` 命令层 7 项：符号解析/空白规范化/类型覆盖/记录日期、过期修订号拒绝、重启恢复、写保护拒绝、外部修改与重载恢复、只读拒绝、迁移重试、日期跨月跨年闰日与非法日期、Unix 下保存失败回滚；Windows 跳过 Unix 权限测试为 63 项）；前端 16 项 Vitest、TypeScript 检查、Vite 生产构建与 `tauri:build:debug` 通过；使用独立临时目录 `DESKTODO_TAURI_MODE=test` 启动截图确认紧凑主窗口渲染（仅产生会话锁，不触碰 Swift 用户数据）。`swift test`（49 项）与 `--self-test`（351 项）在 Swift 实现未改动的前提下于本阶段继续执行通过；Windows/Linux 与三平台完整结果以 GitHub Actions 对当前提交的实际记录为准，不在本地预先标记通过。
+- 契约：`desktodo-contracts` 的 6 项 Rust 测试校验提交的 `packages/contracts/src/index.ts` 与 Rust DTO 生成的 TypeScript 一致，验证 `JournalSnapshot` camelCase、`readOnly`/`dataMode`/`writable`/`revision`/`today`/`corruptBackupFileName`、`JournalDataMode`、`externalModification`、全部枚举、阶段 2.1/2.2 请求与视图 DTO、批量/迁移结果 DTO 与共享 fixture 字段表面。
+- 前端：34 项 Vitest 测试覆盖主窗口/标签与快捷键、日记条目分组、快速记录提交/类型/记录日期/失败保留/过期修订号刷新重试、IME 组合态 Enter 防护、完成任务/重开/取消/迁移/计划/移到未来、删除确认与取消、日期切换、月日志月份切换与日历、未来日志月份卡片与范围切换、行内操作面板（迁移目标、计划日期、移到未来、失败保留）、批量迁移、草稿与页面状态保持、写保护/只读禁用、迁移错误/部分失败/损坏备份/loadIssue 提示、跨午夜/激活日期刷新保留历史日期、迁移重试/重载、加载失败重试与字体缩放/外观接口；`bridge/journal.ts` 只调用 Rust 命令，React 不含快速记录解析等业务规则副本。
+- 阶段 2.1/2.2 命令层与前端验证（仅 macOS 本地）：Rust workspace 合计 75 项（`desktodo-desktop` 命令层 21 项，含阶段 2.1 符号解析/空白规范化/类型覆盖/记录日期、过期修订号拒绝、重启恢复、写保护拒绝、外部修改与重载恢复、只读拒绝、迁移重试、日期跨月跨年闰日；同锁快照与外部修改回归、启动迁移报告与部分失败/待重试/未阻止普通写入、路径符号链接与 `..` 回归、测试模式目录隔离；阶段 2.2 月/未来快速记录与修订号校验、取消/重开/迁移/移到未来状态流转与双向关联、批量任务迁移单次提交/过期拒绝/整体回滚、月历/未来范围/任务操作选项；`desktodo-storage-json` 37 项含同锁 `write/batch` 快照与锁保持回归；`desktodo-core` 11 项含月度未完成任务范围；`desktodo-contracts` 6 项；Unix 专属权限测试在 Windows 跳过）；`cargo clippy --workspace --all-targets -- -D warnings`、前端 34 项 Vitest、TypeScript 检查、Vite 生产构建与 `tauri:build:debug` 通过；使用独立临时目录 `DESKTODO_TAURI_MODE=test` 启动确认紧凑主窗口渲染且仅产生 `journal.json`、`instance.lock`、`journal.lock`，不触碰 Swift 用户数据。`swift test`（49 项）与 `--self-test`（351 项）在 Swift 实现未改动的前提下继续执行通过；Windows/Linux 与三平台完整结果以 GitHub Actions 对当前提交的实际记录为准，不在本地预先标记通过。
 
 ### 6.3 界面验收清单
 

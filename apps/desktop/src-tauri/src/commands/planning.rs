@@ -1,0 +1,1061 @@
+use super::journal::{parse_entry_id, write_snapshot_with};
+use crate::AppState;
+use desktodo_contracts::{
+    AddFutureEntryRequest, AddMonthlyEntryRequest, CancelEntryRequest, FutureRangeRequest,
+    FutureRangeView, JournalSnapshot, MigrateEntryRequest, MigrateMonthOpenTasksRequest,
+    MonthCalendarRequest, MonthCalendarView, MoveEntryRequest, ReopenEntryRequest,
+    TaskActionOptionsRequest, TaskActionOptionsView,
+};
+use desktodo_core::{parse_rapid_log, JournalEntryKind, JournalEntryLocation, JournalMonth};
+use desktodo_storage_json::{DataMode, JournalSession, SessionError};
+use std::path::Path;
+use tauri::State;
+
+fn validate_month(month: JournalMonth) -> Result<JournalMonth, String> {
+    if month.is_valid() {
+        Ok(month)
+    } else {
+        Err("月份格式无效".to_string())
+    }
+}
+
+struct CalendarEntryInput<'a> {
+    month: JournalMonth,
+    kind: JournalEntryKind,
+    raw_text: &'a str,
+}
+
+fn add_calendar_entry_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    expected_revision: u64,
+    input: CalendarEntryInput<'_>,
+    make_location: impl FnOnce(JournalMonth) -> JournalEntryLocation,
+) -> Result<JournalSnapshot, String> {
+    let month = validate_month(input.month)?;
+    let parsed =
+        parse_rapid_log(input.raw_text, input.kind).ok_or_else(|| "请输入有效内容".to_string())?;
+    write_snapshot_with(session, data_directory, mode, expected_revision, |store| {
+        let added = store.add_entry(parsed.kind, &parsed.text, make_location(month), &[], None);
+        if added.is_some() {
+            Ok(())
+        } else {
+            let message = store.last_save_error().unwrap_or("记录失败").to_string();
+            Err(SessionError::Rejected(message))
+        }
+    })
+}
+
+pub(crate) fn add_monthly_entry_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    request: AddMonthlyEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    add_calendar_entry_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        CalendarEntryInput {
+            month: request.month,
+            kind: request.kind,
+            raw_text: &request.raw_text,
+        },
+        |month| JournalEntryLocation::Monthly { month },
+    )
+}
+
+pub(crate) fn add_future_entry_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    request: AddFutureEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    add_calendar_entry_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        CalendarEntryInput {
+            month: request.month,
+            kind: request.kind,
+            raw_text: &request.raw_text,
+        },
+        |month| JournalEntryLocation::Future { month },
+    )
+}
+
+pub(crate) fn cancel_entry_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    request: CancelEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    let id = parse_entry_id(&request.entry_id).map_err(|error| error.to_string())?;
+    write_snapshot_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        |store| {
+            if store.cancel_entry(id) {
+                Ok(())
+            } else {
+                let message = store
+                    .last_save_error()
+                    .unwrap_or("无法取消任务")
+                    .to_string();
+                Err(SessionError::Rejected(message))
+            }
+        },
+    )
+}
+
+pub(crate) fn reopen_entry_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    request: ReopenEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    let id = parse_entry_id(&request.entry_id).map_err(|error| error.to_string())?;
+    write_snapshot_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        |store| {
+            if store.reopen_entry(id) {
+                Ok(())
+            } else {
+                let message = store
+                    .last_save_error()
+                    .unwrap_or("无法重开任务")
+                    .to_string();
+                Err(SessionError::Rejected(message))
+            }
+        },
+    )
+}
+
+pub(crate) fn migrate_entry_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    request: MigrateEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    let id = parse_entry_id(&request.entry_id).map_err(|error| error.to_string())?;
+    let destination = request
+        .destination
+        .into_location()
+        .map_err(|message| SessionError::Rejected(message).to_string())?;
+    write_snapshot_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        |store| {
+            if store.migrate_entry(id, destination.clone()).is_some() {
+                Ok(())
+            } else {
+                let message = store
+                    .last_save_error()
+                    .unwrap_or("无法迁移任务")
+                    .to_string();
+                Err(SessionError::Rejected(message))
+            }
+        },
+    )
+}
+
+pub(crate) fn move_entry_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    request: MoveEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    let id = parse_entry_id(&request.entry_id).map_err(|error| error.to_string())?;
+    let destination = request
+        .destination
+        .into_location()
+        .map_err(|message| SessionError::Rejected(message).to_string())?;
+    write_snapshot_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        |store| {
+            if store.move_entry(id, destination.clone()) {
+                Ok(())
+            } else {
+                let message = store
+                    .last_save_error()
+                    .unwrap_or("无法移动记录")
+                    .to_string();
+                Err(SessionError::Rejected(message))
+            }
+        },
+    )
+}
+
+/// Rust batch transaction: every open daily task in the selected month is
+/// migrated into the next month's monthly log, or the whole batch rolls back.
+pub(crate) fn migrate_month_open_tasks_with(
+    session: &JournalSession,
+    data_directory: &Path,
+    mode: DataMode,
+    request: MigrateMonthOpenTasksRequest,
+) -> Result<JournalSnapshot, String> {
+    let month = validate_month(request.month)?;
+    let next_month = month
+        .checked_adding_months(1)
+        .ok_or_else(|| "月份超出有效范围".to_string())?;
+    session
+        .batch_with_snapshot(
+            request.expected_revision,
+            |data, now| {
+                let ids: Vec<_> = data
+                    .open_tasks_in_month(month)
+                    .into_iter()
+                    .map(|entry| entry.id)
+                    .collect();
+                if ids.is_empty() {
+                    return Err(SessionError::Rejected("本月日记没有未完成任务".to_string()));
+                }
+                let destination = JournalEntryLocation::Monthly { month: next_month };
+                let mut migrated = 0usize;
+                for id in ids {
+                    if data.migrate_entry(id, destination.clone(), now).is_none() {
+                        return Err(SessionError::Rejected(format!(
+                            "批量迁移中断（已处理 {migrated} 项），已全部回滚"
+                        )));
+                    }
+                    migrated += 1;
+                }
+                Ok(migrated)
+            },
+            |store, _| JournalSnapshot::from_store_with_mode(store, data_directory, mode),
+        )
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn get_month_calendar_with(
+    session: &JournalSession,
+    request: MonthCalendarRequest,
+) -> Result<MonthCalendarView, String> {
+    validate_month(request.month)?;
+    let month = request
+        .month
+        .checked_adding_months(request.offset_months)
+        .filter(JournalMonth::is_valid)
+        .ok_or_else(|| "月份超出有效范围".to_string())?;
+    session
+        .snapshot(|store| MonthCalendarView::from_data(store.data(), store.today(), month))
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "月份格式无效".to_string())
+}
+
+#[tauri::command]
+pub fn add_monthly_entry(
+    state: State<'_, AppState>,
+    request: AddMonthlyEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    add_monthly_entry_with(
+        &state.session,
+        &state.data_directory,
+        state.data_mode,
+        request,
+    )
+}
+
+#[tauri::command]
+pub fn add_future_entry(
+    state: State<'_, AppState>,
+    request: AddFutureEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    add_future_entry_with(
+        &state.session,
+        &state.data_directory,
+        state.data_mode,
+        request,
+    )
+}
+
+#[tauri::command]
+pub fn cancel_entry(
+    state: State<'_, AppState>,
+    request: CancelEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    cancel_entry_with(
+        &state.session,
+        &state.data_directory,
+        state.data_mode,
+        request,
+    )
+}
+
+#[tauri::command]
+pub fn reopen_entry(
+    state: State<'_, AppState>,
+    request: ReopenEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    reopen_entry_with(
+        &state.session,
+        &state.data_directory,
+        state.data_mode,
+        request,
+    )
+}
+
+#[tauri::command]
+pub fn migrate_entry(
+    state: State<'_, AppState>,
+    request: MigrateEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    migrate_entry_with(
+        &state.session,
+        &state.data_directory,
+        state.data_mode,
+        request,
+    )
+}
+
+#[tauri::command]
+pub fn move_entry(
+    state: State<'_, AppState>,
+    request: MoveEntryRequest,
+) -> Result<JournalSnapshot, String> {
+    move_entry_with(
+        &state.session,
+        &state.data_directory,
+        state.data_mode,
+        request,
+    )
+}
+
+#[tauri::command]
+pub fn migrate_month_open_tasks(
+    state: State<'_, AppState>,
+    request: MigrateMonthOpenTasksRequest,
+) -> Result<JournalSnapshot, String> {
+    migrate_month_open_tasks_with(
+        &state.session,
+        &state.data_directory,
+        state.data_mode,
+        request,
+    )
+}
+
+#[tauri::command]
+pub fn get_month_calendar(
+    state: State<'_, AppState>,
+    request: MonthCalendarRequest,
+) -> Result<MonthCalendarView, String> {
+    get_month_calendar_with(&state.session, request)
+}
+
+#[tauri::command]
+pub fn get_future_range(request: FutureRangeRequest) -> Result<FutureRangeView, String> {
+    FutureRangeView::new(request.anchor, request.offset_ranges)
+}
+
+#[tauri::command]
+pub fn get_task_action_options(
+    request: TaskActionOptionsRequest,
+) -> Result<TaskActionOptionsView, String> {
+    TaskActionOptionsView::new(&request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::journal::{add_rapid_entry_with, toggle_task_completion_with};
+    use chrono::{TimeZone, Utc};
+    use desktodo_contracts::{
+        AddRapidEntryRequest, EntryDestination, JournalSnapshot, TaskActionPage,
+        ToggleTaskCompletionRequest,
+    };
+    use desktodo_core::{JournalEntryState, LocalTimeZone};
+    use desktodo_storage_json::DataMode;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    fn fixtures_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures")
+    }
+
+    fn fixed_time() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0)
+            .single()
+            .unwrap()
+    }
+
+    fn open_at(path: &Path, read_only: bool) -> JournalSession {
+        JournalSession::open(
+            path,
+            LocalTimeZone::fixed(480),
+            Arc::new(fixed_time) as desktodo_storage_json::Clock,
+            read_only,
+        )
+        .unwrap()
+    }
+
+    fn setup(journal: Option<&str>) -> (tempfile::TempDir, JournalSession, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.json");
+        if let Some(name) = journal {
+            fs::copy(fixtures_dir().join(name), &path).unwrap();
+        }
+        let session = open_at(&path, false);
+        session.load().unwrap();
+        (directory, session, path)
+    }
+
+    fn snapshot(session: &JournalSession, directory: &Path) -> JournalSnapshot {
+        session
+            .snapshot(|store| {
+                JournalSnapshot::from_store_with_mode(store, directory, DataMode::Test)
+            })
+            .unwrap()
+    }
+
+    fn add_daily(
+        session: &JournalSession,
+        directory: &Path,
+        revision: u64,
+        date: &str,
+        text: &str,
+    ) -> JournalSnapshot {
+        add_rapid_entry_with(
+            session,
+            directory,
+            DataMode::Test,
+            AddRapidEntryRequest {
+                expected_revision: revision,
+                page_date: date.to_string(),
+                kind: JournalEntryKind::Task,
+                raw_text: text.to_string(),
+                record_date: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn monthly_and_future_commands_parse_entries_and_validate_input() {
+        let (directory, session, _) = setup(None);
+        let initial = snapshot(&session, directory.path());
+
+        let monthly = add_monthly_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddMonthlyEntryRequest {
+                expected_revision: initial.revision,
+                month: JournalMonth::new(2026, 12),
+                kind: JournalEntryKind::Task,
+                raw_text: "月志目标".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(monthly.revision, initial.revision + 1);
+        let monthly_entry = monthly
+            .entries
+            .iter()
+            .find(|entry| entry.text == "月志目标")
+            .unwrap();
+        assert_eq!(monthly_entry.kind, JournalEntryKind::Task);
+        assert_eq!(monthly_entry.state, JournalEntryState::Open);
+        assert_eq!(
+            monthly_entry.location,
+            JournalEntryLocation::Monthly {
+                month: JournalMonth::new(2026, 12)
+            }
+        );
+
+        let future = add_future_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddFutureEntryRequest {
+                expected_revision: monthly.revision,
+                month: JournalMonth::new(2027, 1),
+                kind: JournalEntryKind::Task,
+                raw_text: "○ 产品发布".into(),
+            },
+        )
+        .unwrap();
+        let future_entry = future
+            .entries
+            .iter()
+            .find(|entry| entry.text == "产品发布")
+            .unwrap();
+        assert_eq!(future_entry.kind, JournalEntryKind::Event);
+        assert_eq!(
+            future_entry.location,
+            JournalEntryLocation::Future {
+                month: JournalMonth::new(2027, 1)
+            }
+        );
+
+        let before_error = future.revision;
+        let invalid_month = add_monthly_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddMonthlyEntryRequest {
+                expected_revision: before_error,
+                month: JournalMonth::new(2026, 13),
+                kind: JournalEntryKind::Task,
+                raw_text: "无效月份".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(invalid_month.contains("月份格式无效"));
+        let invalid_text = add_future_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddFutureEntryRequest {
+                expected_revision: before_error,
+                month: JournalMonth::new(2027, 1),
+                kind: JournalEntryKind::Task,
+                raw_text: "   ".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(invalid_text.contains("请输入有效内容"));
+        let stale = add_future_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddFutureEntryRequest {
+                expected_revision: initial.revision,
+                month: JournalMonth::new(2027, 1),
+                kind: JournalEntryKind::Task,
+                raw_text: "旧修订".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(stale.contains("界面数据已过期"));
+        let unchanged = snapshot(&session, directory.path());
+        assert_eq!(unchanged.revision, before_error);
+        assert_eq!(unchanged.entries.len(), 2);
+    }
+
+    #[test]
+    fn cancel_reopen_migrate_move_transitions_and_bidirectional_links() {
+        let (directory, session, _) = setup(None);
+        let loaded = snapshot(&session, directory.path());
+        let after_add = add_daily(
+            &session,
+            directory.path(),
+            loaded.revision,
+            "2026-12-23",
+            "任务A",
+        );
+        let source_id = after_add
+            .entries
+            .iter()
+            .find(|entry| entry.text == "任务A")
+            .unwrap()
+            .id
+            .to_string();
+
+        // Migrate/open task into the Future Log: source becomes scheduled and
+        // the new target is an open task linked back to the source.
+        let migrated = migrate_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateEntryRequest {
+                expected_revision: after_add.revision,
+                entry_id: source_id.clone(),
+                destination: EntryDestination::Future {
+                    month: JournalMonth::new(2027, 1),
+                },
+            },
+        )
+        .unwrap();
+        let source = migrated
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == source_id)
+            .unwrap();
+        assert_eq!(source.state, JournalEntryState::Scheduled);
+        let target_id = source
+            .migrated_to_id
+            .expect("source must link to target")
+            .to_string();
+        let target = migrated
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == target_id)
+            .unwrap();
+        assert_eq!(target.state, JournalEntryState::Open);
+        assert_eq!(target.text, "任务A");
+        assert_eq!(
+            target.migrated_from_id,
+            source.migrated_from_id.or(Some(source.id))
+        );
+        assert_eq!(
+            target.location,
+            JournalEntryLocation::Future {
+                month: JournalMonth::new(2027, 1)
+            }
+        );
+
+        // Moving the scheduled future task keeps the same id and restores open
+        // state when moved to a non-future monthly log.
+        let moved = move_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MoveEntryRequest {
+                expected_revision: migrated.revision,
+                entry_id: target_id.clone(),
+                destination: EntryDestination::Monthly {
+                    month: JournalMonth::new(2027, 2),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.entries.len(), migrated.entries.len());
+        let moved_target = moved
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == target_id)
+            .unwrap();
+        assert_eq!(moved_target.state, JournalEntryState::Open);
+        assert_eq!(
+            moved_target.location,
+            JournalEntryLocation::Monthly {
+                month: JournalMonth::new(2027, 2)
+            }
+        );
+        assert_eq!(
+            moved_target.migrated_from_id.map(|id| id.to_string()),
+            Some(source_id.clone())
+        );
+
+        // Move an open daily task into the future: same id becomes scheduled.
+        let after_second = add_daily(
+            &session,
+            directory.path(),
+            moved.revision,
+            "2026-12-23",
+            "任务B",
+        );
+        let second_id = after_second
+            .entries
+            .iter()
+            .find(|entry| entry.text == "任务B")
+            .unwrap()
+            .id
+            .to_string();
+        let moved_future = move_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MoveEntryRequest {
+                expected_revision: after_second.revision,
+                entry_id: second_id.clone(),
+                destination: EntryDestination::Future {
+                    month: JournalMonth::new(2027, 1),
+                },
+            },
+        )
+        .unwrap();
+        let second = moved_future
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == second_id)
+            .unwrap();
+        assert_eq!(second.state, JournalEntryState::Scheduled);
+        assert_eq!(moved_future.entries.len(), after_second.entries.len());
+
+        // Cancel and reopen an open task.
+        let after_third = add_daily(
+            &session,
+            directory.path(),
+            moved_future.revision,
+            "2026-12-23",
+            "任务C",
+        );
+        let third_id = after_third
+            .entries
+            .iter()
+            .find(|entry| entry.text == "任务C")
+            .unwrap()
+            .id
+            .to_string();
+        let cancelled = cancel_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            CancelEntryRequest {
+                expected_revision: after_third.revision,
+                entry_id: third_id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cancelled
+                .entries
+                .iter()
+                .find(|entry| entry.id.to_string() == third_id)
+                .unwrap()
+                .state,
+            JournalEntryState::Cancelled
+        );
+        let reopened = reopen_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            ReopenEntryRequest {
+                expected_revision: cancelled.revision,
+                entry_id: third_id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .entries
+                .iter()
+                .find(|entry| entry.id.to_string() == third_id)
+                .unwrap()
+                .state,
+            JournalEntryState::Open
+        );
+
+        // Completed task can be reopened; migrating into a monthly log marks
+        // the source migrated while the new target is open.
+        let completed = toggle_task_completion_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            ToggleTaskCompletionRequest {
+                expected_revision: reopened.revision,
+                entry_id: third_id.clone(),
+            },
+        )
+        .unwrap();
+        let reopened_completed = reopen_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            ReopenEntryRequest {
+                expected_revision: completed.revision,
+                entry_id: third_id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reopened_completed
+                .entries
+                .iter()
+                .find(|entry| entry.id.to_string() == third_id)
+                .unwrap()
+                .state,
+            JournalEntryState::Open
+        );
+        let monthly_migration = migrate_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateEntryRequest {
+                expected_revision: reopened_completed.revision,
+                entry_id: third_id.clone(),
+                destination: EntryDestination::Monthly {
+                    month: JournalMonth::new(2027, 3),
+                },
+            },
+        )
+        .unwrap();
+        let source_third = monthly_migration
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == third_id)
+            .unwrap();
+        assert_eq!(source_third.state, JournalEntryState::Migrated);
+        let monthly_target = monthly_migration
+            .entries
+            .iter()
+            .find(|entry| entry.id == source_third.migrated_to_id.unwrap())
+            .unwrap();
+        assert_eq!(monthly_target.state, JournalEntryState::Open);
+        assert_eq!(
+            monthly_target.location,
+            JournalEntryLocation::Monthly {
+                month: JournalMonth::new(2027, 3)
+            }
+        );
+        assert_eq!(
+            monthly_target.migrated_from_id.map(|id| id.to_string()),
+            Some(third_id.clone())
+        );
+
+        // Invalid transitions are rejected; moving/migrating to the same
+        // location or repeating migration leaves revision untouched.
+        let before_invalid = monthly_migration.revision;
+        let duplicate_migrate = migrate_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateEntryRequest {
+                expected_revision: before_invalid,
+                entry_id: third_id.clone(),
+                destination: EntryDestination::Monthly {
+                    month: JournalMonth::new(2027, 4),
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(duplicate_migrate.contains("无法迁移任务"));
+        let same_move = move_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MoveEntryRequest {
+                expected_revision: before_invalid,
+                entry_id: second_id.clone(),
+                destination: EntryDestination::Future {
+                    month: JournalMonth::new(2027, 1),
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(same_move.contains("无法移动记录"));
+        assert_eq!(
+            snapshot(&session, directory.path()).revision,
+            before_invalid
+        );
+    }
+
+    #[test]
+    fn batch_migrates_month_open_tasks_once_and_rolls_back_on_failure() {
+        let (directory, session, path) = setup(Some("journal/v1-full.json"));
+        let initial = snapshot(&session, directory.path());
+        assert_eq!(initial.entries.len(), 7);
+
+        let batch = migrate_month_open_tasks_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateMonthOpenTasksRequest {
+                expected_revision: initial.revision,
+                month: JournalMonth::new(2026, 12),
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.revision, initial.revision + 1);
+        assert_eq!(batch.entries.len(), 9);
+        let migrated_sources: Vec<_> = batch
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == JournalEntryKind::Task
+                    && entry.state == JournalEntryState::Migrated
+                    && entry.id.to_string() != "55555555-5555-4555-8555-555555555555"
+                    && matches!(entry.location, JournalEntryLocation::Daily { date } if JournalMonth::from_date(date) == JournalMonth::new(2026, 12))
+            })
+            .collect();
+        assert_eq!(migrated_sources.len(), 2);
+        for source in &migrated_sources {
+            let target_id = source.migrated_to_id.expect("source migrated link");
+            let target = batch
+                .entries
+                .iter()
+                .find(|entry| entry.id == target_id)
+                .expect("migrated target");
+            assert_eq!(target.state, JournalEntryState::Open);
+            assert_eq!(target.text, source.text);
+            assert_eq!(target.migrated_from_id, Some(source.id));
+            assert_eq!(
+                target.location,
+                JournalEntryLocation::Monthly {
+                    month: JournalMonth::new(2027, 1)
+                }
+            );
+        }
+        // Other entries in the month that are not open daily tasks stay put.
+        assert!(batch.entries.iter().any(|entry| entry.id.to_string()
+            == "22222222-2222-4222-8222-222222222222"
+            && entry.state == JournalEntryState::Open));
+        assert!(batch.entries.iter().any(|entry| entry.id.to_string()
+            == "88888888-8888-4888-8888-888888888888"
+            && entry.state == JournalEntryState::Completed));
+        assert!(batch.entries.iter().any(|entry| entry.id.to_string()
+            == "77777777-7777-4777-8777-777777777777"
+            && entry.state == JournalEntryState::Scheduled));
+
+        let stale = migrate_month_open_tasks_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateMonthOpenTasksRequest {
+                expected_revision: initial.revision,
+                month: JournalMonth::new(2026, 12),
+            },
+        )
+        .unwrap_err();
+        assert!(stale.contains("界面数据已过期"));
+        let empty = migrate_month_open_tasks_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateMonthOpenTasksRequest {
+                expected_revision: batch.revision,
+                month: JournalMonth::new(2026, 12),
+            },
+        )
+        .unwrap_err();
+        assert!(empty.contains("本月日记没有未完成任务"));
+        assert_eq!(
+            snapshot(&session, directory.path()).revision,
+            batch.revision
+        );
+
+        // Persisted batch survives a fresh session (one atomic commit).
+        drop(session);
+        let reopened = open_at(&path, false);
+        reopened.load().unwrap();
+        let persisted = snapshot(&reopened, directory.path());
+        assert_eq!(persisted.entries.len(), 9);
+        drop(reopened);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (failure_dir, failure_session, _) = setup(Some("journal/v1-full.json"));
+            let before = snapshot(&failure_session, failure_dir.path());
+            let bytes_before = fs::read(failure_dir.path().join("journal.json")).unwrap();
+            fs::set_permissions(failure_dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            let error = migrate_month_open_tasks_with(
+                &failure_session,
+                failure_dir.path(),
+                DataMode::Test,
+                MigrateMonthOpenTasksRequest {
+                    expected_revision: before.revision,
+                    month: JournalMonth::new(2026, 12),
+                },
+            )
+            .unwrap_err();
+            assert!(error.contains("保存失败"), "unexpected error: {error}");
+            fs::set_permissions(failure_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let after = snapshot(&failure_session, failure_dir.path());
+            assert_eq!(after.revision, before.revision);
+            assert_eq!(after.entries.len(), 7);
+            assert!(!after.entries.iter().any(|entry| entry
+                .migrated_from_id
+                .is_some_and(|id| id.to_string() == "33333333-3333-4333-8333-333333333333")));
+            assert_eq!(
+                fs::read(failure_dir.path().join("journal.json")).unwrap(),
+                bytes_before
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_future_range_and_action_options_use_rust_date_rules() {
+        let (directory, session, _) = setup(Some("journal/v1-full.json"));
+        let calendar = get_month_calendar_with(
+            &session,
+            MonthCalendarRequest {
+                month: JournalMonth::new(2026, 12),
+                offset_months: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(calendar.title, "2026年12月");
+        assert_eq!(calendar.iso, "2026-12");
+        assert_eq!(calendar.leading_empty_count, 1);
+        assert_eq!(calendar.days.len(), 31);
+        let by_day = |day: u32| calendar.days.iter().find(|entry| entry.day == day).unwrap();
+        assert!(by_day(23).is_today);
+        assert!(!by_day(23).has_entries);
+        assert!(by_day(23).has_activity, "daily reflection marks activity");
+        assert!(by_day(21).has_entries && by_day(21).has_activity);
+        assert!(by_day(24).has_entries);
+        assert!(!by_day(1).has_entries && !by_day(1).has_activity);
+        assert_eq!(by_day(24).date.date, "2026-12-24");
+
+        let previous = get_month_calendar_with(
+            &session,
+            MonthCalendarRequest {
+                month: JournalMonth::new(2026, 1),
+                offset_months: -1,
+            },
+        )
+        .unwrap();
+        assert_eq!(previous.iso, "2025-12");
+        let invalid = get_month_calendar_with(
+            &session,
+            MonthCalendarRequest {
+                month: JournalMonth::new(2026, 12),
+                offset_months: i32::MAX,
+            },
+        )
+        .unwrap_err();
+        assert!(invalid.contains("月份超出有效范围") || invalid.contains("月份格式无效"));
+
+        let range = FutureRangeView::new(JournalMonth::new(2026, 12), 0).unwrap();
+        assert_eq!(range.anchor, JournalMonth::new(2026, 12));
+        assert_eq!(range.range_title, "2026年12月 – 2027年5月");
+        assert_eq!(range.months.len(), 6);
+        assert_eq!(range.months[0].first_day.date, "2026-12-01");
+        assert_eq!(range.months[5].iso, "2027-05");
+        let next_range = FutureRangeView::new(JournalMonth::new(2026, 12), 1).unwrap();
+        assert_eq!(next_range.anchor, JournalMonth::new(2027, 6));
+        assert_eq!(next_range.range_title, "2027年6月 – 2027年11月");
+        assert!(FutureRangeView::new(JournalMonth::new(2026, 13), 0).is_err());
+        assert!(FutureRangeView::new(JournalMonth::new(2026, 12), i32::MAX).is_err());
+
+        let daily_options = TaskActionOptionsView::new(&TaskActionOptionsRequest {
+            reference_month: JournalMonth::new(2026, 12),
+            view_month: JournalMonth::new(2026, 12),
+            view_date: Some("2026-12-31".into()),
+            page: TaskActionPage::Daily,
+        })
+        .unwrap();
+        assert_eq!(daily_options.months.len(), 6);
+        assert_eq!(daily_options.months[0].iso, "2026-12");
+        assert_eq!(daily_options.months[5].iso, "2027-05");
+        assert_eq!(daily_options.default_date.date, "2027-01-01");
+        assert_eq!(daily_options.default_date.weekday, "星期五");
+        let monthly_options = TaskActionOptionsView::new(&TaskActionOptionsRequest {
+            reference_month: JournalMonth::new(2026, 12),
+            view_month: JournalMonth::new(2026, 12),
+            view_date: None,
+            page: TaskActionPage::Monthly,
+        })
+        .unwrap();
+        assert_eq!(monthly_options.default_date.date, "2027-01-01");
+        let future_options = TaskActionOptionsView::new(&TaskActionOptionsRequest {
+            reference_month: JournalMonth::new(2027, 1),
+            view_month: JournalMonth::new(2027, 2),
+            view_date: None,
+            page: TaskActionPage::Future,
+        })
+        .unwrap();
+        assert_eq!(future_options.months[0].iso, "2027-01");
+        assert_eq!(future_options.default_date.date, "2027-02-01");
+        assert!(TaskActionOptionsView::new(&TaskActionOptionsRequest {
+            reference_month: JournalMonth::new(2026, 12),
+            view_month: JournalMonth::new(2026, 12),
+            view_date: None,
+            page: TaskActionPage::Daily,
+        })
+        .is_err());
+        assert!(TaskActionOptionsView::new(&TaskActionOptionsRequest {
+            reference_month: JournalMonth::new(2026, 12),
+            view_month: JournalMonth::new(2027, 13),
+            view_date: Some("2026-12-31".into()),
+            page: TaskActionPage::Daily,
+        })
+        .is_err());
+        drop(directory);
+    }
+}

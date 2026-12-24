@@ -139,19 +139,18 @@ impl JournalData {
             .collect()
     }
 
+    /// Open tasks recorded in the Daily Log of `month`, matching the
+    /// Monthly Log's "本月日记未完成任务" query and batch migration source.
     pub fn open_tasks_in_month(&self, month: JournalMonth) -> Vec<&JournalEntry> {
         self.entries
             .iter()
             .filter(|entry| {
-                if !entry.is_open_task() {
-                    return false;
-                }
-                match &entry.location {
-                    JournalEntryLocation::Daily { date } => JournalMonth::from_date(*date) == month,
-                    JournalEntryLocation::Monthly { month: entry_month } => *entry_month == month,
-                    JournalEntryLocation::Future { .. }
-                    | JournalEntryLocation::Collection { .. } => false,
-                }
+                entry.is_open_task()
+                    && matches!(
+                        entry.location,
+                        JournalEntryLocation::Daily { date }
+                            if JournalMonth::from_date(date) == month
+                    )
             })
             .collect()
     }

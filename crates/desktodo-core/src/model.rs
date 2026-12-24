@@ -188,11 +188,24 @@ impl JournalMonth {
             .collect()
     }
 
-    pub fn adding_months(&self, months: i32) -> Self {
-        let total = self.year * 12 + (self.month as i32 - 1) + months;
+    pub fn checked_adding_months(&self, months: i32) -> Option<Self> {
+        if !self.is_valid() {
+            return None;
+        }
+        let total = i64::from(self.year) * 12 + i64::from(self.month - 1) + i64::from(months);
         let year = total.div_euclid(12);
         let month = total.rem_euclid(12) as u32 + 1;
-        Self { year, month }
+        if !(1..=9999).contains(&year) {
+            return None;
+        }
+        Some(Self {
+            year: year as i32,
+            month,
+        })
+    }
+
+    pub fn adding_months(&self, months: i32) -> Self {
+        self.checked_adding_months(months).unwrap_or(*self)
     }
 }
 
@@ -272,6 +285,13 @@ impl LocalDate {
 
     pub fn adding_days(&self, days: i64) -> Self {
         self.checked_adding_days(days).unwrap_or(*self)
+    }
+
+    /// Monday-based weekday index (0 = Monday, 6 = Sunday) for calendars.
+    pub fn weekday_index_from_monday(&self) -> Option<u32> {
+        use chrono::Datelike;
+        self.to_naive()
+            .map(|date| date.weekday().num_days_from_monday())
     }
 
     /// Chinese weekday label matching the Swift app's `JournalDateFormat`.

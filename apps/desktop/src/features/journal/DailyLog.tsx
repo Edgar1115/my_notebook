@@ -1,8 +1,21 @@
-import type { JournalEntry, JournalSnapshot, LocalDateView } from "@desktodo/contracts";
-import type { RapidDraft } from "../../app/uiState";
+import { Fragment } from "react";
+import type {
+  EntryDestination,
+  JournalEntry,
+  JournalSnapshot,
+  LocalDateView,
+} from "@desktodo/contracts";
+import { monthFromDate, type RapidDraft } from "../../app/uiState";
+import { InlineActionPanel } from "./InlineActionPanel";
 import { JournalEntryRow } from "./JournalEntryRow";
 import { RapidLogPanel } from "./RapidLogPanel";
-import type { Feedback, RapidLogSubmission } from "./types";
+import type {
+  Feedback,
+  InlineAction,
+  JournalActions,
+  RapidLogSubmission,
+} from "./types";
+import { useInlinePalette } from "./useInlinePalette";
 
 interface DisplayEntry {
   entry: JournalEntry;
@@ -42,12 +55,11 @@ export function DailyLog({
   onDraftChange,
   busy,
   feedback,
+  actions,
   onShiftDate,
   onSelectDate,
   onGoToday,
   onSubmitRapid,
-  onToggleTask,
-  onDeleteEntry,
 }: {
   snapshot: JournalSnapshot;
   dateView: LocalDateView;
@@ -55,13 +67,14 @@ export function DailyLog({
   onDraftChange: (patch: Partial<RapidDraft>) => void;
   busy: boolean;
   feedback: Feedback | null;
+  actions: JournalActions;
   onShiftDate: (offsetDays: number) => void;
   onSelectDate: (date: string) => void;
   onGoToday: () => void;
   onSubmitRapid: (input: RapidLogSubmission) => Promise<boolean>;
-  onToggleTask: (entryId: string) => void;
-  onDeleteEntry: (entryId: string) => void;
 }) {
+  const { palette, togglePalette, closePalette, retryPalette } =
+    useInlinePalette(actions.loadTaskActionOptions);
   const dailyEntries = snapshot.entries.filter(
     (entry) =>
       entry.location.kind === "daily" && entry.location.date === dateView.date,
@@ -76,6 +89,46 @@ export function DailyLog({
   const recordTitle = isToday
     ? "今日记录"
     : `${dateView.longDate.split(" · ")[0]}记录`;
+
+  function openPalette(entry: JournalEntry, action: InlineAction) {
+    const viewMonth = monthFromDate(dateView.date);
+    const referenceMonth =
+      entry.location.kind === "daily"
+        ? monthFromDate(entry.location.date)
+        : viewMonth;
+    togglePalette(entry, action, {
+      referenceMonth,
+      viewMonth,
+      viewDate: dateView.date,
+      page: "daily",
+    });
+  }
+
+  async function completeEntry(id: string) {
+    if (await actions.completeTask(id)) closePalette();
+  }
+  async function reopenEntry(id: string) {
+    if (await actions.reopenTask(id)) closePalette();
+  }
+  async function cancelEntry(id: string) {
+    if (await actions.cancelTask(id)) closePalette();
+  }
+  async function deleteEntry(id: string) {
+    if (await actions.deleteEntry(id)) closePalette();
+  }
+
+  async function pickDestination(
+    destination: EntryDestination,
+    action: InlineAction,
+  ) {
+    const entryId = palette?.entryId;
+    if (!entryId) return;
+    const accepted =
+      action === "move"
+        ? await actions.moveEntry(entryId, destination)
+        : await actions.migrateEntry(entryId, destination);
+    if (accepted) closePalette();
+  }
 
   return (
     <section className="page daily-page" aria-label="日记">
@@ -157,17 +210,51 @@ export function DailyLog({
       ) : (
         <div className="entry-list">
           {displayEntries.map(({ entry, nested }) => (
-            <JournalEntryRow
-              key={entry.id}
-              entry={entry}
-              nested={nested}
-              writable={writable}
-              busy={busy}
-              entriesById={entriesById}
-              collectionNames={collectionNames}
-              onToggle={onToggleTask}
-              onDelete={onDeleteEntry}
-            />
+            <Fragment key={entry.id}>
+              <JournalEntryRow
+                entry={entry}
+                nested={nested}
+                writable={writable}
+                busy={busy}
+                entriesById={entriesById}
+                collectionNames={collectionNames}
+                onComplete={(id) => void completeEntry(id)}
+                onReopen={(id) => void reopenEntry(id)}
+                onCancel={(id) => void cancelEntry(id)}
+                onMigrate={(id) => openPalette(entry, "migrate")}
+                onPlan={(id) => openPalette(entry, "plan")}
+                onDelete={(id) => void deleteEntry(id)}
+              />
+              {palette?.entryId === entry.id ? (
+                <InlineActionPanel
+                  key={`${palette.entryId}-${palette.action}`}
+                  entry={entry}
+                  action={palette.action}
+                  options={palette.options}
+                  loading={palette.loading}
+                  error={palette.error}
+                  disabled={!writable}
+                  busy={busy}
+                  onCancel={closePalette}
+                  onRetry={retryPalette}
+                  onPickDate={(date) =>
+                    void pickDestination({ kind: "daily", date }, palette.action)
+                  }
+                  onPickMonthly={(month) =>
+                    void pickDestination(
+                      { kind: "monthly", month },
+                      palette.action,
+                    )
+                  }
+                  onPickFuture={(month) =>
+                    void pickDestination(
+                      { kind: "future", month },
+                      palette.action,
+                    )
+                  }
+                />
+              ) : null}
+            </Fragment>
           ))}
         </div>
       )}

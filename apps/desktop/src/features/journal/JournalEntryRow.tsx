@@ -15,22 +15,6 @@ const STATE_SIGNIFIER: Record<string, string> = {
   scheduled: "<",
 };
 
-function shortLocation(
-  location: JournalEntryLocation,
-  collectionNames: Map<string, string>,
-): string {
-  switch (location.kind) {
-    case "daily":
-      return "日记";
-    case "monthly":
-      return `${location.month.year}年${location.month.month}月月志`;
-    case "future":
-      return `${location.month.year}年${location.month.month}月未来志`;
-    case "collection":
-      return `合集「${collectionNames.get(location.collectionId) ?? "已删除"}」`;
-  }
-}
-
 function locationTitle(
   location: JournalEntryLocation,
   collectionNames: Map<string, string>,
@@ -107,20 +91,32 @@ function detailText(
 export function JournalEntryRow({
   entry,
   nested,
+  extraDetail,
   writable,
   busy,
   entriesById,
   collectionNames,
-  onToggle,
+  onComplete,
+  onReopen,
+  onCancel,
+  onMigrate,
+  onPlan,
+  onMove,
   onDelete,
 }: {
   entry: JournalEntry;
   nested: boolean;
+  extraDetail?: string;
   writable: boolean;
   busy: boolean;
   entriesById: Map<string, JournalEntry>;
   collectionNames: Map<string, string>;
-  onToggle: (entryId: string) => void;
+  onComplete?: (entryId: string) => void;
+  onReopen?: (entryId: string) => void;
+  onCancel?: (entryId: string) => void;
+  onMigrate?: (entryId: string) => void;
+  onPlan?: (entryId: string) => void;
+  onMove?: (entryId: string) => void;
   onDelete: (entryId: string) => void;
 }) {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -135,12 +131,21 @@ export function JournalEntryRow({
   const symbol = `${KIND_SYMBOL[entry.kind] ?? ""}${
     entry.kind === "task" ? (STATE_SIGNIFIER[entry.state] ?? "") : ""
   }`;
-  const detail = detailText(entry, entriesById, collectionNames);
+  const computedDetail = detailText(entry, entriesById, collectionNames);
+  const detail = [extraDetail, computedDetail]
+    .filter((part): part is string => Boolean(part))
+    .join(" · ");
+  const isOpenTask = entry.kind === "task" && entry.state === "open";
+  const canReopen =
+    entry.kind === "task" &&
+    (entry.state === "completed" || entry.state === "cancelled");
 
   return (
     <article
       className={`entry-row${nested ? " nested" : ""}`}
       data-testid={`entry-${entry.id}`}
+      data-state={entry.state}
+      data-kind={entry.kind}
     >
       <span
         className={`entry-symbol symbol-${entry.kind} state-${entry.state}`}
@@ -180,24 +185,64 @@ export function JournalEntryRow({
         </div>
       ) : (
         <div className="entry-actions">
-          {entry.kind === "task" && entry.state === "open" ? (
+          {isOpenTask && onComplete ? (
             <button
               type="button"
               className="pill-button"
               disabled={disabled}
-              onClick={() => onToggle(entry.id)}
+              onClick={() => onComplete(entry.id)}
             >
               完成
             </button>
           ) : null}
-          {entry.kind === "task" && entry.state === "completed" ? (
+          {isOpenTask && onCancel ? (
             <button
               type="button"
               className="pill-button"
               disabled={disabled}
-              onClick={() => onToggle(entry.id)}
+              onClick={() => onCancel(entry.id)}
             >
-              重开
+              取消
+            </button>
+          ) : null}
+          {isOpenTask && onMigrate ? (
+            <button
+              type="button"
+              className="pill-button"
+              disabled={disabled}
+              onClick={() => onMigrate(entry.id)}
+            >
+              迁移
+            </button>
+          ) : null}
+          {isOpenTask && onPlan ? (
+            <button
+              type="button"
+              className="pill-button"
+              disabled={disabled}
+              onClick={() => onPlan(entry.id)}
+            >
+              计划
+            </button>
+          ) : null}
+          {canReopen && onReopen ? (
+            <button
+              type="button"
+              className="pill-button"
+              disabled={disabled}
+              onClick={() => onReopen(entry.id)}
+            >
+              {entry.state === "cancelled" ? "恢复" : "重开"}
+            </button>
+          ) : null}
+          {onMove ? (
+            <button
+              type="button"
+              className="pill-button"
+              disabled={disabled}
+              onClick={() => onMove(entry.id)}
+            >
+              移到
             </button>
           ) : null}
           <button

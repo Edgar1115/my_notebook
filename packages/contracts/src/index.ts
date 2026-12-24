@@ -117,6 +117,88 @@ export interface DeleteEntryRequest {
   expectedRevision: number;
   entryId: string;
 }
+export interface AddMonthlyEntryRequest {
+  expectedRevision: number;
+  month: JournalMonth;
+  kind: JournalEntryKind;
+  rawText: string;
+}
+export interface AddFutureEntryRequest {
+  expectedRevision: number;
+  month: JournalMonth;
+  kind: JournalEntryKind;
+  rawText: string;
+}
+export interface CancelEntryRequest {
+  expectedRevision: number;
+  entryId: string;
+}
+export interface ReopenEntryRequest {
+  expectedRevision: number;
+  entryId: string;
+}
+export type EntryDestination =
+  | { kind: "daily"; date: string }
+  | { kind: "monthly"; month: JournalMonth }
+  | { kind: "future"; month: JournalMonth };
+export interface MigrateEntryRequest {
+  expectedRevision: number;
+  entryId: string;
+  destination: EntryDestination;
+}
+export interface MoveEntryRequest {
+  expectedRevision: number;
+  entryId: string;
+  destination: EntryDestination;
+}
+export interface MigrateMonthOpenTasksRequest {
+  expectedRevision: number;
+  month: JournalMonth;
+}
+export interface MonthCalendarRequest {
+  month: JournalMonth;
+  offsetMonths: number;
+}
+export interface MonthCalendarDayView {
+  date: LocalDateView;
+  day: number;
+  isToday: boolean;
+  hasEntries: boolean;
+  hasActivity: boolean;
+}
+export interface MonthCalendarView {
+  month: JournalMonth;
+  iso: string;
+  title: string;
+  leadingEmptyCount: number;
+  days: MonthCalendarDayView[];
+}
+export interface MonthInfoView {
+  month: JournalMonth;
+  iso: string;
+  title: string;
+  firstDay: LocalDateView;
+}
+export interface FutureRangeRequest {
+  anchor: JournalMonth;
+  offsetRanges: number;
+}
+export interface FutureRangeView {
+  anchor: JournalMonth;
+  months: MonthInfoView[];
+  rangeTitle: string;
+}
+export type TaskActionPage = "daily" | "monthly" | "future";
+export interface TaskActionOptionsRequest {
+  referenceMonth: JournalMonth;
+  viewMonth: JournalMonth;
+  viewDate: string | null;
+  page: TaskActionPage;
+}
+export interface TaskActionOptionsView {
+  months: MonthInfoView[];
+  defaultDate: LocalDateView;
+}
 export interface ShiftLocalDateRequest {
   date: string;
   offsetDays: number;
@@ -163,4 +245,14 @@ export const COMMANDS = {
   deleteEntry: "delete_entry",
   shiftLocalDate: "shift_local_date",
   getStartupMigrationReport: "get_startup_migration_report",
+  addMonthlyEntry: "add_monthly_entry",
+  addFutureEntry: "add_future_entry",
+  cancelEntry: "cancel_entry",
+  reopenEntry: "reopen_entry",
+  migrateEntry: "migrate_entry",
+  moveEntry: "move_entry",
+  migrateMonthOpenTasks: "migrate_month_open_tasks",
+  getMonthCalendar: "get_month_calendar",
+  getFutureRange: "get_future_range",
+  getTaskActionOptions: "get_task_action_options",
 } as const;

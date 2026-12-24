@@ -6,21 +6,36 @@ import {
   useState,
 } from "react";
 import type {
+  EntryDestination,
+  JournalMonth,
   JournalSnapshot,
+  LocalDateView,
   MigrationReportView,
+  TaskActionOptionsRequest,
+  TaskActionOptionsView,
 } from "@desktodo/contracts";
 import { useAppearanceSettings } from "./app/appearance";
 import { millisecondsUntilNextLocalMidnight } from "./app/dateRefresh";
 import {
   dailyDraftScope,
+  futureDraftScope,
+  monthFromDate,
+  monthlyDraftScope,
   selectDraft,
   useJournalUiState,
   type JournalMode,
   type PrimaryTab,
+  type RapidDraft,
 } from "./app/uiState";
 import { tauriJournalBridge, type JournalBridge } from "./bridge/journal";
 import { DailyLog } from "./features/journal/DailyLog";
-import type { Feedback, RapidLogSubmission } from "./features/journal/types";
+import { FutureLog } from "./features/journal/FutureLog";
+import { MonthlyLog } from "./features/journal/MonthlyLog";
+import type {
+  Feedback,
+  JournalActions,
+  RapidLogSubmission,
+} from "./features/journal/types";
 
 const PRIMARY_TABS: { id: PrimaryTab; label: string }[] = [
   { id: "journal", label: "日志" },
@@ -194,6 +209,8 @@ export function App({
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
+  const snapshotRef = useRef<JournalSnapshot | null>(snapshot);
+  snapshotRef.current = snapshot;
   const lastTodayRef = useRef<string | null>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
 
@@ -334,7 +351,8 @@ export function App({
   }
 
   async function requestDate(date: string, offsetDays: number) {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const next = await bridge.shiftLocalDate({ date, offsetDays });
@@ -343,14 +361,42 @@ export function App({
     } catch (error: unknown) {
       setFeedback({ tone: "error", text: errorMessage(error) });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
+  const runMutation = useCallback(
+    async (
+      operation: (expectedRevision: number) => Promise<JournalSnapshot>,
+      options?: { feedback?: Feedback | null },
+    ): Promise<boolean> => {
+      const current = snapshotRef.current;
+      if (!current || busyRef.current) return false;
+      busyRef.current = true;
+      setBusy(true);
+      try {
+        const next = await operation(current.revision);
+        setSnapshot(next);
+        setFeedback(options?.feedback ?? null);
+        return true;
+      } catch (error: unknown) {
+        setFeedback({ tone: "error", text: errorMessage(error) });
+        await resyncSnapshot();
+        return false;
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    },
+    [resyncSnapshot],
+  );
+
   async function handleAddRapid(input: RapidLogSubmission): Promise<boolean> {
-    if (!snapshot || !dailyDate || busy) return false;
+    if (!snapshot || !dailyDate || busyRef.current) return false;
     const pageDate = dailyDate.date;
     const scope = dailyDraftScope(pageDate);
+    busyRef.current = true;
     setBusy(true);
     try {
       const next = await bridge.addRapidEntry({
@@ -379,48 +425,14 @@ export function App({
       await resyncSnapshot();
       return false;
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleToggleTask(entryId: string) {
-    if (!snapshot || busy) return;
-    setBusy(true);
-    try {
-      const next = await bridge.toggleTaskCompletion({
-        expectedRevision: snapshot.revision,
-        entryId,
-      });
-      setSnapshot(next);
-      setFeedback(null);
-    } catch (error: unknown) {
-      setFeedback({ tone: "error", text: errorMessage(error) });
-      await resyncSnapshot();
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDeleteEntry(entryId: string) {
-    if (!snapshot || busy) return;
-    setBusy(true);
-    try {
-      const next = await bridge.deleteEntry({
-        expectedRevision: snapshot.revision,
-        entryId,
-      });
-      setSnapshot(next);
-      setFeedback(null);
-    } catch (error: unknown) {
-      setFeedback({ tone: "error", text: errorMessage(error) });
-      await resyncSnapshot();
-    } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleProtectionAction() {
-    if (!snapshot?.writeProtection || busy) return;
+    if (!snapshot?.writeProtection || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       if (snapshot.writeProtection.canRetryMigration) {
@@ -436,6 +448,7 @@ export function App({
       setFeedback({ tone: "error", text: errorMessage(error) });
       await resyncSnapshot();
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -449,6 +462,90 @@ export function App({
       top: area.scrollTop,
     });
   }
+
+  function openDailyFromMonthly(date: LocalDateView) {
+    dispatch({ type: "setDailyDate", date });
+    dispatch({ type: "setJournalMode", mode: "daily" });
+    setFeedback(null);
+  }
+
+  const actions: JournalActions = {
+    completeTask: (entryId) =>
+      runMutation((expectedRevision) =>
+        bridge.toggleTaskCompletion({ expectedRevision, entryId }),
+      ),
+    reopenTask: (entryId) =>
+      runMutation((expectedRevision) =>
+        bridge.reopenEntry({ expectedRevision, entryId }),
+      ),
+    cancelTask: (entryId) =>
+      runMutation((expectedRevision) =>
+        bridge.cancelEntry({ expectedRevision, entryId }),
+      ),
+    deleteEntry: (entryId) =>
+      runMutation((expectedRevision) =>
+        bridge.deleteEntry({ expectedRevision, entryId }),
+      ),
+    migrateEntry: (entryId: string, destination: EntryDestination) =>
+      runMutation((expectedRevision) =>
+        bridge.migrateEntry({ expectedRevision, entryId, destination }),
+      ),
+    moveEntry: (entryId: string, destination: EntryDestination) =>
+      runMutation((expectedRevision) =>
+        bridge.moveEntry({ expectedRevision, entryId, destination }),
+      ),
+    migrateMonthOpenTasks: (month: JournalMonth, count: number) =>
+      runMutation(
+        (expectedRevision) =>
+          bridge.migrateMonthOpenTasks({ expectedRevision, month }),
+        {
+          feedback: {
+            tone: "info",
+            text: `已迁移 ${count} 条未完成任务到下月月日志`,
+          },
+        },
+      ),
+    addMonthlyEntry: async (month: JournalMonth, input: RapidLogSubmission) => {
+      const accepted = await runMutation((expectedRevision) =>
+        bridge.addMonthlyEntry({
+          expectedRevision,
+          month,
+          kind: input.kind,
+          rawText: input.rawText,
+        }),
+      );
+      if (accepted) {
+        dispatch({
+          type: "clearDraftIfSubmitted",
+          scope: monthlyDraftScope(month),
+          submittedText: input.rawText,
+        });
+      }
+      return accepted;
+    },
+    addFutureEntry: async (month: JournalMonth, input: RapidLogSubmission) => {
+      const accepted = await runMutation((expectedRevision) =>
+        bridge.addFutureEntry({
+          expectedRevision,
+          month,
+          kind: input.kind,
+          rawText: input.rawText,
+        }),
+      );
+      if (accepted) {
+        dispatch({
+          type: "clearDraftIfSubmitted",
+          scope: futureDraftScope(month),
+          submittedText: input.rawText,
+        });
+      }
+      return accepted;
+    },
+    loadTaskActionOptions: (request: TaskActionOptionsRequest): Promise<TaskActionOptionsView> =>
+      bridge.getTaskActionOptions(request),
+    loadMonthCalendar: (request) => bridge.getMonthCalendar(request),
+    loadFutureRange: (request) => bridge.getFutureRange(request),
+  };
 
   if (loadError) {
     return (
@@ -476,6 +573,9 @@ export function App({
 
   const [todayYear, todayMonth, todayDay] = snapshot.today.date.split("-");
   const dailyDraft = selectDraft(ui, dailyDraftScope(dailyDate.date));
+  const monthlyMonth = ui.monthlyMonth ?? monthFromDate(dailyDate.date);
+  const futureAnchor = ui.futureAnchor ?? monthFromDate(dailyDate.date);
+  const monthlyDraft = selectDraft(ui, monthlyDraftScope(monthlyMonth));
 
   return (
     <main
@@ -538,7 +638,7 @@ export function App({
         ref={scrollAreaRef}
         onScroll={changeScrollPosition}
       >
-        {feedback && (activeTab !== "journal" || journalMode !== "daily") ? (
+        {feedback && activeTab !== "journal" ? (
           <p
             className={`feedback feedback-${feedback.tone}`}
             role={feedback.tone === "error" ? "alert" : "status"}
@@ -579,17 +679,53 @@ export function App({
                 }
                 busy={busy}
                 feedback={feedback}
+                actions={actions}
                 onShiftDate={(offsetDays) => void requestDate(dailyDate.date, offsetDays)}
                 onSelectDate={(date) => void requestDate(date, 0)}
                 onGoToday={() => void requestDate(snapshot.today.date, 0)}
                 onSubmitRapid={handleAddRapid}
-                onToggleTask={(entryId) => void handleToggleTask(entryId)}
-                onDeleteEntry={(entryId) => void handleDeleteEntry(entryId)}
               />
             ) : journalMode === "monthly" ? (
-              <PlaceholderPage title="月日志" message="月日志将在后续阶段迁移。" />
+              <MonthlyLog
+                snapshot={snapshot}
+                month={monthlyMonth}
+                draft={monthlyDraft}
+                onDraftChange={(patch) =>
+                  dispatch({
+                    type: "updateDraft",
+                    scope: monthlyDraftScope(monthlyMonth),
+                    patch,
+                  })
+                }
+                busy={busy}
+                feedback={feedback}
+                actions={actions}
+                onChangeMonth={(month) => {
+                  dispatch({ type: "setMonthlyMonth", month });
+                  setFeedback(null);
+                }}
+                onOpenDaily={openDailyFromMonthly}
+              />
             ) : (
-              <PlaceholderPage title="未来日志" message="未来日志将在后续阶段迁移。" />
+              <FutureLog
+                snapshot={snapshot}
+                anchor={futureAnchor}
+                drafts={ui.drafts}
+                onDraftChange={(month: JournalMonth, patch: Partial<RapidDraft>) =>
+                  dispatch({
+                    type: "updateDraft",
+                    scope: futureDraftScope(month),
+                    patch,
+                  })
+                }
+                busy={busy}
+                feedback={feedback}
+                actions={actions}
+                onChangeAnchor={(month) => {
+                  dispatch({ type: "setFutureAnchor", month });
+                  setFeedback(null);
+                }}
+              />
             )}
           </>
         ) : activeTab === "collections" ? (

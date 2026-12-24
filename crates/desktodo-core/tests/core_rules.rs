@@ -461,3 +461,77 @@ fn reflections_index_and_search_match_swift_rules() {
     assert_eq!(monthly_search[0].target, JournalIndexTarget::Monthly(month));
     assert!(journal.index_items("不存在的关键字", 0).is_empty());
 }
+
+#[test]
+fn monthly_open_task_query_only_includes_daily_tasks_in_the_month() {
+    let mut journal = JournalData::default();
+    let now = Utc
+        .with_ymd_and_hms(2026, 12, 23, 12, 0, 0)
+        .single()
+        .unwrap();
+    let day = |d| LocalDate::new(2026, 12, d);
+    let monthly = JournalMonth::new(2026, 12);
+    let daily_open = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "daily open",
+            JournalEntryLocation::Daily { date: day(22) },
+            &[],
+            None,
+            now,
+        )
+        .unwrap();
+    let daily_done = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "daily done",
+            JournalEntryLocation::Daily { date: day(23) },
+            &[],
+            None,
+            now,
+        )
+        .unwrap();
+    assert!(journal.toggle_task_completion(daily_done.id, now));
+    let monthly_open = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "monthly open",
+            JournalEntryLocation::Monthly { month: monthly },
+            &[],
+            None,
+            now,
+        )
+        .unwrap();
+    let future_open = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "future open",
+            JournalEntryLocation::Future { month: monthly },
+            &[],
+            None,
+            now,
+        )
+        .unwrap();
+    let other_month = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "other month",
+            JournalEntryLocation::Daily {
+                date: LocalDate::new(2026, 11, 30),
+            },
+            &[],
+            None,
+            now,
+        )
+        .unwrap();
+    let ids: Vec<_> = journal
+        .open_tasks_in_month(monthly)
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(ids, vec![daily_open.id]);
+    assert!(!ids.contains(&daily_done.id));
+    assert!(!ids.contains(&monthly_open.id));
+    assert!(!ids.contains(&future_open.id));
+    assert!(!ids.contains(&other_month.id));
+}

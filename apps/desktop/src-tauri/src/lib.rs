@@ -80,7 +80,17 @@ pub fn run() {
             commands::journal::add_rapid_entry,
             commands::journal::toggle_task_completion,
             commands::journal::delete_entry,
-            commands::journal::shift_local_date
+            commands::journal::shift_local_date,
+            commands::planning::add_monthly_entry,
+            commands::planning::add_future_entry,
+            commands::planning::cancel_entry,
+            commands::planning::reopen_entry,
+            commands::planning::migrate_entry,
+            commands::planning::move_entry,
+            commands::planning::migrate_month_open_tasks,
+            commands::planning::get_month_calendar,
+            commands::planning::get_future_range,
+            commands::planning::get_task_action_options
         ])
         .run(tauri::generate_context!())
         .expect("error while running DeskTodo Tauri preview");

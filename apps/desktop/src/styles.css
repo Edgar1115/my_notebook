@@ -43,6 +43,7 @@ body {
 
 button,
 input,
+select,
 textarea {
   font: inherit;
   color: inherit;
@@ -746,6 +747,245 @@ button:disabled {
   flex-wrap: wrap;
   gap: 0.35rem;
   margin-top: 0.15rem;
+}
+
+/* Monthly log */
+
+.month-title,
+.range-title {
+  margin: 0.25rem 0 0.05rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.month-nav,
+.range-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.month-calendar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem;
+  border: 1px solid var(--hairline);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  min-width: 0;
+}
+
+.calendar-weekdays,
+.calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  column-gap: 2px;
+  row-gap: 2px;
+}
+
+.calendar-weekday {
+  text-align: center;
+  font-size: 0.625rem;
+  line-height: 1.5;
+  color: var(--ink-tertiary);
+  padding: 0.1rem 0;
+}
+
+.calendar-empty {
+  min-height: 2.75rem;
+}
+
+.calendar-day {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.08rem;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0.15rem 0;
+  border: 1px solid transparent;
+  border-radius: 0.4375rem;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.calendar-day:hover {
+  background: var(--row-hover);
+}
+
+.calendar-day.has-activity.has-entries {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.calendar-day.has-activity.activity-only {
+  background: var(--paper-shade);
+  color: var(--ink-secondary);
+}
+
+.calendar-day.is-today {
+  border-color: rgba(31, 68, 230, 0.75);
+}
+
+.calendar-day.has-entries.is-today {
+  color: var(--accent);
+}
+
+.calendar-day-number {
+  pointer-events: none;
+}
+
+.calendar-entry-dot {
+  width: 0.25rem;
+  height: 0.25rem;
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.1rem;
+}
+
+.inline-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.1rem 0;
+  color: var(--danger);
+  font-size: 0.6875rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+/* Future log */
+
+.future-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.future-month-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.625rem;
+  border: 1px solid var(--hairline);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  min-width: 0;
+}
+
+.future-month-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.future-month-title {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.future-month-count {
+  flex: none;
+  font-size: 0.6875rem;
+  line-height: 1.45;
+  color: var(--ink-tertiary);
+  white-space: nowrap;
+}
+
+/* Inline task action palette */
+
+.inline-palette {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.75rem;
+  border: 1px solid rgba(31, 68, 230, 0.35);
+  border-radius: 0.75rem;
+  background: rgba(230, 235, 254, 0.72);
+  min-width: 0;
+}
+
+.palette-title {
+  margin: 0;
+  font-size: 0.78125rem;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.palette-hint,
+.palette-status,
+.palette-error {
+  margin: 0;
+  font-size: 0.6875rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.palette-hint {
+  color: var(--ink-secondary);
+}
+
+.palette-status {
+  color: var(--accent);
+}
+
+.palette-error {
+  color: var(--danger);
+}
+
+.palette-date-row,
+.palette-month-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.palette-label {
+  font-size: 0.6875rem;
+  color: var(--ink-secondary);
+}
+
+.palette-select {
+  flex: 1 1 8rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.palette-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
 }
 
 /* Placeholder pages */
