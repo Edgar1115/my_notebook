@@ -21,7 +21,7 @@ struct FrameState: Codable, Equatable {
 
 struct AppSettings: Codable, Equatable {
     var frame: FrameState?
-    /// False (default) keeps the card on the desktop; true keeps it always-on-top.
+    /// False (default) keeps it as a normal window; true keeps it always-on-top.
     var pinned: Bool = false
     /// Global font multiplier, 0.75–2.0 in 0.05 steps (1.0 = 100%).
     var fontScale: Double = FontScale.defaultValue

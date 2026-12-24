@@ -1,30 +1,20 @@
 import AppKit
-import CoreGraphics
 
-/// Borderless, non-activating panel that can become key for text input.
-/// Default (desktop) mode sits above the wallpaper and desktop icons but below
-/// every normal window, on each Space — a desktop widget, not a topmost window.
-/// Clicking the card lifts it above ordinary windows for as long as the user
-/// stays with it (like a sticky note); pinned mode keeps it on top until the
-/// user explicitly turns that off.
-final class TodoPanel: NSPanel {
+/// Borderless application window that can become key and main. It behaves
+/// like a normal macOS app window: regular window level, participates in
+/// Dock / ⌘Tab / Mission Control and stays where the user leaves it.
+/// Pinning optionally keeps it above other windows.
+final class TodoPanel: NSWindow {
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    /// Called on left/right mouse-down anywhere in the card, before AppKit
-    /// dispatches the click to the subviews or starts a drag.
-    var onMouseDown: (() -> Void)?
+    override var canBecomeMain: Bool { true }
 
     init(frame: NSRect) {
         super.init(
             contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            styleMask: [.borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        isFloatingPanel = true
-        becomesKeyOnlyIfNeeded = false
-        hidesOnDeactivate = false
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -32,14 +22,13 @@ final class TodoPanel: NSPanel {
         isMovable = true
         isMovableByWindowBackground = false
         acceptsMouseMovedEvents = true
-        animationBehavior = .utilityWindow
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-        level = .floating
+        animationBehavior = .documentWindow
+        collectionBehavior = [.managed, .fullScreenAuxiliary]
+        level = .normal
     }
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown || event.type == .rightMouseDown {
-            onMouseDown?()
             if !NSApp.isActive {
                 if #available(macOS 14.0, *) {
                     NSApp.activate()
@@ -54,12 +43,9 @@ final class TodoPanel: NSPanel {
         super.sendEvent(event)
     }
 
-    /// Always-on-top when pinned; otherwise just above desktop icons and
-    /// wallpaper, beneath all normal application windows.
+    /// Normal window level by default; always-on-top when pinned.
     static func level(pinned: Bool) -> NSWindow.Level {
-        if pinned { return .floating }
-        let desktop = Int(CGWindowLevelForKey(.desktopIconWindow)) + 1
-        return NSWindow.Level(rawValue: desktop)
+        pinned ? .floating : .normal
     }
 
     func applyLevel(pinned: Bool) {

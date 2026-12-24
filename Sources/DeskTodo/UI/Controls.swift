@@ -315,18 +315,34 @@ final class PillButton: NSButton {
         )
         addTrackingArea(area)
         hoverTracking = area
+        let inside = isPointerInsideBounds
+        if isHovered != inside {
+            isHovered = inside
+            needsDisplay = true
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !isHovered else { return }
         isHovered = true
         needsDisplay = true
     }
 
     override func mouseExited(with event: NSEvent) {
-        guard isHovered else { return }
         isHovered = false
         needsDisplay = true
+    }
+
+    /// Layout shifts (opening/closing inline palettes, scrolling) can move a
+    /// button away from a stationary pointer without delivering mouseExited.
+    /// Verify the real pointer position so hover never lingers on another row.
+    private var isPointerInsideBounds: Bool {
+        guard let window, window.isVisible else { return false }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(point)
+    }
+
+    private var showsHover: Bool {
+        isHovered && isPointerInsideBounds
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -336,12 +352,13 @@ final class PillButton: NSButton {
             y: ((bounds.height - size.height) / 2).rounded()
         )
         let radius = min(Typography.spacing(8), bounds.height / 2)
+        let hovered = showsHover
         if isProminent {
             let base = Palette.accent
             let fill: NSColor
             if isHighlighted {
                 fill = base.blended(withFraction: 0.18, of: .black) ?? base
-            } else if isHovered {
+            } else if hovered {
                 fill = base.blended(withFraction: 0.08, of: .black) ?? base
             } else {
                 fill = base
@@ -354,7 +371,7 @@ final class PillButton: NSButton {
             let fill: NSColor
             if isHighlighted {
                 fill = Palette.accent.withAlphaComponent(0.18)
-            } else if isHovered {
+            } else if hovered {
                 fill = Palette.accentSoft.blended(withFraction: 0.12, of: Palette.accent) ?? Palette.accentSoft
             } else {
                 fill = Palette.accentSoft
@@ -366,20 +383,23 @@ final class PillButton: NSButton {
                 color: Palette.accent.withAlphaComponent(0.45),
                 lineWidth: 1
             )
-        } else if isHovered || isHighlighted {
+        } else if hovered || isHighlighted {
             let alpha: CGFloat = isHighlighted ? 0.17 : 0.10
             Draw.fillRoundedRect(bounds, radius: radius, color: Palette.accent.withAlphaComponent(alpha))
         }
         let tint: NSColor
         if isActivePage {
             tint = Palette.accent
-        } else if isHovered || isHighlighted {
+        } else if hovered || isHighlighted {
             tint = Palette.accent
         } else {
             tint = Palette.inkSecondary
         }
         Draw.text(titleText, at: origin, font: Typography.pill, color: tint)
     }
+
+    var debugShowsHover: Bool { showsHover }
+    func debugSetHovered(_ hovered: Bool) { isHovered = hovered }
 }
 
 // MARK: - Sheet popup button
@@ -392,6 +412,9 @@ final class PillButton: NSButton {
 final class SheetPopupButton: NSButton {
     private(set) var itemTitles: [String] = []
     private(set) var selectedIndex: Int = -1
+    /// Optional action appended after a separator below the normal items.
+    var trailingItemTitle: String?
+    var onTrailingAction: (() -> Void)?
     private var isHovered = false
     private var isMenuOpen = false
     private var hoverTracking: NSTrackingArea?
@@ -575,6 +598,23 @@ final class SheetPopupButton: NSButton {
             )
             menu.addItem(item)
         }
+        if let trailingItemTitle, !trailingItemTitle.isEmpty {
+            menu.addItem(.separator())
+            let trailingItem = NSMenuItem(
+                title: trailingItemTitle,
+                action: #selector(trailingItemChosen(_:)),
+                keyEquivalent: ""
+            )
+            trailingItem.target = self
+            trailingItem.attributedTitle = NSAttributedString(
+                string: trailingItemTitle,
+                attributes: [
+                    .font: Typography.editorPopup,
+                    .foregroundColor: Palette.accent
+                ]
+            )
+            menu.addItem(trailingItem)
+        }
         isMenuOpen = true
         needsDisplay = true
         if let superview {
@@ -604,6 +644,14 @@ final class SheetPopupButton: NSButton {
         needsDisplay = true
         if let action {
             _ = sendAction(action, to: target)
+        }
+    }
+
+    @objc private func trailingItemChosen(_ sender: NSMenuItem) {
+        let callback = onTrailingAction
+        // Let the popup menu finish dismissing before showing inline UI.
+        DispatchQueue.main.async {
+            callback?()
         }
     }
 
@@ -884,7 +932,7 @@ final class InputContainerView: NSView {
 
     override func layout() {
         super.layout()
-        let fieldHeight = ceil(Typography.lineHeight(Typography.input)) + 4
+        let fieldHeight = ceil(Typography.lineHeight(Typography.input))
         textField.frame = NSRect(
             x: Self.leftInset,
             y: ((bounds.height - fieldHeight) / 2).rounded(),

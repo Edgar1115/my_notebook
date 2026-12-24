@@ -76,49 +76,22 @@ enum Typography {
     static var section: NSFont { system(11.5, weight: .semibold) }
     static var meta: NSFont { system(11.5, weight: .medium) }
     static var pill: NSFont { system(11.5, weight: .medium) }
-    static var emptyTitle: NSFont { system(16, weight: .semibold) }
-    static var emptyBody: NSFont { system(12.5, weight: .regular) }
-    static var banner: NSFont { system(13.5, weight: .medium) }
 
     // Weekly plan additions
     static var tab: NSFont { system(12.5, weight: .semibold) }
     static var weekRange: NSFont { system(12, weight: .semibold) }
-    static var weekRangeCompact: NSFont { system(11, weight: .semibold) }
     static var dayStripWeekday: NSFont { system(10.5, weight: .medium) }
     static var dayStripNumber: NSFont { system(13.5, weight: .semibold) }
     static var sheetTitle: NSFont { system(16, weight: .semibold) }
     static var sheetLabel: NSFont { system(12, weight: .medium) }
     static var sheetHint: NSFont { system(11, weight: .regular) }
     static var statistic: NSFont { system(13, weight: .semibold) }
-    static var statisticSmall: NSFont { system(10.5, weight: .medium) }
-    static var rowMeta: NSFont { system(11.5, weight: .medium) }
-    static var dayHeader: NSFont { system(12.5, weight: .semibold) }
     static var sectionLabel: NSFont { system(11, weight: .semibold) }
-    static var emptySmall: NSFont { system(12, weight: .regular) }
 
     // Timer, execution records and sheets
-    static var timerTitle: NSFont { system(11.5, weight: .semibold) }
-    static var timerStatus: NSFont { monospacedDigit(10.5, weight: .medium) }
-    static var detailTitle: NSFont { system(12.5, weight: .medium) }
-    static var detailRow: NSFont { system(12.5, weight: .medium) }
-    static var detailHeading: NSFont { system(12.5, weight: .semibold) }
-    static var detailSummary: NSFont { system(11.5, weight: .regular) }
     static var editorField: NSFont { system(13, weight: .regular) }
     static var editorPopup: NSFont { system(13, weight: .regular) }
-    static var editorCheckbox: NSFont { system(12.5, weight: .regular) }
     static var reviewText: NSFont { system(13, weight: .regular) }
-    static var templateTitle: NSFont { system(13, weight: .medium) }
-    static var errorBanner: NSFont { system(11, weight: .medium) }
     static var weekdayToggle: NSFont { system(12, weight: .medium) }
 
-    // Time statistics page
-    static var statsRange: NSFont { system(13, weight: .semibold) }
-    static var statsDonutTotal: NSFont { system(17, weight: .semibold) }
-    static var statsDonutCaption: NSFont { system(10.5, weight: .medium) }
-    static var statsLegendName: NSFont { system(13, weight: .medium) }
-    static var statsLegendMeta: NSFont { system(11.5, weight: .regular) }
-    static var statsDetailTitle: NSFont { system(13, weight: .semibold) }
-    static var statsDetailMeta: NSFont { system(11.5, weight: .regular) }
-    static var statsEmptyTitle: NSFont { system(15, weight: .semibold) }
-    static var statsEmptyBody: NSFont { system(12, weight: .regular) }
 }

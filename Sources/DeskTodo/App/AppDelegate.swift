@@ -8,22 +8,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var dataDirectory: URL!
     private var instanceLock: InstanceLock?
-    private var store: TodoStore!
-    private var weeklyStore: WeeklyPlanStore!
+    private var store: BulletJournalStore!
+    private var migrationReport: JournalMigrationReport?
     private var settingsStore: SettingsStore!
     private var panel: TodoPanel!
     private var rootView: RootView!
     private var statusItem: NSStatusItem?
     private var signalSources: [DispatchSourceSignal] = []
 
-    /// User preference: false (default) keeps the card on the desktop layer
-    /// beneath normal windows; true keeps it always-on-top.
+    /// User preference: false (default) is a normal app window; true keeps
+    /// the window always-on-top.
     private var isPinned = false
-    /// True only while a desktop-layer card is temporarily lifted to the front
-    /// — summoned from the menu bar icon, `⌘N`, a repeated `./todo`, or simply
-    /// clicked on the desktop. It floats until the user switches away, then
-    /// settles back onto the desktop.
-    private var isPeeking = false
 
     init(options: LaunchOptions) {
         self.options = options
@@ -68,30 +63,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isPinned = settingsStore.settings.pinned
         Typography.applyScale(CGFloat(FontScale.normalized(settingsStore.settings.fontScale)))
 
-        store = TodoStore(fileURL: dataDirectory.appendingPathComponent("todos.json"))
+        let calendar = Calendar.weeklyPlan()
+        store = BulletJournalStore(
+            fileURL: dataDirectory.appendingPathComponent("journal.json"),
+            calendar: calendar
+        )
         store.onError = { message in
             fputs("Desk Todo: \(message)\n", stderr)
         }
-        store.load()
-        if options.demo && !options.selfTest {
-            seedDemoIfNeeded()
+
+        let journalURL = dataDirectory.appendingPathComponent("journal.json")
+        if !FileManager.default.fileExists(atPath: journalURL.path) {
+            let report = JournalMigration.migrateIfNeeded(
+                dataDirectory: dataDirectory,
+                store: store,
+                calendar: calendar
+            )
+            if report.performed || report.error != nil {
+                migrationReport = report
+            }
         }
+        store.load()
         if let issue = store.lastLoadIssue {
             fputs("Desk Todo: \(issue)\n", stderr)
         }
-
-        weeklyStore = WeeklyPlanStore(fileURL: dataDirectory.appendingPathComponent("weekly-plans.json"))
-        weeklyStore.onError = { message in
-            fputs("Desk Todo: \(message)\n", stderr)
+        if options.demo && !options.selfTest && migrationReport == nil {
+            seedDemoIfNeeded()
         }
-        weeklyStore.load()
-        if options.demo && !options.selfTest {
-            seedDemoWeeklyIfNeeded()
-        }
-        if let issue = weeklyStore.lastLoadIssue {
-            fputs("Desk Todo: \(issue)\n", stderr)
-        }
-        weeklyStore.ensureCurrentWeek()
 
         setupMainMenu()
 
@@ -105,7 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rootView = RootView(
             frame: NSRect(origin: .zero, size: initialFrame.size),
             store: store,
-            weeklyStore: weeklyStore
+            calendar: calendar
         )
         panel.contentView = rootView
         panel.setFrame(initialFrame, display: false)
@@ -121,12 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rootView.onSetFontScale = { [weak self] scale in
             self?.applyFontScale(scale)
         }
-        panel.onMouseDown = { [weak self] in self?.handleCardClick() }
         panel.delegate = self
         windowStateReady = true
-
-        store.onChange = { [weak self] in self?.rootView?.reloadAll() }
-        weeklyStore.onChange = { [weak self] in self?.rootView?.reloadAll() }
         rootView.reloadAll()
 
         setupStatusItem()
@@ -138,26 +132,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             printStartupBanner()
         }
         showInitialWindow()
-        if options.snapshotTab?.lowercased() == "weekly" {
-            rootView.selectTab(.weekly)
-            if options.snapshotWeekView {
-                rootView.weeklyView?.setWeekExpanded(true)
-            } else {
-                rootView.weeklyView?.reload()
-            }
-        } else if options.snapshotTab?.lowercased() == "stats" {
-            rootView.selectTab(.stats)
-        }
+        configureSnapshotTabIfNeeded()
+
         if options.selfTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 self?.runSelfTest()
             }
             return
         }
-        prepareSnapshotStateIfNeeded()
         scheduleSnapshotIfNeeded()
         DispatchQueue.main.async { [weak self] in
-            self?.presentTimerRecoveryAlertIfNeeded()
+            self?.presentMigrationNoticeIfNeeded()
         }
     }
 
@@ -186,8 +171,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    /// Re-clamps the card after a display configuration change (monitor
-    /// plugged/unplugged, resolution changed, or font scale change).
     private func refitWindowForCurrentScreens(save: Bool) {
         guard let panel else { return }
         let refitted = WindowGeometry.refittedFrame(
@@ -223,8 +206,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Applies and persists a new global font scale; font changes are
-    /// independent from window resizing and never touch timers or data.
     private func applyFontScale(_ raw: Double) {
         let clamped = FontScale.clamped(raw)
         Typography.applyScale(CGFloat(clamped))
@@ -273,8 +254,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         resetDefaultWindowSize(focus: true)
     }
 
-    /// Restores the default card size (already scaled to the current font
-    /// size) near the top-right of the current display.
     private func resetDefaultWindowSize(focus: Bool) {
         guard let panel else { return }
         let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
@@ -290,17 +269,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func presentTimerRecoveryAlertIfNeeded() {
-        guard let notice = weeklyStore.timerRecoveryNotice else { return }
-        let confirmed = WeeklyTimerFormat.durationText(seconds: notice.confirmedSeconds)
+    private func presentMigrationNoticeIfNeeded() {
+        guard let report = migrationReport else { return }
+        if let error = report.error {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "旧版数据迁移未完成"
+            alert.informativeText = "\(error)\n\n旧版文件已原样保留；解决后重新启动可再次尝试迁移。"
+            alert.addButton(withTitle: "知道了")
+            _ = alert.runModal()
+            return
+        }
+        let hasIssues = !report.issues.isEmpty
         let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "发现未正常结束的任务计时"
-        alert.informativeText = "任务「\(notice.title)」上次没有正常暂停就退出了。离线期间无法确认的时间不会计入实际有效执行时长，已按之前确认的进度（\(confirmed)）暂停。确认后可手动继续、完成或取消计时。"
+        alert.alertStyle = hasIssues ? .warning : .informational
+        alert.messageText = hasIssues ? "旧版数据已部分迁移" : "旧版数据已迁移"
+        var lines: [String] = []
+        if report.importedTodos > 0 { lines.append("待办 \(report.importedTodos) 条") }
+        if report.importedOccurrences > 0 { lines.append("周计划任务 \(report.importedOccurrences) 条") }
+        if report.importedTemplates > 0 { lines.append("周期模板 \(report.importedTemplates) 个") }
+        if report.importedReviews > 0 { lines.append("周复盘 \(report.importedReviews) 份") }
+        var text = lines.isEmpty ? "已创建子弹日记数据文件。" : "已迁入：\(lines.joined(separator: "、"))。"
+        text += "\n旧版文件保持原样，并已另存时间戳备份：\(report.backups.joined(separator: "、"))。"
+        if hasIssues {
+            text += "\n\n注意：\n" + report.issues.joined(separator: "\n")
+        }
+        alert.informativeText = text
         alert.addButton(withTitle: "知道了")
         _ = alert.runModal()
-        _ = weeklyStore.confirmTimerRecovery()
-        rootView.reloadAll()
+    }
+
+    private func configureSnapshotTabIfNeeded() {
+        guard let raw = options.snapshotTab?.lowercased() else { return }
+        switch raw {
+        case "collections":
+            rootView.selectTab(.collections)
+        case "index":
+            rootView.selectTab(.index)
+        case "monthly":
+            rootView.selectTab(.journal)
+            rootView.journalView?.openMonthly(JournalMonth(date: store.today))
+        case "future":
+            rootView.selectTab(.journal)
+            rootView.journalView?.openFuture(JournalMonth(date: store.today))
+        case "daily", "journal":
+            rootView.selectTab(.journal)
+            rootView.journalView?.openDaily(store.today)
+        default:
+            break
+        }
+        rootView.layoutSubtreeIfNeeded()
     }
 
     private func runSelfTest() {
@@ -308,7 +326,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel: panel,
             rootView: rootView,
             store: store,
-            weeklyStore: weeklyStore,
             dataDirectory: dataDirectory,
             appDelegate: self
         )
@@ -318,51 +335,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         exit(code)
     }
 
-    private func prepareSnapshotStateIfNeeded() {
-        guard options.snapshotHover || options.snapshotEdit else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self else { return }
-            if self.options.snapshotEdit {
-                self.panel.makeKeyAndOrderFront(nil)
-                self.activateApp()
-                self.rootView.debugEditFirstRow()
-            } else if self.options.snapshotHover {
-                self.rootView.debugHoverFirstRow()
-            }
-        }
-    }
-
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let weeklyStore else { return .terminateNow }
-        let outcome = WeeklyTerminationGuard.prepareForTermination(store: weeklyStore) { [weak self] error in
-            self?.promptTerminationSaveFailure(error) ?? .cancel
-        }
-        return outcome == .cancelled ? .terminateCancel : .terminateNow
-    }
-
-    private func promptTerminationSaveFailure(_ error: String?) -> WeeklyTerminationSaveChoice {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = "计时记录尚未保存"
-        var detail = "退出前暂停了正在运行的计时，但写入计时数据失败。请选择重试保存，或取消退出后处理。只有明确确认放弃，才会丢失本次未保存的计时进度。"
-        if let error, !error.isEmpty {
-            detail += "\n\n\(error)"
-        }
-        alert.informativeText = detail
-        alert.addButton(withTitle: "重试保存")
-        alert.addButton(withTitle: "取消退出")
-        alert.addButton(withTitle: "放弃未保存数据并退出")
-        let response = alert.runModal()
-        let buttonIndex = response.rawValue
-            - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-        return WeeklyTerminationSaveChoice(alertButtonIndex: buttonIndex)
+        .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Timer persistence, pause and the retry/cancel/discard decision are
-        // handled earlier in applicationShouldTerminate. Only window state and
-        // observers remain here.
         if !options.snapshotOnly {
             saveWindowState()
         }
@@ -374,11 +351,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         false
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        panel.applyLevel(pinned: isPinned)
+        panel.makeKeyAndOrderFront(nil)
+        activateApp()
+        updateStatusItemTooltip()
+        return true
+    }
+
     // MARK: - Menus
 
     private func setupMainMenu() {
         let mainMenu = NSMenu()
-
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu(title: AppInfo.name)
@@ -428,34 +412,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appearanceEntry.target = self
         appearanceMenu.addItem(appearanceEntry)
         appearanceMenu.addItem(.separator())
-
-        let zoomInItem = NSMenuItem(
-            title: "放大字体",
-            action: #selector(zoomInFont),
-            keyEquivalent: "+"
-        )
+        let zoomInItem = NSMenuItem(title: "放大字体", action: #selector(zoomInFont), keyEquivalent: "+")
         zoomInItem.keyEquivalentModifierMask = [.command]
         zoomInItem.target = self
         appearanceMenu.addItem(zoomInItem)
-
-        let zoomOutItem = NSMenuItem(
-            title: "缩小字体",
-            action: #selector(zoomOutFont),
-            keyEquivalent: "-"
-        )
+        let zoomOutItem = NSMenuItem(title: "缩小字体", action: #selector(zoomOutFont), keyEquivalent: "-")
         zoomOutItem.keyEquivalentModifierMask = [.command]
         zoomOutItem.target = self
         appearanceMenu.addItem(zoomOutItem)
-
-        let resetFontItem = NSMenuItem(
-            title: "恢复默认字体大小",
-            action: #selector(resetFontScale),
-            keyEquivalent: "0"
-        )
+        let resetFontItem = NSMenuItem(title: "恢复默认字体大小", action: #selector(resetFontScale), keyEquivalent: "0")
         resetFontItem.keyEquivalentModifierMask = [.command]
         resetFontItem.target = self
         appearanceMenu.addItem(resetFontItem)
-
         appearanceMenu.addItem(.separator())
         let resetWindowItem = NSMenuItem(
             title: "恢复默认窗口大小",
@@ -466,16 +434,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appearanceMenu.addItem(resetWindowItem)
         appearanceMenuItem.submenu = appearanceMenu
 
-        let itemMenuItem = NSMenuItem()
-        mainMenu.addItem(itemMenuItem)
-        let itemMenu = NSMenu(title: "待办")
-        let newItem = NSMenuItem(title: "新建待办", action: #selector(newTodoAction), keyEquivalent: "n")
+        let journalMenuItem = NSMenuItem()
+        mainMenu.addItem(journalMenuItem)
+        let journalMenu = NSMenu(title: "日志")
+        let newItem = NSMenuItem(title: "新建日志条目", action: #selector(newEntryAction), keyEquivalent: "n")
         newItem.target = self
-        itemMenu.addItem(newItem)
+        journalMenu.addItem(newItem)
         let hideItem = NSMenuItem(title: "隐藏窗口", action: #selector(hidePanelAction), keyEquivalent: "w")
         hideItem.target = self
-        itemMenu.addItem(hideItem)
-        itemMenuItem.submenu = itemMenu
+        journalMenu.addItem(hideItem)
+        journalMenuItem.submenu = journalMenu
 
         NSApp.mainMenu = mainMenu
     }
@@ -483,7 +451,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            let image = NSImage(systemSymbolName: "checklist", accessibilityDescription: "Desk Todo")
+            let image = NSImage(systemSymbolName: "book.closed", accessibilityDescription: "Desk Todo")
+                ?? NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "Desk Todo")
                 ?? NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: "Desk Todo")
             image?.isTemplate = true
             button.image = image
@@ -507,8 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func makeStatusMenu() -> NSMenu {
         let menu = NSMenu()
-
-        let toggleTitle = panel.isVisible ? "隐藏待办" : "显示待办"
+        let toggleTitle = panel.isVisible ? "隐藏日志卡片" : "显示日志卡片"
         let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(menuTogglePanel), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
@@ -523,18 +491,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(resetItem)
 
         menu.addItem(.separator())
-        let appearanceItem = NSMenuItem(
-            title: "外观设置…",
-            action: #selector(openAppearanceSettings),
-            keyEquivalent: ""
-        )
+        let appearanceItem = NSMenuItem(title: "外观设置…", action: #selector(openAppearanceSettings), keyEquivalent: "")
         appearanceItem.target = self
         menu.addItem(appearanceItem)
-        let resetSizeItem = NSMenuItem(
-            title: "恢复默认窗口大小",
-            action: #selector(menuResetWindowSize),
-            keyEquivalent: ""
-        )
+        let resetSizeItem = NSMenuItem(title: "恢复默认窗口大小", action: #selector(menuResetWindowSize), keyEquivalent: "")
         resetSizeItem.target = self
         menu.addItem(resetSizeItem)
 
@@ -544,20 +504,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return menu
     }
 
-    func debugMakeStatusMenu() -> NSMenu {
-        makeStatusMenu()
-    }
+    func debugMakeStatusMenu() -> NSMenu { makeStatusMenu() }
 
     func debugSettingsFileContents() -> String {
         guard let data = try? Data(contentsOf: settingsStore.fileURL),
-              let text = String(data: data, encoding: .utf8) else {
-            return ""
-        }
+              let text = String(data: data, encoding: .utf8) else { return "" }
         return text
     }
 
-    func debugPanelFrame() -> NSRect? {
-        panel?.frame
+    func debugPanelFrame() -> NSRect? { panel?.frame }
+
+    func debugShowPanelForTest() {
+        showPanel(focus: false)
+    }
+
+    func debugHidePanelForTest() {
+        hidePanel()
     }
 
     // MARK: - Showing & hiding
@@ -570,63 +532,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             rootView.displayIfNeeded()
             return
         }
-        if isPinned {
-            // Always-on-top is an explicit preference: show it and focus input.
-            showPanel(focus: true)
-        } else {
-            // Default: rest on the desktop layer without floating over apps or
-            // stealing keyboard focus from the terminal or the current app.
-            isPeeking = false
-            panel.applyLevel(pinned: false)
-            panel.orderFrontRegardless()
-            updateStatusItemTooltip()
-        }
+        panel.applyLevel(pinned: isPinned)
+        panel.makeKeyAndOrderFront(nil)
+        activateApp()
+        updateStatusItemTooltip()
     }
 
     private func showPanel(focus: Bool) {
-        // Summoning a desktop-layer card brings it forward temporarily so it
-        // is reachable even when windows cover the desktop. It returns to the
-        // desktop as soon as the user switches away.
-        if isPinned {
-            isPeeking = false
-        } else if focus {
-            isPeeking = true
-        }
-        panel.applyLevel(pinned: isPinned || isPeeking)
-        panel.orderFrontRegardless()
+        panel.applyLevel(pinned: isPinned)
         if focus {
             panel.makeKeyAndOrderFront(nil)
             activateApp()
-            rootView.focusInput()
+            if options.selfTest {
+                rootView.window?.makeFirstResponder(nil)
+            } else {
+                rootView.focusInput()
+            }
+        } else {
+            panel.orderFront(nil)
         }
         updateStatusItemTooltip()
     }
 
-    // MARK: - Clicking the card
-
-    /// Clicking a card that rests on the desktop lifts it above ordinary
-    /// windows — like clicking a sticky note. Other windows are untouched
-    /// (nothing gets minimized); as soon as the user switches to another app
-    /// or window, the card settles back onto the desktop layer.
-    private func handleCardClick() {
-        guard !isPinned else {
-            panel.orderFrontRegardless()
-            return
-        }
-        if !isPeeking {
-            isPeeking = true
-            panel.applyLevel(pinned: true)
-        }
-        panel.orderFrontRegardless()
-    }
-
     private func hidePanel() {
-        isPeeking = false
         panel.orderOut(nil)
-        panel.applyLevel(pinned: isPinned)
-        if NSApp.isActive {
-            NSApp.deactivate()
-        }
         updateStatusItemTooltip()
     }
 
@@ -663,15 +592,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func menuTogglePin() {
-        togglePin()
-    }
+    @objc private func menuTogglePin() { togglePin() }
 
-    @objc private func menuResetPosition() {
-        resetDefaultWindowSize(focus: true)
-    }
+    @objc private func menuResetPosition() { resetDefaultWindowSize(focus: true) }
 
-    @objc private func newTodoAction() {
+    @objc private func newEntryAction() {
         if panel.isVisible && NSApp.isActive && panel.isKeyWindow {
             rootView.focusInput()
         } else {
@@ -679,16 +604,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func hidePanelAction() {
-        hidePanel()
-    }
+    @objc private func hidePanelAction() { hidePanel() }
 
     // MARK: - Pinning
 
     private func togglePin() {
         isPinned.toggle()
         let pinnedNow = isPinned
-        isPeeking = false
         settingsStore.update { settings in
             settings.pinned = pinnedNow
             if let frame = self.panel?.frame {
@@ -697,19 +619,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         rootView.pinned = isPinned
         panel.applyLevel(pinned: isPinned)
-        panel.orderFrontRegardless()
-        updateStatusItemTooltip()
-
-        if isPinned {
-            // Entering always-on-top: make sure the card is visible in front.
-            if !(NSApp.isActive && panel.isKeyWindow && panel.isVisible) {
-                showPanel(focus: true)
-            }
-        } else if panel.isVisible && NSApp.isActive {
-            // Returning to the desktop releases keyboard focus so the previous
-            // app (or the desktop) becomes active again.
-            NSApp.deactivate()
+        if panel.isVisible {
+            panel.orderFront(nil)
         }
+        updateStatusItemTooltip()
     }
 
     // MARK: - Observers
@@ -718,40 +631,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let center = NotificationCenter.default
         center.addObserver(
             self,
-            selector: #selector(panelDidResignKey(_:)),
-            name: NSWindow.didResignKeyNotification,
-            object: panel
-        )
-        center.addObserver(
-            self,
-            selector: #selector(appDidResignActive(_:)),
-            name: NSApplication.didResignActiveNotification,
-            object: NSApp
-        )
-        center.addObserver(
-            self,
             selector: #selector(screenParametersChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+        // Follow date changes while the app runs so the masthead and "today"
+        // affordances stay current without a polling timer.
+        center.addObserver(
+            self,
+            selector: #selector(dayDidChange(_:)),
+            name: .NSCalendarDayChanged,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(dayDidChange(_:)),
+            name: .NSSystemClockDidChange,
+            object: nil
+        )
     }
 
-    @objc private func panelDidResignKey(_ notification: Notification) {
-        settlePeekIfNeeded()
-    }
-
-    @objc private func appDidResignActive(_ notification: Notification) {
-        settlePeekIfNeeded()
-    }
-
-    /// An unpinned card that was summoned to the front gently returns to the
-    /// ordinary window level as soon as the user leaves it.
-    private func settlePeekIfNeeded() {
-        guard isPeeking else { return }
-        isPeeking = false
-        if !isPinned {
-            panel.applyLevel(pinned: false)
-        }
+    @objc private func dayDidChange(_ notification: Notification) {
+        guard let rootView else { return }
+        rootView.needsDisplay = true
+        rootView.reloadAll()
     }
 
     // MARK: - Signals
@@ -760,22 +663,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            source.setEventHandler {
-                NSApp.terminate(nil)
-            }
+            source.setEventHandler { NSApp.terminate(nil) }
             source.resume()
             signalSources.append(source)
         }
-
-        // Re-running `./todo` while the background instance is alive sends
-        // SIGUSR1: summon the card to the front temporarily, exactly like
-        // clicking the menu bar icon. It settles back onto the desktop when
-        // the user switches to another app.
         signal(SIGUSR1, SIG_IGN)
         let summonSource = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
-        summonSource.setEventHandler { [weak self] in
-            self?.showPanel(focus: true)
-        }
+        summonSource.setEventHandler { [weak self] in self?.showPanel(focus: true) }
         summonSource.resume()
         signalSources.append(summonSource)
     }
@@ -795,118 +689,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func updateStatusItemTooltip() {
-        let layer = isPinned ? "始终置顶" : "桌面层（不置顶）"
-        statusItem?.button?.toolTip = "Desk Todo · \(layer) · 左键显示/隐藏，右键更多"
+        let layer = isPinned ? "始终置顶" : "普通窗口"
+        statusItem?.button?.toolTip = "Desk Todo 子弹日记 · \(layer) · 左键显示/隐藏，右键更多"
     }
 
     // MARK: - Demo data
 
     private func seedDemoIfNeeded() {
-        guard store.items.isEmpty else { return }
-        let pending = [
-            "买咖啡豆",
-            "周五前订好周末的餐厅",
-            "给妈妈回电话",
-            "完成桌面待办应用的第一版"
-        ]
-        for title in pending {
-            store.add(title: title)
+        guard store.entries.isEmpty && store.collections.isEmpty else { return }
+        let today = store.today
+        let yesterday = today.adding(days: -1)
+        let month = JournalMonth(date: today)
+        let nextMonth = month.adding(months: 1)
+        let reading = store.addCollection(name: "阅读", colorHex: "#B4690E")
+        let ideas = store.addCollection(name: "灵感", colorHex: "#6D4AE6")
+        let task = store.addEntry(kind: .task, text: "买咖啡豆", location: .daily(today))
+        if let task, let reading {
+            _ = store.addEntryToCollection(entryID: task.id, collectionID: reading.id)
         }
-        if let first = store.add(title: "回复设计邮件") {
-            store.toggle(id: first.id)
+        _ = store.addEntry(kind: .event, text: "周五晚上和朋友吃饭", location: .daily(today))
+        _ = store.addEntry(kind: .note, text: "把想法记下来，比记在脑子里可靠", location: .daily(today))
+        _ = store.addEntry(kind: .task, text: "整理书架", location: .daily(yesterday))
+        _ = store.addEntry(kind: .task, text: "读完本月选的书", location: .monthly(month))
+        if let reading {
+            _ = store.addEntry(kind: .note, text: "想读清单：一本小说、一本随笔", location: .collection(reading.id))
         }
-        if let second = store.add(title: "提交周报") {
-            store.toggle(id: second.id)
+        if let ideas {
+            _ = store.addEntry(kind: .note, text: "周末去逛独立书店", location: .collection(ideas.id))
         }
-    }
-
-    private func seedDemoWeeklyIfNeeded() {
-        guard weeklyStore.templates.isEmpty else { return }
-        let hasOccurrences = weeklyStore.weeks.contains { !$0.occurrences.isEmpty }
-        guard !hasOccurrences else { return }
-
-        // Generic sample plan for --demo only. Personal schedules belong in a
-        // local import file (see `--import-weekly`), not in the repository.
-        let plan = WeeklyPlanImport(templates: [
-            .init(
-                title: "晨间阅读",
-                categoryName: "阅读",
-                weekdays: Weekday.allCases,
-                startMinute: 8 * 60,
-                durationMinutes: 30
-            ),
-            .init(
-                title: "项目学习",
-                categoryName: "求职",
-                weekdays: [.monday, .tuesday, .wednesday, .thursday, .friday],
-                startMinute: 9 * 60 + 30,
-                durationMinutes: 90
-            ),
-            .init(
-                title: "英语听力",
-                categoryName: "语言学习",
-                weekdays: [.monday, .wednesday, .friday],
-                startMinute: 20 * 60,
-                durationMinutes: 20
-            ),
-            .init(
-                title: "跑步",
-                categoryName: "健身",
-                weekdays: [.tuesday, .thursday, .saturday],
-                startMinute: 18 * 60,
-                durationMinutes: 40
-            ),
-            .init(
-                title: "睡前整理",
-                categoryName: "其他",
-                weekdays: Weekday.allCases,
-                startMinute: nil,
-                timeLabel: "睡前",
-                durationMinutes: 10
-            )
-        ])
-        _ = try? weeklyStore.importPlan(plan)
-
-        // Complete a couple of today's demo tasks so the statistics are alive.
-        let todays = weeklyStore.occurrences(on: weeklyStore.today)
-        if let first = todays.first {
-            weeklyStore.toggleOccurrence(id: first.id)
-            weeklyStore.setActualMinutes(id: first.id, minutes: 25)
-        }
-        if todays.count > 1 {
-            let completedAt = Date()
-            let startedAt = completedAt.addingTimeInterval(-3900)
-            if weeklyStore.startTimer(id: todays[1].id, at: startedAt, monotonicNow: 0) {
-                _ = weeklyStore.completeTimedTask(id: todays[1].id, at: completedAt, monotonicNow: 3900)
-            } else {
-                weeklyStore.toggleOccurrence(id: todays[1].id)
-            }
-        }
-        if let english = todays.first(where: { $0.title == "英语听力" && !$0.isDone && $0.timer == nil }) {
-            let completedAt = Date()
-            let startedAt = completedAt.addingTimeInterval(-1080)
-            if weeklyStore.startTimer(id: english.id, at: startedAt, monotonicNow: 0) {
-                _ = weeklyStore.completeTimedTask(id: english.id, at: completedAt, monotonicNow: 1080)
-            }
-        }
+        _ = store.addEntry(kind: .task, text: "预约年度体检", location: .future(nextMonth))
+        _ = store.addEntry(kind: .event, text: "朋友生日", location: .future(nextMonth))
+        _ = store.saveDailyReflection(date: today, text: "今天试着用符号记下每件事：• 任务、○ 事件、– 笔记。")
     }
 
     // MARK: - Console
 
     private func printStartupBanner() {
-        let mode = isPinned ? "始终置顶" : "桌面层（不置顶）"
+        let mode = isPinned ? "始终置顶" : "普通窗口"
         print("")
-        print("Desk Todo \(AppInfo.version) 已启动（PID \(getpid())）")
+        print("Desk Todo \(AppInfo.version) · 子弹日记 已启动（PID \(getpid())）")
         print("  窗口    \(Int(panel.frame.width))×\(Int(panel.frame.height)) · \(mode)")
-        print("  数据    \(AppPaths.displayPath(dataDirectory.appendingPathComponent("todos.json")))")
-        print("  周计划  \(AppPaths.displayPath(dataDirectory.appendingPathComponent("weekly-plans.json")))")
-        print("  置顶    点一下卡片会临时浮到其他窗口前，切走后回桌面；右上角图钉切换「始终置顶」")
+        if let report = migrationReport {
+            if let error = report.error {
+                print("  迁移    旧版数据迁移未完成：\(error)")
+            } else {
+                print("  迁移    已从旧版数据迁移（待办 \(report.importedTodos)、周计划任务 \(report.importedOccurrences)、模板 \(report.importedTemplates)、复盘 \(report.importedReviews)），原文件已备份")
+            }
+        }
+        print("  日志    \(AppPaths.displayPath(dataDirectory.appendingPathComponent("journal.json")))")
+        print("  窗口    普通 macOS 应用窗口，显示在 Dock 与 ⌘Tab；右上角图钉可切换「始终置顶」")
+        print("  打开    点击 Dock 图标、菜单栏图标或再次运行 ./todo 可重新显示并切到前台")
         if options.daemonChild {
             let stopCommand = options.demo ? "./todo --demo --stop" : "./todo --stop"
             print("  运行    后台常驻，关闭终端不会退出")
-            if !isPinned {
-                print("  查看    卡片在桌面层、不遮挡普通窗口；点一下卡片、点菜单栏图标或再次运行 ./todo 可带到前台")
-            }
             print("  退出    右键菜单栏图标 →「退出 Desk Todo」，或运行 \(stopCommand)")
         } else {
             print("  提示    终端暂时没有提示符是正常的：应用正在前台运行，按 Ctrl+C 才退出")
@@ -916,7 +751,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         fflush(stdout)
     }
 
-    // MARK: - In-app snapshot (design verification without screen recording)
+    // MARK: - In-app snapshot
 
     private func scheduleSnapshotIfNeeded() {
         guard let path = options.snapshotPath else { return }
@@ -924,9 +759,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             let ok = self.writeSnapshot(to: path)
             if self.options.snapshotOnly {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    NSApp.terminate(nil)
-                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSApp.terminate(nil) }
             } else if ok {
                 print("快照已保存：\(path)")
                 fflush(stdout)
@@ -954,10 +787,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         do {
             let url = URL(fileURLWithPath: target)
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: [.atomic])
             return true
         } catch {

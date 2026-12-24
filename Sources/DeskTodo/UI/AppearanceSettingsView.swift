@@ -10,7 +10,7 @@ final class AppearanceSettingsSheet: NSObject {
 
     private let headingLabel = SheetStyle.heading("外观设置")
     private let introLabel = SheetStyle.wrappingLabel(
-        "字体大小会即时应用到待办、周计划、日期分类、统计、计时、执行记录与编辑弹窗；窗口大小可单独拖动调整，两者互不绑定。",
+        "字体大小会即时应用到日志、合集、索引、反思编辑与操作面板；窗口大小可单独拖动调整，两者互不绑定。",
         color: Palette.inkSecondary
     )
     private let percentLabel = SheetStyle.label("", font: Typography.statistic, color: Palette.ink)
@@ -129,7 +129,7 @@ final class AppearanceSettingsSheet: NSObject {
     private func refreshForTypography(keepTop: Bool) {
         slider.doubleValue = Double(Typography.scalePercent)
         percentLabel.stringValue = "当前字体大小：\(Typography.scalePercent)%"
-        previewLabel.stringValue = "预览：写下一件要做的事 · 周计划 09:00–11:00 · 剩余 25:00 · 实际 30 分钟"
+        previewLabel.stringValue = "预览：• 写下一件事  ○ 周五分享  – 灵感记录 · 合集「阅读」"
         layoutContent(keepTop: keepTop)
     }
 

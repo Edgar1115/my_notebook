@@ -1,6 +1,6 @@
 import Foundation
 
-/// A single task shown in the desktop card.
+/// Legacy single-task record kept for one-time migration decoding.
 public struct TodoItem: Codable, Equatable, Identifiable {
     public let id: UUID
     public var title: String

@@ -16,12 +16,12 @@ enum BackgroundLauncher {
                 print(
                     alreadyPinned
                         ? "  模式    始终置顶"
-                        : "  模式    桌面层（临时浮到前台，点到其他应用后自动回桌面）"
+                        : "  模式    普通窗口"
                 )
             } else {
                 print("Desk Todo 已经在后台运行（PID \(pid)）。")
             }
-            print("  数据    \(AppPaths.displayPath(directory.appendingPathComponent("todos.json")))")
+            print("  数据    \(AppPaths.displayPath(directory.appendingPathComponent("journal.json")))")
             print("  退出    右键菜单栏图标 →「退出 Desk Todo」，或运行 \(stopCommand)")
             return 0
         }
@@ -96,10 +96,10 @@ enum BackgroundLauncher {
 
         let mode = savedPinned(in: directory)
             ? "始终置顶"
-            : "桌面层（不置顶，显示桌面即可看到）"
+            : "普通窗口"
         print("Desk Todo 已在后台启动（PID \(pid)）。")
         print("  模式    \(mode)")
-        print("  数据    \(AppPaths.displayPath(directory.appendingPathComponent("todos.json")))")
+        print("  数据    \(AppPaths.displayPath(directory.appendingPathComponent("journal.json")))")
         print("  日志    \(AppPaths.displayPath(logURL))")
         print("  退出    右键菜单栏图标 →「退出 Desk Todo」，或运行 \(stopCommand)")
         return 0

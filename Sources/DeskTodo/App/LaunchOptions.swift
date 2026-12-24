@@ -2,7 +2,7 @@ import Foundation
 
 enum AppInfo {
     static let name = "Desk Todo"
-    static let version = "0.1.0"
+    static let version = "0.2.0"
 }
 
 enum LaunchError: Error, CustomStringConvertible {
@@ -30,60 +30,57 @@ struct LaunchOptions: Equatable {
 
     var snapshotPath: String?
     var snapshotOnly = false
-    var snapshotHover = false
-    var snapshotEdit = false
     var snapshotTab: String?
-    var snapshotWeekView = false
-    var importWeeklyPath: String?
     var selfTest = false
 
     static let helpText = """
-    Desk Todo \(AppInfo.version) — 常驻 macOS 桌面的原生待办清单
+    Desk Todo \(AppInfo.version) — 原生 macOS 子弹日记应用（Bullet Journal）
 
     用法:
-      ./todo                 后台启动，终端立即返回提示符
-      ./todo                 已在运行时再次执行：临时把卡片带到前台
+      ./todo                 后台启动应用，终端立即返回提示符
+      ./todo                 已在运行时再次执行：把应用窗口带到前台
       ./todo --demo          用独立演示数据后台启动
       ./todo --foreground    在当前终端前台运行（按 Ctrl+C 退出）
       ./todo --stop          退出当前数据目录的后台实例
       ./todo --status        查看当前数据目录是否在后台运行
-      ./todo --import-weekly <文件>
-                             导入本地周计划模板（应用需先停止；可与 --demo 连用）
 
     选项:
-      --demo           使用独立的演示数据（不影响正式待办）
-      --foreground     前台运行，占用当前终端
-      --stop           请求后台实例退出（可与 --demo 连用）
-      --status         查看后台实例状态（可与 --demo 连用）
-      --import-weekly <文件>
-                       导入周计划分类与周期任务模板到 weekly-plans.json
-      -h, --help       显示此帮助
-      -v, --version    显示版本号
+      --demo                使用独立的演示数据（不影响正式日志）
+      --foreground          前台运行，占用当前终端
+      --stop                请求后台实例退出（可与 --demo 连用）
+      --status              查看后台实例状态（可与 --demo 连用）
+      -h, --help            显示此帮助
+      -v, --version         显示版本号
 
     使用:
-      · 卡片顶部空白处按住拖动可移动位置，右下角拖动可自由调整宽高（水平/垂直独立，最大跟随当前屏幕）
-      · 顶部标签切换「待办」「周计划」「统计」：⌘1 待办、⌘2 周计划、⌘3 时间统计
-      · 字体大小可即时调节 75%–200%：⌘+ 放大、⌘- 缩小、⌘0 恢复默认；右键菜单栏图标或主菜单「外观设置…」可拖动滑块、查看百分比并恢复默认字体/窗口大小
-      · 周计划支持周期任务、单次任务、分类、当日/本周完成率、日/周视图，并在主窗口内切换周复盘、周期、分类子页面
-      · 周计划任务可手动开始计时：倒计时、超时提醒、暂停/继续、完成记录与底部计时栏
-      · 「统计」按日/周/月展示实际执行时长的分类环形图与任务明细（可切换历史周期）
-      · 导入自己的周计划模板：./todo --import-weekly 模板.json（格式见 README）
-      · 默认只在桌面层（不置顶、不遮普通窗口）；点一下卡片会像便签一样浮到其他窗口前面，
-        切到其他应用后自动回桌面；点右上角图钉可切换「始终置顶」
-      · 输入待办后按回车添加；双击任务文字可编辑
-      · 鼠标移到任务上可点垃圾桶删除；右键任务可标记完成或删除
-      · 左键点菜单栏图标显示/隐藏；右键菜单含外观设置、恢复默认窗口大小与退出
-      · 看不见卡片时再次运行 ./todo：临时浮到前台，切到其他应用后回桌面
+      · 窗口顶部空白处按住拖动可移动位置，右下角拖动可自由调整宽高（水平/垂直独立，最大跟随当前屏幕）
+      · 顶部标签切换「日志」「合集」「索引」：⌘1 日志、⌘2 合集、⌘3 索引
+      · 日志内切换「日记」「月日志」「未来日志」：快速记录任务 •、事件 ○、笔记 –；
+        任务可完成 ×、取消 ~、迁移 > 或计划到未来日志 <
+      · 日记选择任务/事件时可改「记录日期」（默认当前日期）；笔记不显示记录日期；
+        新增任务、事件、笔记时都可选择合集（可选，默认不加入合集）；
+        合集下拉菜单末尾可「＋ 新建合集」，在内联表单中创建并自动选中
+      · 选择任务时可选择「归属事件」（可选，默认不归属事件），把任务归到某个事件下；
+        任务行「归属事件」按钮可改归属或取消；今日记录按事件分组，归属任务作为
+        缩进的二级条目排列在事件下方，未归属任务与笔记仍在顶层
+      · 点击条目名称可直接行内编辑，右侧叉/勾用于取消或确认，编辑时框高度不变
+      · 合集可新建/重命名/归档/删除，并从日记把条目引用加入合集
+      · 索引自动汇总日志、合集与反思，支持搜索和点击跳转
+      · 字体大小可即时调节 75%–200%：⌘+ 放大、⌘- 缩小、⌘0 恢复默认；
+        主菜单/右键菜单栏图标「外观设置…」可拖动滑块、恢复默认字体与窗口大小
+      · 旧版 todos.json 与 weekly-plans.json 首次启动会自动无损迁移到 journal.json，
+        原文件保留并另做备份
+      · 作为普通 macOS 应用窗口运行：显示在 Dock 与 ⌘Tab，正常叠放并参与窗口循环；
+        点右上角图钉可切换「始终置顶」；关闭窗口后应用仍驻留 Dock 与菜单栏
+      · 点击 Dock 图标、左键点菜单栏图标、按 ⌘N 或再次运行 ./todo 可重新显示窗口
+      · 右键菜单栏图标含外观设置、恢复默认窗口大小与退出
       · 默认后台运行，关闭终端不会退出
 
     调试:
-      --snapshot <路径>   启动后把卡片渲染为 PNG（应用内快照，不需截屏权限）
-      --snapshot-only     渲染快照后退出（需配合 --snapshot）
-      --snapshot-hover    快照时模拟悬停第一条待办（显示删除按钮）
-      --snapshot-edit     快照时进入第一条待办的编辑状态
-      --snapshot-tab <名称> 快照前切换标签：todo、weekly 或 stats
-      --snapshot-week-view 快照周计划时展开完整周视图（需配合 --snapshot-tab weekly）
-      --self-test         运行内置交互冒烟测试后退出
+      --snapshot <路径>     启动后把卡片渲染为 PNG（应用内快照，不需截屏权限）
+      --snapshot-only       渲染快照后退出（需配合 --snapshot）
+      --snapshot-tab <名称> 快照前切换页面：journal、daily、monthly、future、collections 或 index
+      --self-test           运行内置交互冒烟测试后退出
     """
 
     static func parse(_ arguments: [String]) throws -> LaunchOptions {
@@ -110,24 +107,12 @@ struct LaunchOptions: Equatable {
                 options.snapshotPath = arguments[index]
             case "--snapshot-only":
                 options.snapshotOnly = true
-            case "--snapshot-hover":
-                options.snapshotHover = true
-            case "--snapshot-edit":
-                options.snapshotEdit = true
             case "--snapshot-tab":
                 guard index + 1 < arguments.count else {
                     throw LaunchError.missingValue("--snapshot-tab")
                 }
                 index += 1
                 options.snapshotTab = arguments[index]
-            case "--snapshot-week-view":
-                options.snapshotWeekView = true
-            case "--import-weekly":
-                guard index + 1 < arguments.count else {
-                    throw LaunchError.missingValue("--import-weekly")
-                }
-                index += 1
-                options.importWeeklyPath = arguments[index]
             case "--self-test":
                 options.selfTest = true
             case "--help", "-h":
