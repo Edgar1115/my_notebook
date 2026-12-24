@@ -24,9 +24,9 @@
 ### 1.2 数据流与持久化
 
 1. 启动时取得数据目录与单实例锁，创建设置存储与 `BulletJournalStore`。
-2. `store.load()` 读取 `journal.json`：JSON 语法损坏进入损坏恢复；版本不符进入 `.unsupportedVersion`；未知字段进入 `.unknownField`；合法 JSON 中未知的任务类型/状态/位置枚举值进入 `.unknownEnumValue`。后三者进入写保护，原文件字节保持不变。
+2. `store.load()` 读取 `journal.json`：JSON 语法损坏进入损坏恢复；语法合法但版本不符进入 `.unsupportedVersion`、未知字段进入 `.unknownField`、未知枚举字符串进入 `.unknownEnumValue`、缺少必要字段/字段类型不兼容/嵌套字段值不合法进入 `.incompatibleStructure`。后四者进入写保护，原文件字节保持不变且不生成损坏备份。
 3. 仅在“确实全新、没有旧版文件”的数据目录显式创建空 `journal.json`。
-4. `JournalMigration.migrateIfNeeded` 读取旧文件：先备份本次尝试的旧文件，再解析并合并，写入 `journal.json`，把失败来源记录到 `migrationState.pendingSources`。首次迁移备份失败且尚无迁移状态时，不创建 `journal.json`，通过 `blockWritesForMigrationFailure` 锁定所有普通业务写入，重启后仍可继续重试迁移。
+4. `JournalMigration.migrateIfNeeded` 读取旧文件：重试前若磁盘上已出现 `journal.json`（包括用户恢复的数据），先重新载入磁盘状态，禁止用旧内存状态覆盖；再备份本次尝试的旧文件，解析并合并，写入 `journal.json`，把失败来源记录到 `migrationState.pendingSources`。首次迁移备份失败且尚无迁移状态时，不创建 `journal.json`，通过 `blockWritesForMigrationFailure` 锁定所有普通业务写入，重启后仍可继续重试迁移。
 5. 每次变更基于当前快照修改内存状态，然后同步原子写入 `journal.json`；普通提交若处于写保护、写入失败或回滚条件满足，恢复内存状态并保留错误信息；只有重试迁移的 `installMigration` 可写入并在成功后解除首次迁移失败锁。
 6. 写保护时界面顶部持续显示 `WriteProtectionBanner` 的标题、原因与「重新尝试迁移 / 重新载入」入口，并禁用所有不可执行的业务修改控件；窗口控制、页签导航、索引查看与外观设置保持可用。
 7. 退出或窗口变化时保存 `settings.json`（独立于 `journal.json`）。
@@ -37,7 +37,9 @@
 | --- | --- | --- |
 | 加载缺失文件时隐式创建空日志 | `load()` 在文件不存在时直接 `persist()` 创建空 `journal.json`，迁移中止后会阻断后续重试 | `load()` 对缺失文件只进入 `.missing`；`initializeEmptyJournalIfNeeded()` 只允许在真正全新目录显式调用 |
 | 不支持版本与损坏混为一谈 | 版本不符抛出普通错误，被损坏恢复流程捕获，可能备份后覆盖原文件 | 先探测 `version`：版本不符进入 `.unsupportedVersion`，禁止写入、不备份/不改写/不替换原文件；未知字段进入 `.unknownField` 同样保护 |
-| 未知枚举值被当作损坏恢复 | 合法 JSON 中不认识的类型/状态/位置字符串解码失败，进入损坏恢复路径并可能生成备份 | 读取前扫描 `entries[].kind`、`entries[].state`、`entries[].location.kind`，未知枚举值进入 `.unknownEnumValue` 兼容性写保护：禁止写入、不生成损坏备份、原文件字节不变，与 JSON 语法损坏分开 |
+| 未知枚举值被当作损坏恢复 | 合法 JSON 中不认识的类型/状态/位置字符串解码失败，进入损坏恢复路径并可能生成备份 | 读取前扫描 `entries[].kind`、`entries[].state`、`entries[].location.kind`，未知枚举字符串进入 `.unknownEnumValue` 兼容性写保护：禁止写入、不生成损坏备份、原文件字节不变，与 JSON 语法损坏分开 |
+| 结构不兼容被当作 JSON 损坏 | 语法合法但缺少必要字段、字段类型错误或嵌套值不合法时，`JSONDecoder` 抛错被损坏恢复捕获，备份后可能覆盖原文件 | 先做 JSON 语法解析；语法合法后对根结构、version 类型、未知字段/枚举及 Codable 解码错误统一分类，结构问题进入 `.incompatibleStructure` 写保护：原字节不变、无损坏备份、普通写入被拒绝 |
+| 迁移重试使用过期内存状态 | 首次迁移失败后，重试直接按内存空状态重新安装，可能覆盖用户刚恢复的 `journal.json` | 迁移重试前调用 `reloadJournalFromDiskIfPresent()` 重新检查磁盘；若有效日志已出现则重新载入并停止覆盖迁移，保护恢复数据 |
 | 首次迁移失败后仍可写入空日志 | 备份/安装失败后没有迁移状态，普通新增操作可创建或修改 `journal.json` | 仅在 `migrationState == nil && isEmptyJournal` 的首次迁移失败时设置迁移失败写保护；普通 `commit` 全部拒绝且不触碰磁盘，重启后 `migrateIfNeeded` 仍可重试并在成功安装后解除写保护 |
 | 部分迁移失败后不再重试 | 只要 `journal.json` 存在就直接返回，失败来源没有持久记录 | 新增 `pendingSources`，记录失败文件、错误与尝试时间；下次启动只重试待处理文件，已成功来源不重复导入；旧状态文件和旧版空占位也能推断/恢复 |
 | 损坏备份可能覆盖旧备份 | 同名备份存在时先删除再复制 | 使用 `journal.corrupt-<epoch>[-n].json` 唯一命名，不删除已有备份；备份失败则禁止写入 |
@@ -49,7 +51,7 @@
 
 - `journal.json` 写入使用 `Data.write(options: [.atomic])`：先写临时文件再替换，避免读到半截 JSON。
 - 每次变更在内存快照之后执行；`commit` 失败会恢复条目、合集、反思、迁移状态与迁移失败锁到变更前，并调用 `onError`、更新 `lastSaveError`；存在 `writeProtection` 时普通 `commit` 在写盘前直接拒绝。
-- 损坏日志会先复制为独立备份；备份失败则进入写保护（`writesBlocked`），不覆盖原文件。未知版本、未知字段、未知枚举值不生成损坏备份，原文件字节保持不变。
+- 损坏日志（仅 JSON 语法无法解析）会先复制为独立备份；备份失败则进入写保护（`writesBlocked`），不覆盖原文件。版本不支持、未知字段、未知枚举值、结构不兼容均不生成损坏备份，原文件字节保持不变。
 - 旧文件迁移只读原文件，备份文件名带时间戳并在冲突时追加随机后缀，不删除旧备份；首次迁移失败后的重试是唯一允许在迁移失败锁下写入的路径，安装成功即清除迁移失败消息。
 - 仍需在跨平台阶段注意：当前权限 `chmod 0600` 是尽力而为；Windows 的原子替换/权限语义与 POSIX 不同；`settings.json` 目前仍是独立、未版本化的宽松设置文件，未纳入本次 journal 写保护范围。迁移时应把设置文件也纳入版本/备份策略，或保持与业务数据隔离且失败时可回退默认值。
 
@@ -81,11 +83,11 @@
    - 版本等于当前版本：进入字段与模型校验。
    - 版本不同：返回“不支持的版本”，禁止写入；原文件不备份、不改写、不覆盖。
 2. **当前版本未知字段与未知枚举值**：
-   - 不允许静默丢弃。当前 Swift 实现会对不认识的字段返回 `.unknownField`（未知字段写保护），对合法 JSON 字符串但不在 v1 枚举集合内的 `entries[].kind`、`entries[].state`、`entries[].location.kind` 返回 `.unknownEnumValue`（兼容性写保护），两者均禁止写入且不生成损坏备份、原文件字节保持不变。
+   - 不允许静默丢弃。当前 Swift 实现会对不认识的字段返回 `.unknownField`（未知字段写保护），对合法 JSON 字符串但不在 v1 枚举集合内的 `entries[].kind`、`entries[].state`、`entries[].location.kind` 返回 `.unknownEnumValue`（兼容性写保护）；对语法合法但缺少必要字段、字段类型不兼容、枚举字段值不是字符串或嵌套日期/UUID 等无法解码的情况返回 `.incompatibleStructure`（结构不兼容写保护）。它们均禁止写入、不生成损坏备份、原文件字节保持不变。
    - 未知枚举值与 JSON 语法错误必须分流：只有无法解析的 JSON 进入 `.recoveredFromCorruption` 备份恢复路径；语法合法但语义超出版本的日志必须保留原文件等待兼容版本或人工修复。
    - 后续 Rust 实现可使用“保留未知字段的原始 JSON 映射”策略，但必须满足：保存后未知字段仍存在；否则同样拒绝写入。无论采用哪种策略，TypeScript 前端不得参与数据重写。
 3. **JSON 损坏（无法解析）**：
-   - 与版本不兼容或未知枚举分开处理：先尝试复制到唯一损坏备份，再以空内存状态启动；若备份失败则禁止写入。不得删除旧备份。
+   - 与版本不兼容、未知字段/枚举或结构不兼容分开处理：只有 JSON 语法无法解析才复制到唯一损坏备份，再以空内存状态启动；若备份失败则禁止写入。语法合法但结构不兼容的日志必须进入写保护并保留原字节。不得删除旧备份。
 4. **版本升级规则**：
    - 只有破坏性或需要转换的结构变更才增加 `version`；每次升级提供显式 `vN → vN+1` 迁移函数。
    - 升级前先备份原文件；转换失败保持原文件和备份不动，不写半成品。
@@ -93,6 +95,7 @@
    - 所有版本共享同一份兼容样例和验收断言。
 5. **旧文件迁移规则**：
    - 只读旧文件，不改写、不删除；备份使用唯一文件名。
+   - 重试前必须重新检查磁盘 `journal.json`：如果用户已恢复或放入有效日志，先重新载入，不能在旧内存状态上继续安装迁移结果；该规则同样适用于首次迁移失败后的重试和部分迁移 `pendingSources` 重试。
    - 先备份本次所有待尝试旧文件；任一备份失败则中止且不写 `journal.json`。首次迁移尚未建立状态时，普通业务写入（新增条目、合集、反思等）全部被拒绝且不会隐式创建 `journal.json`；该失败状态在重启后仍可继续迁移，重试安装成功后解除写保护。
    - 分来源独立导入：成功来源写入 `sources`；失败来源写入 `pendingSources`（含错误和尝试时间）。
    - 重试只处理 `pendingSources`（旧状态无该字段时按“有旧文件但不在 sources 中”推断），合并到当前日志且不重复导入已成功来源。
@@ -109,6 +112,7 @@
 - `fixtures/journal/v1-pending-migration.json`：部分迁移失败状态，验证只重试待处理来源。
 - `fixtures/journal/v1-unknown-field.json`：同版本未知字段，验证 `.unknownField` 拒绝写入、原字节不变且无损坏备份。
 - `fixtures/journal/v1-unknown-kind.json`、`v1-unknown-state.json`、`v1-unknown-location.json`：同版本分别出现未知任务类型、未知任务状态、未知位置类型枚举值，验证 `.unknownEnumValue` 兼容性写保护（非损坏恢复）、原字节不变且无损坏备份。
+- `fixtures/journal/v1-missing-field.json`、`v1-type-mismatch.json`、`v1-missing-entry-field.json`：语法合法但分别缺少顶层必要字段、字段类型不兼容、缺少嵌套必要字段，验证 `.incompatibleStructure` 写保护、原字节不变且无损坏备份。
 - `fixtures/journal/unsupported-v99.json`：未来版本，验证版本拒绝且原字节不变、无备份。
 - `fixtures/journal/corrupt.json`：损坏 JSON，验证唯一备份和恢复。
 - `fixtures/legacy/todos-v1.json`、`weekly-plans-v1.json`：旧版数据及未识别旧字段，验证无损迁移、归档、计时/实际时长/例外保留；若目标月已有用户月度反思，还需验证冲突合并标记、唯一月度反思与重复重试不重复追加。
@@ -211,7 +215,7 @@ desktop-stickyNote/
 ### 阶段 0：审查与数据安全（当前）
 - 保留 Swift 应用与 `main` 分支；在独立分支修复数据安全问题。
 - 完成共享 fixtures、Swift 回归测试、架构文档。
-- 已完成首次迁移失败写保护与重试横幅、月度反思冲突合并、未知枚举值兼容性写保护及全界面只读禁用，并补充对应 Swift 单元与 AppKit 交互自测。
+- 已完成首次迁移失败写保护与重试横幅、月度反思冲突合并、未知枚举值兼容性写保护及全界面只读禁用；收尾阶段补充迁移重试前磁盘重载、语法合法但结构不兼容的写保护区分，并补齐对应 Swift 单元与 AppKit 交互自测。
 - 不写 Tauri 业务代码。
 
 ### 阶段 1：兼容核心与骨架
@@ -250,8 +254,8 @@ swift test
 .build/debug/DeskTodo --self-test
 ```
 
-- `swift test`：当前共 41 项（21 项核心/迁移/持久化 + 20 项布局几何）。覆盖空日志不隐式创建、版本不支持/未知字段/未知枚举值写保护及原文件字节不变、未知枚举不进入损坏备份、损坏唯一备份、首次迁移备份失败禁止写入且重启/重试后解除保护、备份失败不写空日志、部分迁移只重试失败来源且不重复、同月月度反思冲突合并保留用户内容及重复重试不重复追加、旧空占位恢复、共享样例完整加载、旧版字段 raw 保留、原子写失败回滚、窗口几何等。
-- `--self-test`：当前 350 项真实 AppKit 视图交互与布局检查，包含写保护横幅持续显示、重新载入/重新尝试迁移入口、保护状态下快速记录/反思/合集/未来日志修改控件禁用而窗口/页签仍可操作及原文件字节不变，验证界面交互未受影响。
+- `swift test`：当前共 43 项（23 项核心/迁移/持久化 + 20 项布局几何）。覆盖空日志不隐式创建、版本不支持/未知字段/未知枚举值/结构不兼容写保护及原文件字节不变、未知枚举和结构不兼容不进入损坏备份、损坏唯一备份、首次迁移备份失败禁止写入且重启/重试后解除保护、迁移重试前重新载入磁盘上用户恢复的日志避免覆盖、备份失败不写空日志、部分迁移只重试失败来源且不重复、同月月度反思冲突合并保留用户内容及重复重试不重复追加、旧空占位恢复、共享样例完整加载、旧版字段 raw 保留、原子写失败回滚、窗口几何等。
+- `--self-test`：当前 351 项真实 AppKit 视图交互与布局检查，包含写保护横幅持续显示、重新载入/重新尝试迁移入口、保护状态下快速记录/反思/合集/未来日志修改控件禁用而窗口/页签仍可操作、原文件字节不变及结构不兼容写保护，验证界面交互未受影响。
 - 上述命令仅代表 macOS 本机 Swift 实现验证；Windows/Linux 与 Tauri 尚无可执行工程，不能声称跨平台构建通过。
 
 ### 6.2 共享契约验收（Rust + TypeScript）
@@ -259,10 +263,10 @@ swift test
 - Rust 核心与存储测试读取同一 `fixtures/`：
   - `v1-full.json` 往返后所有 UUID、时间、状态、位置、`eventId`、迁移双链、合集引用、反思、`legacyDetail` 完全一致。
   - `v1-pending-migration.json` 只导入待处理周计划一次，保留已有待办，不重复来源。
-  - `v1-unknown-field.json` 原字节不变、写入被拒绝、无损坏备份；`v1-unknown-kind.json`、`v1-unknown-state.json`、`v1-unknown-location.json` 分别以 `.unknownEnumValue` 进入兼容性写保护，原字节不变、无损坏备份、普通修改被拒绝；`unsupported-v99.json` 原字节不变、写入被拒绝、无备份。
+  - `v1-unknown-field.json` 原字节不变、写入被拒绝、无损坏备份；`v1-unknown-kind.json`、`v1-unknown-state.json`、`v1-unknown-location.json` 分别以 `.unknownEnumValue` 进入兼容性写保护，原字节不变、无损坏备份、普通修改被拒绝；`v1-missing-field.json`、`v1-type-mismatch.json`、`v1-missing-entry-field.json` 以 `.incompatibleStructure` 进入结构不兼容写保护，原字节不变、无损坏备份、普通修改被拒绝；`unsupported-v99.json` 原字节不变、写入被拒绝、无备份。
   - `corrupt.json` 备份唯一且保留旧备份。
   - 两个 legacy fixture 迁移数量、归档合集、月度反思、原始 JSON 未知字段/计时/例外全部保留；同月已有用户月度反思时合并结果保持唯一月度反思，重复重试不重复追加标记与历史文本。
-  - 首次旧版迁移备份失败时原文件与字节保持不变、不创建空 `journal.json`、普通写入被拒绝；重启/重试成功后写保护解除。
+  - 首次旧版迁移备份失败时原文件与字节保持不变、不创建空 `journal.json`、普通写入被拒绝；重启/重试成功后写保护解除。迁移重试前若磁盘出现用户恢复的有效日志，必须先重载并保持该文件字节不变。
 - TS 桥接契约测试断言命令 DTO 与 Rust 返回结构一致；React 不出现业务规则分支副本。
 - 每个阶段变更都要求同一 fixture 在 Swift 与 Rust 上得到等价语义结果。
 

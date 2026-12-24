@@ -2588,6 +2588,22 @@ final class SelfTestRunner {
             "未知枚举值进入兼容性写保护而不是损坏恢复"
         )
 
+        let incompatibleURL = base.appendingPathComponent("incompatible.json")
+        let incompatibleJSON = """
+        {"version":1,"entries":[],"collections":[],"dailyReflections":[]}
+        """
+        _ = try? incompatibleJSON.write(to: incompatibleURL, atomically: true, encoding: .utf8)
+        let incompatibleOriginal = try? Data(contentsOf: incompatibleURL)
+        let incompatibleStore = BulletJournalStore(fileURL: incompatibleURL, calendar: calendar)
+        incompatibleStore.load()
+        expect(
+            incompatibleStore.writeProtection?.kind == .incompatibleStructure
+                && !incompatibleStore.isWritable
+                && incompatibleStore.lastLoadIssue?.contains("monthlyReflections") == true
+                && ((try? Data(contentsOf: incompatibleURL)) ?? nil) == incompatibleOriginal,
+            "语法合法但缺少必要字段的日志进入结构不兼容写保护且保留原文件"
+        )
+
         let root = RootView(
             frame: NSRect(x: 0, y: 0, width: 420, height: 820),
             store: protectedStore,

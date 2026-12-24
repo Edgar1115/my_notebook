@@ -554,6 +554,89 @@ final class BulletJournalCoreTests: XCTestCase {
         }
     }
 
+    func testStructurallyIncompatibleJSONUsesWriteProtection() throws {
+        let day = LocalDate(year: 2026, month: 12, day: 23)
+        let month = JournalMonth(year: 2026, month: 12)
+        let cases: [(path: String, expectedFragments: [String])] = [
+            ("journal/v1-missing-field.json", ["缺少必要字段", "monthlyReflections"]),
+            ("journal/v1-type-mismatch.json", ["字段类型不兼容", "entries"]),
+            ("journal/v1-missing-entry-field.json", ["缺少必要字段", "text"])
+        ]
+        for (path, fragments) in cases {
+            let fixture = try fixtureData(path)
+            try fixture.write(to: fileURL, options: .atomic)
+            let store = makeStore()
+            store.load()
+            guard case .incompatibleStructure(let issue) = store.loadState else {
+                XCTFail("Expected incompatibleStructure for \(path), got \(store.loadState)")
+                continue
+            }
+            for fragment in fragments {
+                XCTAssertTrue(issue.contains(fragment), "\(path): \(issue) missing \(fragment)")
+            }
+            XCTAssertEqual(store.writeProtection?.kind, .incompatibleStructure, path)
+            XCTAssertEqual(store.writeProtection?.canRetryMigration, false, path)
+            XCTAssertFalse(store.isWritable, path)
+            XCTAssertFalse(store.initializeEmptyJournalIfNeeded(), path)
+            XCTAssertNil(store.addEntry(kind: .note, text: "不应写入", location: .daily(day)), path)
+            XCTAssertNil(store.addCollection(name: "不应创建"), path)
+            if case .failed = store.saveDailyReflection(date: day, text: "不应保存") {
+            } else {
+                XCTFail("Expected daily reflection save to fail under incompatible structure: \(path)")
+            }
+            if case .failed = store.saveMonthlyReflection(month: month, review: "不应保存", nextFocus: "") {
+            } else {
+                XCTFail("Expected monthly reflection save to fail under incompatible structure: \(path)")
+            }
+            XCTAssertEqual(try Data(contentsOf: fileURL), fixture, "\(path) must stay byte-identical")
+            let extras = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+                .filter { $0.contains("backup") || $0.contains("corrupt") }
+            XCTAssertTrue(extras.isEmpty, "\(path) must not create corruption backups")
+        }
+
+        let inlineCases: [(name: String, json: String, expectedFragment: String)] = [
+            ("top-level array", "[1, 2, 3]", "根节点"),
+            ("version wrong type", """
+            {"version":"1","entries":[],"collections":[],"dailyReflections":[],"monthlyReflections":[]}
+            """, "$.version"),
+            ("non-string enum type", """
+            {
+              "version": 1,
+              "entries": [{
+                "id": "99999999-9999-4999-8999-999999999999",
+                "kind": 42,
+                "state": "open",
+                "text": "字段类型错误",
+                "location": {"kind": "daily", "date": "2026-12-23"},
+                "collectionIds": [],
+                "createdAt": "2026-12-23T08:00:00.000Z",
+                "updatedAt": "2026-12-23T08:00:00.000Z"
+              }],
+              "collections": [],
+              "dailyReflections": [],
+              "monthlyReflections": []
+            }
+            """, "字段类型不兼容 $.entries")
+        ]
+        for item in inlineCases {
+            let data = Data(item.json.utf8)
+            try data.write(to: fileURL, options: .atomic)
+            let store = makeStore()
+            store.load()
+            guard case .incompatibleStructure(let issue) = store.loadState else {
+                XCTFail("Expected incompatibleStructure for \(item.name), got \(store.loadState)")
+                continue
+            }
+            XCTAssertTrue(issue.contains(item.expectedFragment), "\(item.name): \(issue)")
+            XCTAssertEqual(store.writeProtection?.kind, .incompatibleStructure, item.name)
+            XCTAssertFalse(store.isWritable, item.name)
+            XCTAssertEqual(try Data(contentsOf: fileURL), data, item.name)
+            let extras = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+                .filter { $0.contains("backup") || $0.contains("corrupt") }
+            XCTAssertTrue(extras.isEmpty, "\(item.name) must not create corruption backups")
+        }
+    }
+
     func testCorruptJournalBacksUpWithoutDeletingOlderBackup() throws {
         let corrupt = try fixtureData("journal/corrupt.json")
         try corrupt.write(to: fileURL)
@@ -668,6 +751,52 @@ final class BulletJournalCoreTests: XCTestCase {
         XCTAssertEqual(restarted.entries.count, 2)
         XCTAssertNotNil(relaunched.addEntry(kind: .note, text: "迁移完成后可写入", location: .daily(day)))
         XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+    }
+
+    func testMigrationRetryReloadsRestoredJournalFromDiskBeforeWriting() throws {
+        let todosData = try fixtureData("legacy/todos-v1.json")
+        let todosURL = directory.appendingPathComponent("todos.json")
+        try todosData.write(to: todosURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        let permissionsEnforced = !FileManager.default.isWritableFile(atPath: directory.path)
+        guard permissionsEnforced else {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            throw XCTSkip("Directory permissions are not enforced for the current test user")
+        }
+        let store = makeStore()
+        let failed = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        XCTAssertNotNil(failed.error)
+        XCTAssertEqual(store.writeProtection?.kind, .legacyMigrationFailed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // The user restores a journal file while the stale protected store is
+        // still alive. Retrying migration must reload disk first and not
+        // overwrite this newly restored data.
+        let restoredData = try fixtureData("journal/v1-full.json")
+        try restoredData.write(to: fileURL, options: .atomic)
+        let retry = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(30) }
+        XCTAssertNil(retry.error)
+        XCTAssertFalse(retry.performed)
+        XCTAssertTrue(retry.backups.isEmpty)
+        XCTAssertEqual(store.loadState, .loaded)
+        XCTAssertTrue(store.isWritable)
+        XCTAssertNil(store.writeProtection)
+        XCTAssertEqual(store.entries.count, 7)
+        XCTAssertFalse(store.entries.contains { $0.text == "旧版待办：整理书桌" })
+        XCTAssertEqual(try Data(contentsOf: fileURL), restoredData)
+        XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+        let backupFiles = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.contains("backup") }
+        XCTAssertTrue(backupFiles.isEmpty)
     }
 
     func testPartialMigrationMergesUserMonthlyReflectionAndRepeatedRetryIsIdempotent() throws {

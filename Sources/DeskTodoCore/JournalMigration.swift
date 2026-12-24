@@ -146,6 +146,13 @@ public enum JournalMigration {
         var report = JournalMigrationReport()
         if store.loadState == .notLoaded {
             store.load()
+        } else if store.writeProtection?.canRetryMigration == true
+                    || store.loadState == .missing
+                    || store.isEmptyJournal
+                    || store.migrationState != nil {
+            // A retry must not trust stale in-memory state: if journal.json now
+            // exists (including one restored by the user), reload it first.
+            _ = store.reloadJournalFromDiskIfPresent()
         }
         guard store.canRunLegacyMigration else { return report }
 
@@ -181,7 +188,8 @@ public enum JournalMigration {
                 // bookkeeping; never guess or merge legacy files into it.
                 return report
             }
-        case .unsupportedVersion, .unknownField, .unknownEnumValue, .recoveredFromCorruption, .notLoaded:
+        case .unsupportedVersion, .unknownField, .unknownEnumValue, .incompatibleStructure,
+             .recoveredFromCorruption, .notLoaded:
             return report
         }
 

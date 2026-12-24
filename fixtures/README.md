@@ -17,16 +17,20 @@ Both stacks must load or migrate the same files with the same observable result.
 - Unknown fields in a v1 journal are never silently discarded. A reader that
   does not understand a field must refuse writes and leave the original file
   untouched; a future breaking layout requires a new `version`.
-- Valid JSON strings in enum fields (`entries[].kind`, `entries[].state`,
-  `entries[].location.kind`) are also validated against the v1 vocabulary.
-  Unknown enum values enter compatibility write protection: writes are refused,
-  the original bytes stay unchanged and no corruption backup is created. This
-  is distinct from malformed JSON syntax, which uses the corruption-backup path,
-  and from an unsupported `version`, which is rejected without backup.
+- Valid JSON that matches an unknown `version`, contains unknown fields, uses
+  unknown enum strings, or is structurally incompatible (missing required
+  fields, wrong field types, invalid nested values) enters compatibility write
+  protection: writes are refused and the original bytes stay unchanged without
+  a corruption backup. Only genuinely malformed JSON syntax uses the
+  corruption-backup recovery path.
 - When a source file's backup fails during the first legacy migration (no
   existing journal or migration state), the reader must not create an empty
   `journal.json` and must block ordinary journal mutations until migration is
   retried successfully. The failure state is retryable after an app restart.
+- Before any migration retry (including after a failed first migration or a
+  partial migration), re-check `journal.json` on disk. If a valid journal now
+  exists (for example restored by the user), reload it and never overwrite it
+  with stale in-memory migration state.
 - Legacy weekly reviews imported into a month that already has user-authored
   monthly reflection content must merge into the single monthly reflection:
   keep the user's current review/goals as the leading content, append legacy
@@ -45,6 +49,9 @@ Both stacks must load or migrate the same files with the same observable result.
 | `journal/v1-unknown-kind.json` | Same version, unknown entry kind (`futureTask`) | Enum compatibility write protection (not corruption recovery); original bytes and backups stay unchanged, ordinary mutations refused. |
 | `journal/v1-unknown-state.json` | Same version, unknown entry state (`paused`) | Enum compatibility write protection (not corruption recovery); original bytes and backups stay unchanged, ordinary mutations refused. |
 | `journal/v1-unknown-location.json` | Same version, unknown location kind (`weekly`) | Enum compatibility write protection (not corruption recovery); original bytes and backups stay unchanged, ordinary mutations refused. |
+| `journal/v1-missing-field.json` | Valid JSON missing required `monthlyReflections` | Structural compatibility write protection (missing required field); original bytes stay unchanged, no corruption backup, ordinary mutations refused. |
+| `journal/v1-type-mismatch.json` | Valid JSON with `entries` as a string | Structural compatibility write protection (wrong field type); original bytes stay unchanged, no corruption backup, ordinary mutations refused. |
+| `journal/v1-missing-entry-field.json` | Valid JSON with an entry missing required `text` | Structural compatibility write protection for nested missing required fields; original bytes stay unchanged, no corruption backup. |
 | `journal/unsupported-v99.json` | Future schema version | Version incompatibility write protection; original bytes must not change and no backup replaces it. |
 | `journal/corrupt.json` | Unparseable JSON | Copied to a unique `journal.corrupt-<epoch>[-n].json` backup, then the store starts empty; existing backups are never deleted. |
 | `legacy/todos-v1.json` | Legacy `todos.json` v1 | 2 items (open + completed) migrated as dated tasks with original IDs and read-only legacy detail. |

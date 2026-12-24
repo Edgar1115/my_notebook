@@ -65,6 +65,10 @@ public enum JournalLoadState: Equatable {
     /// A current-version file contains a valid JSON string for an enum field
     /// (entry kind/state or location kind) that this build does not know.
     case unknownEnumValue(String)
+    /// The file is syntactically valid JSON, but required fields are missing
+    /// or field types do not match the current schema. The original file is
+    /// protected exactly like other compatibility mismatches.
+    case incompatibleStructure(String)
 }
 
 /// Explains why journal mutations are currently refused. Read-only access,
@@ -75,6 +79,7 @@ public struct JournalWriteProtection: Equatable {
         case unsupportedVersion
         case unknownField
         case unknownEnumValue
+        case incompatibleStructure
         case corruptBackupFailed
     }
 
@@ -119,10 +124,6 @@ public final class BulletJournalStore {
         let monthlyReflections: [JournalMonthlyReflection]
         let migrationState: JournalMigrationState?
         let migrationFailureMessage: String?
-    }
-
-    private struct FileVersionProbe: Decodable {
-        var version: Int
     }
 
     private enum StoreError: Error, CustomStringConvertible {
@@ -242,6 +243,13 @@ public final class BulletJournalStore {
                 message: lastLoadIssue ?? "无法识别类型值 \(issue)，已保护原文件。",
                 canRetryMigration: false
             )
+        case .incompatibleStructure(let issue):
+            return JournalWriteProtection(
+                kind: .incompatibleStructure,
+                title: "日志数据结构不兼容",
+                message: lastLoadIssue ?? "数据结构与当前版本不兼容（\(issue)），已保护原文件。",
+                canRetryMigration: false
+            )
         case .recoveredFromCorruption(_, let blocked) where blocked:
             return JournalWriteProtection(
                 kind: .corruptBackupFailed,
@@ -275,7 +283,7 @@ public final class BulletJournalStore {
             return true
         case .recoveredFromCorruption(_, let writesBlocked):
             return !writesBlocked
-        case .unsupportedVersion, .unknownField, .unknownEnumValue:
+        case .unsupportedVersion, .unknownField, .unknownEnumValue, .incompatibleStructure:
             return false
         }
     }
@@ -287,6 +295,16 @@ public final class BulletJournalStore {
         guard migrationFailureMessage != reason else { return }
         migrationFailureMessage = reason
         onChange?()
+    }
+
+    /// Re-reads `journal.json` when it now exists on disk. Used before a
+    /// migration retry so stale in-memory state never overwrites a file the
+    /// user restored while protection was active.
+    @discardableResult
+    public func reloadJournalFromDiskIfPresent() -> Bool {
+        guard fileManager.fileExists(atPath: fileURL.path) else { return false }
+        load()
+        return true
     }
 
     public func load() {
@@ -303,30 +321,58 @@ public final class BulletJournalStore {
             loadState = .missing
             return
         }
+        let data: Data
         do {
-            let data = try Data(contentsOf: fileURL)
-            // Probe the version before decoding the payload. A newer/unknown
-            // version is valid data we do not understand; it must be treated
-            // differently from a corrupt file and must never be overwritten.
-            let probe = try decoder.decode(FileVersionProbe.self, from: data)
-            guard probe.version == Self.currentVersion else {
-                loadState = .unsupportedVersion(probe.version)
-                writesBlocked = true
-                lastLoadIssue = "日志数据版本不受支持（v\(probe.version)，当前支持 v\(Self.currentVersion)），已禁止写入以保护原文件"
-                return
-            }
-            if let issue = Self.unknownKeyIssue(in: data) {
-                loadState = .unknownField(issue)
-                writesBlocked = true
-                lastLoadIssue = "日志包含当前版本无法识别的数据字段（\(issue)），已禁止写入以保护原文件"
-                return
-            }
-            if let issue = Self.unknownEnumIssue(in: data) {
-                loadState = .unknownEnumValue(issue)
-                writesBlocked = true
-                lastLoadIssue = "日志包含当前版本无法识别的类型值（\(issue)），已禁止写入以保护原文件"
-                return
-            }
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            recoverFromCorruptFile(reason: "无法读取文件")
+            return
+        }
+        // JSON syntax errors take the corruption-backup recovery path. Once
+        // JSON syntax is valid, any incompatibility (wrong top-level shape,
+        // missing fields, wrong types, unknown fields/enums, dates or UUIDs)
+        // is protected as valid data this build cannot safely rewrite.
+        let rootObject: Any
+        do {
+            rootObject = try JSONSerialization.jsonObject(
+                with: data,
+                options: [.fragmentsAllowed]
+            )
+        } catch {
+            recoverFromCorruptFile(reason: "格式错误")
+            return
+        }
+        guard let root = rootObject as? [String: Any] else {
+            enterIncompatibleStructure("根节点必须是 JSON 对象")
+            return
+        }
+        guard let versionRaw = root["version"] else {
+            enterIncompatibleStructure("缺少必要字段 $.version")
+            return
+        }
+        guard let version = Self.integerValue(versionRaw) else {
+            enterIncompatibleStructure("字段 $.version 类型不兼容，期望整数")
+            return
+        }
+        guard version == Self.currentVersion else {
+            loadState = .unsupportedVersion(version)
+            writesBlocked = true
+            lastLoadIssue = "日志数据版本不受支持（v\(version)，当前支持 v\(Self.currentVersion)），已禁止写入以保护原文件"
+            return
+        }
+        if let issue = Self.unknownKeyIssue(in: root) {
+            loadState = .unknownField(issue)
+            writesBlocked = true
+            lastLoadIssue = "日志包含当前版本无法识别的数据字段（\(issue)），已禁止写入以保护原文件"
+            return
+        }
+        if let issue = Self.unknownEnumIssue(in: root) {
+            loadState = .unknownEnumValue(issue)
+            writesBlocked = true
+            lastLoadIssue = "日志包含当前版本无法识别的类型值（\(issue)），已禁止写入以保护原文件"
+            return
+        }
+        do {
             let envelope = try decoder.decode(FileEnvelope.self, from: data)
             entries = envelope.entries
             collections = envelope.collections
@@ -334,9 +380,17 @@ public final class BulletJournalStore {
             monthlyReflections = envelope.monthlyReflections
             migrationState = envelope.migrationState
             loadState = .loaded
+        } catch let error as DecodingError {
+            enterIncompatibleStructure(Self.decodingIssueDescription(error))
         } catch {
-            recoverFromCorruptFile(reason: "格式错误")
+            enterIncompatibleStructure("数据结构无法解码")
         }
+    }
+
+    private func enterIncompatibleStructure(_ issue: String) {
+        loadState = .incompatibleStructure(issue)
+        writesBlocked = true
+        lastLoadIssue = "日志数据结构与当前版本不兼容（\(issue)），已禁止写入以保护原文件"
     }
 
     /// Creates the initial empty journal only for a genuinely fresh data
@@ -369,12 +423,58 @@ public final class BulletJournalStore {
         dictionary.keys.sorted().first { !allowed.contains($0) }.map { "\(path).\($0)" }
     }
 
-    /// Rejects unknown keys in a v1 journal instead of letting synthesized
-    /// Codable silently discard them on the next save.
-    private static func unknownKeyIssue(in data: Data) -> String? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    private static func integerValue(_ value: Any) -> Int? {
+        guard let number = value as? NSNumber else { return nil }
+        let objCType = String(cString: number.objCType)
+        // JSONSerialization represents booleans as NSNumber with objCType "c";
+        // JSON integer numbers use integer NSNumber encodings.
+        let integerTypes: Set<String> = ["q", "i", "l", "s", "Q", "I", "L", "S"]
+        guard integerTypes.contains(objCType) else { return nil }
+        let double = number.doubleValue
+        guard double.isFinite,
+              double >= Double(Int.min),
+              double <= Double(Int.max),
+              double.rounded(.towardZero) == double else {
             return nil
         }
+        return number.intValue
+    }
+
+    private static func codingPathDescription(_ path: [CodingKey]) -> String {
+        var result = "$"
+        for key in path {
+            if let index = key.intValue {
+                result += "[\(index)]"
+            } else {
+                result += ".\(key.stringValue)"
+            }
+        }
+        return result
+    }
+
+    private static func decodingIssueDescription(_ error: DecodingError) -> String {
+        switch error {
+        case .keyNotFound(let key, let context):
+            let path = codingPathDescription(context.codingPath + [key])
+            return "缺少必要字段 \(path)"
+        case .typeMismatch(_, let context):
+            return "字段类型不兼容 \(codingPathDescription(context.codingPath))"
+        case .valueNotFound(_, let context):
+            return "必要字段为空 \(codingPathDescription(context.codingPath))"
+        case .dataCorrupted(let context):
+            let path = codingPathDescription(context.codingPath)
+            if context.debugDescription.isEmpty {
+                return "字段值不合法 \(path)"
+            }
+            return "字段值不合法 \(path)：\(context.debugDescription)"
+        @unknown default:
+            return "数据结构无法解码"
+        }
+    }
+
+    /// Rejects unknown keys in a v1 journal instead of letting synthesized
+    /// Codable silently discard them on the next save.
+    private static func unknownKeyIssue(in root: [String: Any]) -> String? {
         if let key = firstUnknownKey(
             in: root,
             allowed: ["version", "entries", "collections", "dailyReflections", "monthlyReflections", "migrationState"],
@@ -478,38 +578,29 @@ public final class BulletJournalStore {
     }
 
     /// Detects syntactically valid JSON holding enum strings this build does
-    /// not recognize. This is compatibility protection, not corruption
-    /// recovery, so the original file is never backed up or overwritten.
-    private static func unknownEnumDescription(_ value: Any) -> String {
-        if value is NSNull { return "null" }
-        if let string = value as? String { return string }
-        return String(describing: value)
-    }
-
-    private static func unknownEnumIssue(in data: Data) -> String? {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let entries = root["entries"] as? [[String: Any]] else {
+    /// not recognize. Non-string enum values fall through to schema decoding
+    /// and are classified as incompatible structure. This is compatibility
+    /// protection, not corruption recovery, so the original file is never
+    /// backed up or overwritten.
+    private static func unknownEnumIssue(in root: [String: Any]) -> String? {
+        guard let entries = root["entries"] as? [[String: Any]] else {
             return nil
         }
         let kinds: Set<String> = ["task", "event", "note"]
         let states: Set<String> = ["open", "completed", "cancelled", "migrated", "scheduled"]
         let locationKinds: Set<String> = ["daily", "monthly", "future", "collection"]
-        func isKnown(_ value: Any, in allowed: Set<String>) -> Bool {
-            guard let string = value as? String else { return false }
-            return allowed.contains(string)
-        }
         for (index, entry) in entries.enumerated() {
             let path = "$.entries[\(index)]"
-            if let rawKind = entry["kind"], !isKnown(rawKind, in: kinds) {
-                return "\(path).kind = \(unknownEnumDescription(rawKind))"
+            if let kind = entry["kind"] as? String, !kinds.contains(kind) {
+                return "\(path).kind = \(kind)"
             }
-            if let rawState = entry["state"], !isKnown(rawState, in: states) {
-                return "\(path).state = \(unknownEnumDescription(rawState))"
+            if let state = entry["state"] as? String, !states.contains(state) {
+                return "\(path).state = \(state)"
             }
             if let location = entry["location"] as? [String: Any],
-               let rawKind = location["kind"],
-               !isKnown(rawKind, in: locationKinds) {
-                return "\(path).location.kind = \(unknownEnumDescription(rawKind))"
+               let kind = location["kind"] as? String,
+               !locationKinds.contains(kind) {
+                return "\(path).location.kind = \(kind)"
             }
         }
         return nil
