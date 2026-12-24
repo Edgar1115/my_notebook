@@ -773,3 +773,155 @@ fn entry_collection_reference_edits_are_atomic_and_preserve_archived_history() {
     );
     assert_eq!(moved.collection_ids, vec![second.id]);
 }
+
+#[test]
+fn migration_history_type_changes_and_target_deletion_cannot_reactivate_tasks() {
+    let mut journal = empty();
+    let day = LocalDate::new(2026, 12, 23);
+    let future = JournalEntryLocation::Future {
+        month: JournalMonth::new(2027, 1),
+    };
+    let t0 = at(2026, 12, 23, 12);
+
+    let source = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "迁移历史来源",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let target = journal
+        .migrate_entry(source.id, future.clone(), t0)
+        .unwrap();
+    assert_eq!(
+        journal.entry(source.id).unwrap().state,
+        JournalEntryState::Scheduled
+    );
+
+    // Changing the type of a migration source must never reset it to open or
+    // detach it from the chain. Text edits remain allowed.
+    assert!(!journal.update_entry(source.id, None, Some(JournalEntryKind::Note), t0));
+    assert!(!journal.update_entry(source.id, None, Some(JournalEntryKind::Task), t0));
+    let source_before = journal.entry(source.id).unwrap().clone();
+    assert_eq!(
+        source_before.state,
+        JournalEntryState::Scheduled,
+        "rejected type change keeps history state and links"
+    );
+    assert_eq!(source_before.migrated_to_id, Some(target.id));
+    assert!(journal.update_entry(source.id, Some("历史文字"), None, t0));
+    assert_eq!(journal.entry(source.id).unwrap().text, "历史文字");
+
+    // The open migration target is still an active task, but its type is
+    // part of the migration chain and cannot be converted either.
+    assert!(!journal.update_entry(target.id, None, Some(JournalEntryKind::Note), t0));
+    assert_eq!(
+        journal.entry(target.id).unwrap().kind,
+        JournalEntryKind::Task
+    );
+    assert_eq!(
+        journal.entry(target.id).unwrap().migrated_from_id,
+        Some(source.id)
+    );
+
+    // Deleting the target detaches the source but leaves it as historical
+    // (Migrated), never as an active/scheduled task that could be reopened,
+    // moved, migrated again, or converted into an open task.
+    assert!(journal.delete_entry(target.id, t0));
+    let detached = journal.entry(source.id).unwrap().clone();
+    assert_eq!(detached.migrated_to_id, None);
+    assert_eq!(detached.state, JournalEntryState::Migrated);
+    assert!(detached.is_migration_history());
+    assert!(!detached.is_open_task());
+    assert!(!journal.update_entry(source.id, None, Some(JournalEntryKind::Note), t0));
+    assert!(!journal.update_entry(source.id, None, Some(JournalEntryKind::Task), t0));
+    assert!(!journal.move_entry(source.id, JournalEntryLocation::Daily { date: day }, t0));
+    assert!(!journal.reopen_entry(source.id, t0));
+    assert!(!journal.cancel_entry(source.id, t0));
+    assert!(journal
+        .migrate_entry(source.id, future.clone(), t0)
+        .is_none());
+    assert_eq!(
+        journal.entry(source.id).unwrap().state,
+        JournalEntryState::Migrated
+    );
+
+    // A Future Log task that was only moved (no migration links) stays a
+    // legitimate task and may still change type after being moved back.
+    let movable = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "合法未来任务",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert!(journal.move_entry(movable.id, future.clone(), t0));
+    assert_eq!(
+        journal.entry(movable.id).unwrap().state,
+        JournalEntryState::Scheduled
+    );
+    assert_eq!(journal.entry(movable.id).unwrap().migrated_to_id, None);
+    assert!(journal.move_entry(movable.id, JournalEntryLocation::Daily { date: day }, t0));
+    assert!(journal.update_entry(movable.id, None, Some(JournalEntryKind::Note), t0));
+    assert_eq!(
+        journal.entry(movable.id).unwrap().kind,
+        JournalEntryKind::Note
+    );
+    assert_eq!(
+        journal.entry(movable.id).unwrap().state,
+        JournalEntryState::Open
+    );
+}
+
+#[test]
+fn deleting_event_unbinds_assigned_tasks_without_removing_tasks() {
+    let mut journal = empty();
+    let day = LocalDate::new(2026, 12, 23);
+    let t0 = at(2026, 12, 23, 12);
+    let event = journal
+        .add_entry(
+            JournalEntryKind::Event,
+            "启动会",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    let task = journal
+        .add_entry(
+            JournalEntryKind::Task,
+            "准备材料",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            Some(event.id),
+            t0,
+        )
+        .unwrap();
+    let note = journal
+        .add_entry(
+            JournalEntryKind::Note,
+            "会议笔记",
+            JournalEntryLocation::Daily { date: day },
+            &[],
+            None,
+            t0,
+        )
+        .unwrap();
+    assert!(journal.delete_entry(event.id, t0));
+    let remaining_task = journal.entry(task.id).unwrap();
+    assert_eq!(remaining_task.event_id, None);
+    assert_eq!(
+        remaining_task.location,
+        JournalEntryLocation::Daily { date: day }
+    );
+    assert_eq!(remaining_task.state, JournalEntryState::Open);
+    assert!(journal.entry(note.id).is_some());
+    assert!(journal.entry(event.id).is_none());
+}

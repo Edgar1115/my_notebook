@@ -12,6 +12,8 @@ import {
   EMPTY_RAPID_DRAFT,
   futureDraftScope,
   monthFromDate,
+  type CollectionEditDraft,
+  type EntryEditDraft,
   type RapidDraft,
 } from "../../app/uiState";
 import { InlineActionPanel } from "./InlineActionPanel";
@@ -46,6 +48,8 @@ export function FutureLog({
   snapshot,
   anchor,
   drafts,
+  entryEdits,
+  collectionEdits,
   onDraftChange,
   busy,
   feedback,
@@ -56,6 +60,8 @@ export function FutureLog({
   snapshot: JournalSnapshot;
   anchor: JournalMonth;
   drafts: Record<string, RapidDraft>;
+  entryEdits: Record<string, EntryEditDraft>;
+  collectionEdits: Record<string, CollectionEditDraft>;
   onDraftChange: (month: JournalMonth, patch: Partial<RapidDraft>) => void;
   busy: boolean;
   feedback: Feedback | null;
@@ -157,10 +163,10 @@ export function FutureLog({
     if (await actions.deleteEntry(id)) closePalette();
   }
 
-  async function saveCollections(collectionIds: string[]) {
+  async function saveCollections() {
     const entryId = palette?.entryId;
     if (!entryId) return;
-    if (await actions.updateEntryCollections(entryId, collectionIds)) {
+    if (await actions.saveCollectionEdit(entryId)) {
       closePalette();
     }
   }
@@ -229,7 +235,12 @@ export function FutureLog({
                   onMigrate={() => openPalette(entry, "migrate")}
                   onPlan={() => openPalette(entry, "plan")}
                   onMove={() => openPalette(entry, "move")}
-                  onEdit={(id, text) => actions.editEntry(id, text)}
+                  editDraft={entryEdits[entry.id]}
+                    onBeginEdit={() => actions.beginEntryEdit(entry)}
+                    onChangeEdit={(id, text) => actions.changeEntryEdit(id, text)}
+                    onCancelEdit={(id) => actions.cancelEntryEdit(id)}
+                    onSaveEdit={(id) => actions.saveEntryEdit(id)}
+                    onReloadEdit={(id) => actions.reloadEntryEdit(id)}
                   onCollections={(id) => openPalette(entry, "collections")}
                   onDelete={(id) => void deleteEntry(id)}
                 />
@@ -244,7 +255,12 @@ export function FutureLog({
                     disabled={!writable}
                     busy={busy}
                     collections={snapshot.collections}
-                    onCompleteCollections={(ids) => void saveCollections(ids)}
+                  collectionDraft={collectionEdits[entry.id]}
+                  onBeginCollectionEdit={() => actions.beginCollectionEdit(entry)}
+                  onChangeCollectionEdit={(ids) => actions.changeCollectionEdit(entry.id, ids)}
+                  onCancelCollectionEdit={() => actions.cancelCollectionEdit(entry.id)}
+                  onReloadCollectionEdit={() => void actions.reloadCollectionEdit(entry.id)}
+                    onCompleteCollections={() => void saveCollections()}
                     onCancel={closePalette}
                     onRetry={retryPalette}
                     onPickDate={(date) =>

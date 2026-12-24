@@ -1,9 +1,11 @@
 import { Fragment, useEffect, useState, type FormEvent } from "react";
 import type {
+  CollectionEditDraft,
   CollectionFormState,
+  EntryEditDraft,
   RapidDraft,
 } from "../../app/uiState";
-import type { JournalActions } from "./types";
+import type { InlineAction, JournalActions } from "./types";
 import { JournalEntryRow } from "./JournalEntryRow";
 import { InlineActionPanel } from "./InlineActionPanel";
 import { RapidLogPanel } from "./RapidLogPanel";
@@ -53,6 +55,8 @@ export function Collections({
   onSelectCollection,
   form,
   onFormChange,
+  entryEdits,
+  collectionEdits,
   draft,
   onDraftChange,
   busy,
@@ -63,6 +67,8 @@ export function Collections({
   onSelectCollection: (collectionId: string | null) => void;
   form: CollectionFormState | null;
   onFormChange: (form: CollectionFormState | null) => void;
+  entryEdits: Record<string, EntryEditDraft>;
+  collectionEdits: Record<string, CollectionEditDraft>;
   draft: RapidDraft;
   onDraftChange: (patch: Partial<RapidDraft>) => void;
   busy: boolean;
@@ -94,16 +100,27 @@ export function Collections({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [writable]);
 
-  async function submitForm(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function submitCollectionForm() {
     if (!form || disabled) return;
     if (form.mode === "rename") {
       const existing = snapshot.collections.find(
         (collection) => collection.id === form.collectionId,
       );
       if (!existing) {
-        setNotice({ tone: "error", text: "原合集已不存在" });
-        onFormChange(null);
+        onFormChange({
+          ...form,
+          conflict: "编辑冲突：合集不存在或已被删除，草稿已保留，请重新载入",
+        });
+        setNotice(null);
+        return;
+      }
+      if (existing.name !== form.originalName) {
+        onFormChange({
+          ...form,
+          conflict:
+            "编辑冲突：合集名称已被其他修改，草稿已保留，请重新载入后重试",
+        });
+        setNotice(null);
         return;
       }
       if (normalizeSingleLine(form.text) === existing.name) {
@@ -114,7 +131,12 @@ export function Collections({
       const accepted = await actions.updateCollection(
         existing.id,
         form.text,
-        existing.colorHex ?? null,
+        form.originalColorHex,
+        {
+          baseRevision: form.baseRevision,
+          originalName: form.originalName,
+          originalColorHex: form.originalColorHex,
+        },
       );
       if (accepted) {
         onFormChange(null);
@@ -129,12 +151,25 @@ export function Collections({
     }
   }
 
+  function submitForm(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void submitCollectionForm();
+  }
+
   function startCreate() {
     if (disabled) return;
     setNotice(null);
     onSelectCollection(null);
     setConfirmingDeleteId(null);
-    onFormChange({ mode: "create", collectionId: null, text: "" });
+    onFormChange({
+      mode: "create",
+      collectionId: null,
+      text: "",
+      baseRevision: snapshot.revision,
+      originalName: "",
+      originalColorHex: null,
+      conflict: null,
+    });
   }
 
   function startRename(collection: JournalCollection) {
@@ -146,6 +181,10 @@ export function Collections({
       mode: "rename",
       collectionId: collection.id,
       text: collection.name,
+      baseRevision: snapshot.revision,
+      originalName: collection.name,
+      originalColorHex: collection.colorHex ?? null,
+      conflict: null,
     });
   }
 
@@ -277,7 +316,7 @@ export function Collections({
     const detailEntries = collectionEntries(snapshot, selected.id);
     const todayMonth = monthFromDate(snapshot.today.date);
 
-    function openPalette(entry: JournalEntry, action: "migrate" | "plan") {
+    function openPalette(entry: JournalEntry, action: InlineAction) {
       togglePalette(entry, action, {
         referenceMonth: todayMonth,
         viewMonth: todayMonth,
@@ -288,6 +327,14 @@ export function Collections({
 
     async function applyEntryMutation(operation: () => Promise<boolean>) {
       if (await operation()) closePalette();
+    }
+
+    async function saveCollections() {
+      const entryId = palette?.entryId;
+      if (!entryId) return;
+      if (await actions.saveCollectionEdit(entryId)) {
+        closePalette();
+      }
     }
 
     async function pickDestination(
@@ -404,7 +451,17 @@ export function Collections({
                     onCancel={(id) => void applyEntryMutation(() => actions.cancelTask(id))}
                     onMigrate={() => openPalette(entry, "migrate")}
                     onPlan={() => openPalette(entry, "plan")}
-                    onEdit={(id, text) => actions.editEntry(id, text)}
+                    onCollections={() => openPalette(entry, "collections")}
+                    deleteLabel="删除原始记录"
+                    deleteConfirmTitle="删除原始记录？"
+                    deleteConfirmDetail={`「${entry.text}」将从原日志永久删除，无法恢复；若只想取消在本合集的引用，请使用「移出合集」。`}
+                    removeFromCollectionTitle="仅从本合集移出引用，不删除原始记录"
+                    editDraft={entryEdits[entry.id]}
+                    onBeginEdit={() => actions.beginEntryEdit(entry)}
+                    onChangeEdit={(id, text) => actions.changeEntryEdit(id, text)}
+                    onCancelEdit={(id) => actions.cancelEntryEdit(id)}
+                    onSaveEdit={(id) => actions.saveEntryEdit(id)}
+                    onReloadEdit={(id) => actions.reloadEntryEdit(id)}
                     onRemoveFromCollection={
                       isReferenced
                         ? (id) => void removeReference(id, selected.id)
@@ -423,6 +480,12 @@ export function Collections({
                       disabled={!writable}
                       busy={busy}
                       collections={snapshot.collections}
+                  collectionDraft={collectionEdits[entry.id]}
+                  onBeginCollectionEdit={() => actions.beginCollectionEdit(entry)}
+                  onChangeCollectionEdit={(ids) => actions.changeCollectionEdit(entry.id, ids)}
+                  onCancelCollectionEdit={() => actions.cancelCollectionEdit(entry.id)}
+                  onReloadCollectionEdit={() => void actions.reloadCollectionEdit(entry.id)}
+                  onCompleteCollections={() => void saveCollections()}
                       onCancel={closePalette}
                       onRetry={retryPalette}
                       onPickDate={(date) =>
@@ -505,10 +568,32 @@ export function Collections({
               ? `正在重命名「${
                   snapshot.collections.find(
                     (collection) => collection.id === form.collectionId,
-                  )?.name ?? ""
+                  )?.name ?? form.originalName
                 }」；留空或重复名称不会保存。`
               : "输入合集名称后回车；名称不能为空或重复。"}
           </p>
+          {form.conflict ? (
+            <div className="edit-conflict" role="alert">
+              <p className="edit-conflict-text">{form.conflict}</p>
+              <div className="edit-conflict-actions">
+                <button
+                  type="button"
+                  className="pill-button"
+                  disabled={busy}
+                  onClick={() => void actions.reloadCollectionForm(form)}
+                >
+                  重新载入
+                </button>
+                <button
+                  type="submit"
+                  className="pill-button prominent"
+                  disabled={disabled}
+                >
+                  重试
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div className="collection-form-actions">
             <button
               type="button"

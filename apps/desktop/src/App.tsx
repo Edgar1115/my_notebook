@@ -22,7 +22,9 @@ import {
 } from "./app/dateRefresh";
 import { shouldApplySnapshot } from "./app/snapshotOrder";
 import {
+  collectionDetailScrollKey,
   collectionDraftScope,
+  collectionsListScrollKey,
   dailyDraftScope,
   futureDraftScope,
   monthFromDate,
@@ -108,6 +110,24 @@ function uniqueStrings(values: string[]): string[] {
 function normalizeSingleLine(raw: string): string {
   return raw.split(/\s+/).filter(Boolean).join(" ");
 }
+
+function sameIdSet(lhs: string[], rhs: string[]): boolean {
+  if (lhs.length !== rhs.length) return false;
+  const left = [...lhs].sort();
+  const right = [...rhs].sort();
+  return left.every((id, index) => id === right[index]);
+}
+
+const ENTRY_EDIT_CONFLICT =
+  "编辑冲突：条目内容已被其他修改，草稿已保留，请重新载入后重试";
+const ENTRY_MISSING_CONFLICT =
+  "编辑冲突：条目不存在或已被删除，草稿已保留，请重新载入";
+const COLLECTION_EDIT_CONFLICT =
+  "编辑冲突：合集引用已被其他修改，草稿已保留，请重新载入后重试";
+const COLLECTION_RENAME_CONFLICT =
+  "编辑冲突：合集名称已被其他修改，草稿已保留，请重新载入后重试";
+const COLLECTION_MISSING_CONFLICT =
+  "编辑冲突：合集不存在或已被删除，草稿已保留，请重新载入";
 
 function SystemNotices({
   snapshot,
@@ -234,6 +254,8 @@ export function App({
 }) {
   const { settings: appearance } = useAppearanceSettings();
   const [ui, dispatch] = useJournalUiState();
+  const uiRef = useRef(ui);
+  uiRef.current = ui;
   const [snapshot, setSnapshot] = useState<JournalSnapshot | null>(null);
   const [startupReport, setStartupReport] = useState<MigrationReportView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -258,7 +280,13 @@ export function App({
   const journalMode = ui.journalMode;
   const dailyDate = ui.dailyDate;
   const scrollKey =
-    activeTab === "journal" ? `journal-${journalMode}` : activeTab;
+    activeTab === "journal"
+      ? `journal-${journalMode}`
+      : activeTab === "collections"
+        ? ui.collectionSelectedId
+          ? collectionDetailScrollKey(ui.collectionSelectedId)
+          : collectionsListScrollKey()
+        : "index";
 
   const nextRequestSeq = useCallback(() => {
     requestSeqRef.current += 1;
@@ -326,6 +354,61 @@ export function App({
     }
     lastTodayRef.current = snapshot.today.date;
   }, [snapshot, dailyDate]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    const entriesById = new Map(
+      snapshot.entries.map((entry) => [entry.id, entry]),
+    );
+    for (const draft of Object.values(ui.entryEdits)) {
+      const current = entriesById.get(draft.entryId);
+      const conflict = !current
+        ? ENTRY_MISSING_CONFLICT
+        : current.text !== draft.originalText
+          ? ENTRY_EDIT_CONFLICT
+          : null;
+      if (draft.conflict !== conflict) {
+        dispatch({
+          type: "setEntryEditConflict",
+          entryId: draft.entryId,
+          conflict,
+        });
+      }
+    }
+    for (const draft of Object.values(ui.collectionEdits)) {
+      const current = entriesById.get(draft.entryId);
+      const conflict = !current
+        ? ENTRY_MISSING_CONFLICT
+        : !sameIdSet(current.collectionIds, draft.originalCollectionIds)
+          ? COLLECTION_EDIT_CONFLICT
+          : null;
+      if (draft.conflict !== conflict) {
+        dispatch({
+          type: "setCollectionEditConflict",
+          entryId: draft.entryId,
+          conflict,
+        });
+      }
+    }
+    const form = ui.collectionForm;
+    if (form?.mode === "rename" && form.collectionId) {
+      const existing = snapshot.collections.find(
+        (collection) => collection.id === form.collectionId,
+      );
+      const conflict = !existing
+        ? COLLECTION_MISSING_CONFLICT
+        : existing.name !== form.originalName
+          ? COLLECTION_RENAME_CONFLICT
+          : null;
+      if (form.conflict !== conflict) {
+        dispatch({
+          type: "setCollectionFormConflict",
+          collectionId: form.collectionId,
+          conflict,
+        });
+      }
+    }
+  }, [snapshot, ui.entryEdits, ui.collectionEdits, ui.collectionForm]);
 
   const resyncSnapshot = useCallback(async () => {
     const seq = nextRequestSeq();
@@ -474,7 +557,10 @@ export function App({
   const runMutation = useCallback(
     async (
       operation: (expectedRevision: number) => Promise<JournalSnapshot>,
-      options?: { feedback?: Feedback | null },
+      options?: {
+        feedback?: Feedback | null;
+        onError?: (message: string) => boolean | void;
+      },
     ): Promise<boolean> => {
       const current = snapshotRef.current;
       if (!current || busyRef.current) return false;
@@ -487,7 +573,11 @@ export function App({
         setFeedback(options?.feedback ?? null);
         return true;
       } catch (error: unknown) {
-        setFeedback({ tone: "error", text: errorMessage(error) });
+        const message = errorMessage(error);
+        const handled = options?.onError?.(message) === true;
+        if (!handled) {
+          setFeedback({ tone: "error", text: message });
+        }
         await resyncSnapshot();
         return false;
       } finally {
@@ -597,7 +687,11 @@ export function App({
         dispatch({ type: "setPrimaryTab", tab: "journal" });
         break;
       case "collection":
-        dispatch({ type: "setScrollPosition", key: "collections", top: 0 });
+        dispatch({
+          type: "setScrollPosition",
+          key: collectionDetailScrollKey(target.collectionId),
+          top: 0,
+        });
         dispatch({ type: "setCollectionForm", form: null });
         dispatch({
           type: "setCollectionSelectedId",
@@ -628,9 +722,9 @@ export function App({
     }
   }
 
-  async function reloadJournalAction() {
+  async function reloadJournalAction(): Promise<boolean> {
     const current = snapshotRef.current;
-    if (!current || busyRef.current) return;
+    if (!current || busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
     const seq = nextRequestSeq();
@@ -638,9 +732,11 @@ export function App({
       const next = await bridge.reloadJournal();
       applySnapshot(next, seq);
       setFeedback(null);
+      return true;
     } catch (error: unknown) {
       setFeedback({ tone: "error", text: errorMessage(error) });
       await resyncSnapshot();
+      return false;
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -761,18 +857,209 @@ export function App({
       bridge.getTaskActionOptions(request),
     loadMonthCalendar: (request) => bridge.getMonthCalendar(request),
     loadFutureRange: (request) => bridge.getFutureRange(request),
-    editEntry: (entryId, text) =>
-      runMutation((expectedRevision) =>
-        bridge.updateEntry({ expectedRevision, entryId, text, kind: null }),
-      ),
-    updateEntryCollections: (entryId, collectionIds) =>
-      runMutation((expectedRevision) =>
-        bridge.updateEntryCollections({
-          expectedRevision,
+    beginEntryEdit: (entry) => {
+      const current = snapshotRef.current;
+      if (!current) return;
+      dispatch({
+        type: "beginEntryEdit",
+        entryId: entry.id,
+        baseRevision: current.revision,
+        originalText: entry.text,
+      });
+    },
+    changeEntryEdit: (entryId, text) =>
+      dispatch({ type: "updateEntryEditText", entryId, text }),
+    cancelEntryEdit: (entryId) =>
+      dispatch({ type: "cancelEntryEdit", entryId }),
+    saveEntryEdit: async (entryId) => {
+      const draft = uiRef.current.entryEdits[entryId];
+      const current = snapshotRef.current;
+      if (!draft || !current || busyRef.current) return false;
+      const entry = current.entries.find((item) => item.id === entryId);
+      if (!entry) {
+        dispatch({
+          type: "setEntryEditConflict",
           entryId,
-          collectionIds,
-        }),
-      ),
+          conflict: ENTRY_MISSING_CONFLICT,
+        });
+        return false;
+      }
+      if (entry.text !== draft.originalText) {
+        dispatch({
+          type: "setEntryEditConflict",
+          entryId,
+          conflict: ENTRY_EDIT_CONFLICT,
+        });
+        return false;
+      }
+      const normalized = normalizeSingleLine(draft.text);
+      if (!normalized) {
+        setFeedback({ tone: "error", text: "条目内容不能为空" });
+        return false;
+      }
+      if (normalized === entry.text) {
+        dispatch({ type: "cancelEntryEdit", entryId });
+        setFeedback(null);
+        return true;
+      }
+      const accepted = await runMutation(
+        (expectedRevision) =>
+          bridge.updateEntry({
+            expectedRevision,
+            entryId,
+            text: draft.text,
+            kind: null,
+            baseRevision: draft.baseRevision,
+            originalText: draft.originalText,
+          }),
+        {
+          onError: (message) => {
+            if (message.includes("编辑冲突")) {
+              dispatch({
+                type: "setEntryEditConflict",
+                entryId,
+                conflict: message,
+              });
+              return true;
+            }
+            return false;
+          },
+        },
+      );
+      if (accepted) {
+        dispatch({ type: "cancelEntryEdit", entryId });
+      }
+      return accepted;
+    },
+    reloadEntryEdit: async (entryId) => {
+      const reloaded = await reloadJournalAction();
+      if (!reloaded) return;
+      const latest = snapshotRef.current;
+      const entry = latest?.entries.find((item) => item.id === entryId);
+      if (!latest || !entry) {
+        dispatch({
+          type: "setEntryEditConflict",
+          entryId,
+          conflict: ENTRY_MISSING_CONFLICT,
+        });
+        return;
+      }
+      dispatch({
+        type: "rebaseEntryEdit",
+        entryId,
+        baseRevision: latest.revision,
+        originalText: entry.text,
+      });
+      setFeedback({
+        tone: "info",
+        text: "已重新载入最新内容，草稿已保留，可重试保存",
+      });
+    },
+    beginCollectionEdit: (entry) => {
+      const current = snapshotRef.current;
+      if (!current) return;
+      const ownerId =
+        entry.location.kind === "collection"
+          ? entry.location.collectionId
+          : null;
+      const activeIds = new Set(
+        current.collections
+          .filter((collection) => !collection.isArchived)
+          .map((collection) => collection.id),
+      );
+      const selected = entry.collectionIds.filter(
+        (id) => activeIds.has(id) && id !== ownerId,
+      );
+      dispatch({
+        type: "beginCollectionEdit",
+        entryId: entry.id,
+        baseRevision: current.revision,
+        originalCollectionIds: entry.collectionIds,
+        selectedCollectionIds: selected,
+      });
+    },
+    changeCollectionEdit: (entryId, selectedCollectionIds) =>
+      dispatch({
+        type: "updateCollectionEditSelection",
+        entryId,
+        selectedCollectionIds,
+      }),
+    cancelCollectionEdit: (entryId) =>
+      dispatch({ type: "cancelCollectionEdit", entryId }),
+    saveCollectionEdit: async (entryId) => {
+      const draft = uiRef.current.collectionEdits[entryId];
+      const current = snapshotRef.current;
+      if (!draft || !current || busyRef.current) return false;
+      const entry = current.entries.find((item) => item.id === entryId);
+      if (!entry) {
+        dispatch({
+          type: "setCollectionEditConflict",
+          entryId,
+          conflict: ENTRY_MISSING_CONFLICT,
+        });
+        return false;
+      }
+      if (!sameIdSet(entry.collectionIds, draft.originalCollectionIds)) {
+        dispatch({
+          type: "setCollectionEditConflict",
+          entryId,
+          conflict: COLLECTION_EDIT_CONFLICT,
+        });
+        return false;
+      }
+      const accepted = await runMutation(
+        (expectedRevision) =>
+          bridge.updateEntryCollections({
+            expectedRevision,
+            entryId,
+            collectionIds: draft.selectedCollectionIds,
+            baseRevision: draft.baseRevision,
+            originalCollectionIds: draft.originalCollectionIds,
+          }),
+        {
+          onError: (message) => {
+            if (message.includes("编辑冲突")) {
+              dispatch({
+                type: "setCollectionEditConflict",
+                entryId,
+                conflict: message,
+              });
+              return true;
+            }
+            return false;
+          },
+        },
+      );
+      if (accepted) {
+        dispatch({ type: "cancelCollectionEdit", entryId });
+      }
+      return accepted;
+    },
+    reloadCollectionEdit: async (entryId) => {
+      const reloaded = await reloadJournalAction();
+      if (!reloaded) return;
+      const latest = snapshotRef.current;
+      const entry = latest?.entries.find((item) => item.id === entryId);
+      if (!latest || !entry) {
+        dispatch({
+          type: "setCollectionEditConflict",
+          entryId,
+          conflict: ENTRY_MISSING_CONFLICT,
+        });
+        return;
+      }
+      dispatch({
+        type: "rebaseCollectionEdit",
+        entryId,
+        baseRevision: latest.revision,
+        originalCollectionIds: entry.collectionIds,
+      });
+      setFeedback({
+        tone: "info",
+        text: "已重新载入最新内容，草稿已保留，可重试保存",
+      });
+    },
+    reloadJournal: reloadJournalAction,
     removeEntryFromCollection: (entryId, collectionId) =>
       runMutation(
         (expectedRevision) =>
@@ -794,7 +1081,7 @@ export function App({
           },
         },
       ),
-    updateCollection: (collectionId, name, colorHex) =>
+    updateCollection: (collectionId, name, colorHex, baseline) =>
       runMutation(
         (expectedRevision) =>
           bridge.updateCollection({
@@ -802,9 +1089,56 @@ export function App({
             collectionId,
             name,
             colorHex,
+            baseRevision: baseline.baseRevision,
+            originalName: baseline.originalName,
+            originalColorHex: baseline.originalColorHex,
           }),
-        { feedback: { tone: "info", text: "已重命名合集" } },
+        {
+          feedback: { tone: "info", text: "已重命名合集" },
+          onError: (message) => {
+            if (message.includes("编辑冲突")) {
+              dispatch({
+                type: "setCollectionFormConflict",
+                collectionId,
+                conflict: message,
+              });
+              return true;
+            }
+            return false;
+          },
+        },
       ),
+    reloadCollectionForm: async (form) => {
+      if (!form.collectionId) return;
+      const reloaded = await reloadJournalAction();
+      if (!reloaded) return;
+      const latest = snapshotRef.current;
+      const existing = latest?.collections.find(
+        (collection) => collection.id === form.collectionId,
+      );
+      if (!latest || !existing) {
+        dispatch({
+          type: "setCollectionFormConflict",
+          collectionId: form.collectionId,
+          conflict: COLLECTION_MISSING_CONFLICT,
+        });
+        return;
+      }
+      dispatch({
+        type: "setCollectionForm",
+        form: {
+          ...form,
+          baseRevision: latest.revision,
+          originalName: existing.name,
+          originalColorHex: existing.colorHex ?? null,
+          conflict: null,
+        },
+      });
+      setFeedback({
+        tone: "info",
+        text: "已重新载入最新内容，草稿已保留，可重试保存",
+      });
+    },
     archiveCollection: (collectionId, archived) =>
       runMutation(
         (expectedRevision) =>
@@ -987,6 +1321,8 @@ export function App({
                     patch,
                   })
                 }
+                entryEdits={ui.entryEdits}
+                collectionEdits={ui.collectionEdits}
                 busy={busy}
                 feedback={feedback}
                 actions={actions}
@@ -1007,6 +1343,8 @@ export function App({
                     patch,
                   })
                 }
+                entryEdits={ui.entryEdits}
+                collectionEdits={ui.collectionEdits}
                 busy={busy}
                 feedback={feedback}
                 actions={actions}
@@ -1022,6 +1360,8 @@ export function App({
                 snapshot={snapshot}
                 anchor={futureAnchor}
                 drafts={ui.drafts}
+                entryEdits={ui.entryEdits}
+                collectionEdits={ui.collectionEdits}
                 onDraftChange={(month: JournalMonth, patch: Partial<RapidDraft>) =>
                   dispatch({
                     type: "updateDraft",
@@ -1050,6 +1390,8 @@ export function App({
             }
             form={ui.collectionForm}
             onFormChange={(form) => dispatch({ type: "setCollectionForm", form })}
+            entryEdits={ui.entryEdits}
+            collectionEdits={ui.collectionEdits}
             draft={collectionDraft}
             onDraftChange={(patch) => {
               if (!ui.collectionSelectedId) return;

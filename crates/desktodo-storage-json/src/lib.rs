@@ -896,6 +896,32 @@ impl JournalStore {
         self.commit(before, false)
     }
 
+    pub fn set_entry_collections(
+        &mut self,
+        entry_id: Uuid,
+        collection_ids: &[Uuid],
+    ) -> Result<bool, String> {
+        let before = self.snapshot();
+        let now = self.now();
+        match self
+            .data
+            .set_entry_collections(entry_id, collection_ids, now)
+        {
+            Err(message) => Err(message),
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                if self.commit(before, false) {
+                    Ok(true)
+                } else {
+                    Err(self
+                        .last_save_error
+                        .clone()
+                        .unwrap_or_else(|| "保存失败".to_string()))
+                }
+            }
+        }
+    }
+
     // MARK: - Collection mutations
 
     pub fn add_collection(

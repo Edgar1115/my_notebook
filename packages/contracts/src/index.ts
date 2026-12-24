@@ -209,6 +209,9 @@ export interface UpdateCollectionRequest {
   collectionId: string;
   name: string;
   colorHex: string | null;
+  baseRevision: number;
+  originalName: string;
+  originalColorHex: string | null;
 }
 export interface ArchiveCollectionRequest {
   expectedRevision: number;
@@ -232,11 +235,15 @@ export interface UpdateEntryRequest {
   entryId: string;
   text: string | null;
   kind: JournalEntryKind | null;
+  baseRevision: number;
+  originalText: string;
 }
 export interface UpdateEntryCollectionsRequest {
   expectedRevision: number;
   entryId: string;
   collectionIds: string[];
+  baseRevision: number;
+  originalCollectionIds: string[];
 }
 export interface RemoveEntryFromCollectionRequest {
   expectedRevision: number;

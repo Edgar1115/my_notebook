@@ -11,6 +11,7 @@ use desktodo_core::{
     JournalEntryLocation,
 };
 use desktodo_storage_json::{DataMode, JournalSession, SessionError};
+use std::collections::BTreeSet;
 use std::path::Path;
 use tauri::State;
 use uuid::Uuid;
@@ -66,19 +67,41 @@ pub(crate) fn update_collection_with(
         mode,
         request.expected_revision,
         |store| {
+            if request.base_revision > request.expected_revision {
+                return Err(rejected("基准版本无效"));
+            }
             let Some(existing) = store.data().collection(id).cloned() else {
-                return Err(rejected("合集不存在"));
+                return Err(rejected(
+                    "编辑冲突：合集不存在或已被删除，草稿已保留，请重新载入",
+                ));
             };
+            if normalize_line(&request.original_name) != existing.name {
+                return Err(rejected(
+                    "编辑冲突：合集名称已被其他修改，草稿已保留，请重新载入后重试",
+                ));
+            }
             if let Some(issue) = collection_name_issue(&request.name, Some(id), store.collections())
             {
                 return Err(rejected(issue));
             }
             let normalized_name = normalize_line(&request.name);
-            let normalized_color = normalize_color_hex(request.color_hex.as_deref());
-            if normalized_name == existing.name && normalized_color == existing.color_hex {
+            let existing_color = normalize_color_hex(existing.color_hex.as_deref());
+            let original_color = normalize_color_hex(request.original_color_hex.as_deref());
+            let requested_color = normalize_color_hex(request.color_hex.as_deref());
+            let effective_color = if existing_color != original_color {
+                if requested_color != original_color {
+                    return Err(rejected(
+                        "编辑冲突：合集颜色已被其他修改，草稿已保留，请重新载入后重试",
+                    ));
+                }
+                existing_color.clone()
+            } else {
+                requested_color.clone()
+            };
+            if normalized_name == existing.name && effective_color == existing_color {
                 return Err(rejected("内容未更改"));
             }
-            if !store.update_collection(id, &request.name, request.color_hex.as_deref()) {
+            if !store.update_collection(id, &request.name, effective_color.as_deref()) {
                 return Err(rejected(store.last_save_error().unwrap_or("保存合集失败")));
             }
             Ok(())
@@ -219,9 +242,19 @@ pub(crate) fn update_entry_with(
         mode,
         request.expected_revision,
         |store| {
-            let Some(existing) = store.data().entry(id) else {
-                return Err(rejected("条目不存在"));
+            if request.base_revision > request.expected_revision {
+                return Err(rejected("基准版本无效"));
+            }
+            let Some(existing) = store.data().entry(id).cloned() else {
+                return Err(rejected(
+                    "编辑冲突：条目不存在或已被删除，草稿已保留，请重新载入",
+                ));
             };
+            if normalize_line(&request.original_text) != existing.text {
+                return Err(rejected(
+                    "编辑冲突：条目内容已被其他修改，草稿已保留，请重新载入后重试",
+                ));
+            }
             if let Some(raw) = request.text.as_deref() {
                 if normalize_line(raw).is_empty() {
                     return Err(rejected("条目内容不能为空"));
@@ -237,7 +270,11 @@ pub(crate) fn update_entry_with(
                 return Err(rejected("内容未更改"));
             }
             if !store.update_entry(id, request.text.as_deref(), request.kind) {
-                return Err(rejected(store.last_save_error().unwrap_or("编辑失败")));
+                return Err(rejected(
+                    store
+                        .last_save_error()
+                        .unwrap_or("无法编辑该记录（迁移历史记录不能修改类型）"),
+                ));
             }
             Ok(())
         },
@@ -253,17 +290,35 @@ pub(crate) fn update_entry_collections_with(
     let entry_id = parse_entry_id(&request.entry_id).map_err(|error| error.to_string())?;
     let collection_ids =
         parse_collection_ids(&request.collection_ids).map_err(|error| error.to_string())?;
-    session
-        .batch_with_snapshot(
-            request.expected_revision,
-            |data, now| {
-                data.set_entry_collections(entry_id, &collection_ids, now)
-                    .map(|_| ())
-                    .map_err(SessionError::Rejected)
-            },
-            |store, ()| JournalSnapshot::from_store_with_mode(store, data_directory, mode),
-        )
-        .map_err(|error| error.to_string())
+    let original_collection_ids = parse_collection_ids(&request.original_collection_ids)
+        .map_err(|error| error.to_string())?;
+    let original_set: BTreeSet<Uuid> = original_collection_ids.into_iter().collect();
+    write_snapshot_with(
+        session,
+        data_directory,
+        mode,
+        request.expected_revision,
+        |store| {
+            if request.base_revision > request.expected_revision {
+                return Err(rejected("基准版本无效"));
+            }
+            let Some(existing) = store.data().entry(entry_id) else {
+                return Err(rejected(
+                    "编辑冲突：条目不存在或已被删除，草稿已保留，请重新载入",
+                ));
+            };
+            let current_set: BTreeSet<Uuid> = existing.collection_ids.iter().copied().collect();
+            if current_set != original_set {
+                return Err(rejected(
+                    "编辑冲突：合集引用已被其他修改，草稿已保留，请重新载入后重试",
+                ));
+            }
+            match store.set_entry_collections(entry_id, &collection_ids) {
+                Ok(_) => Ok(()),
+                Err(message) => Err(SessionError::Rejected(message)),
+            }
+        },
+    )
 }
 
 pub(crate) fn remove_entry_from_collection_with(
@@ -415,7 +470,7 @@ mod tests {
     use super::*;
     use crate::commands::journal::{add_rapid_entry_with, snapshot_of};
     use chrono::{TimeZone, Utc};
-    use desktodo_contracts::{AddRapidEntryRequest, JournalSnapshot};
+    use desktodo_contracts::{AddRapidEntryRequest, DeleteEntryRequest, JournalSnapshot};
     use desktodo_core::{JournalEntryState, LocalDate, LocalTimeZone};
     use std::fs;
     use std::path::PathBuf;
@@ -535,6 +590,9 @@ mod tests {
                 collection_id: work.id.to_string(),
                 name: "工作 项目".into(),
                 color_hex: Some("#1F44E6".into()),
+                base_revision: created.revision,
+                original_name: "工作 项目".into(),
+                original_color_hex: Some("#1F44E6".into()),
             },
         )
         .unwrap_err();
@@ -548,6 +606,9 @@ mod tests {
                 collection_id: work.id.to_string(),
                 name: "工作".into(),
                 color_hex: work.color_hex.clone(),
+                base_revision: created.revision,
+                original_name: "工作 项目".into(),
+                original_color_hex: work.color_hex.clone(),
             },
         )
         .unwrap();
@@ -570,6 +631,9 @@ mod tests {
                 collection_id: work.id.to_string(),
                 name: "生活".into(),
                 color_hex: work.color_hex.clone(),
+                base_revision: renamed.revision,
+                original_name: "工作".into(),
+                original_color_hex: work.color_hex.clone(),
             },
         )
         .unwrap_err();
@@ -679,6 +743,8 @@ mod tests {
                 expected_revision: daily_added.revision,
                 entry_id: daily.id.to_string(),
                 collection_ids: vec![work.id.to_string(), life.id.to_string()],
+                base_revision: daily_added.revision,
+                original_collection_ids: vec![],
             },
         )
         .unwrap();
@@ -769,6 +835,8 @@ mod tests {
                 expected_revision: added.revision,
                 entry_id: entry.id.to_string(),
                 collection_ids: vec![review.id.to_string()],
+                base_revision: added.revision,
+                original_collection_ids: entry.collection_ids.iter().map(Uuid::to_string).collect(),
             },
         )
         .unwrap();
@@ -796,6 +864,8 @@ mod tests {
                     existing_collection.id.to_string(),
                     Uuid::new_v4().to_string(),
                 ],
+                base_revision: updated.revision,
+                original_collection_ids: vec![review.id.to_string()],
             },
         )
         .unwrap_err();
@@ -821,6 +891,8 @@ mod tests {
                 entry_id: entry.id.to_string(),
                 text: Some("  准备   会议资料  ".into()),
                 kind: None,
+                base_revision: added.revision,
+                original_text: entry.text.clone(),
             },
         )
         .unwrap();
@@ -841,6 +913,8 @@ mod tests {
                 entry_id: entry.id.to_string(),
                 text: Some("   ".into()),
                 kind: None,
+                base_revision: edited.revision,
+                original_text: edited_entry.text.clone(),
             },
         )
         .unwrap_err();
@@ -854,6 +928,8 @@ mod tests {
                 entry_id: entry.id.to_string(),
                 text: Some("准备 会议资料".into()),
                 kind: Some(JournalEntryKind::Task),
+                base_revision: edited.revision,
+                original_text: edited_entry.text.clone(),
             },
         )
         .unwrap_err();
@@ -1052,6 +1128,334 @@ mod tests {
     }
 
     #[test]
+    fn edit_conflicts_detect_external_field_changes_but_allow_unrelated_updates() {
+        let (directory, session, _, mode) = setup(Some("journal/v1-full.json"), false);
+        let initial = snapshot(&session, directory.path(), mode);
+        let entry = initial
+            .entries
+            .iter()
+            .find(|entry| entry.text == "准备会议材料")
+            .unwrap()
+            .clone();
+        let source = initial
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == "55555555-5555-4555-8555-555555555555")
+            .unwrap()
+            .clone();
+        let collection = initial.collections[0].clone();
+
+        // Unrelated change advances the revision; a stale text edit still
+        // succeeds because the edited field itself is unchanged.
+        let after_unrelated = create_collection_with(
+            &session,
+            directory.path(),
+            mode,
+            CreateCollectionRequest {
+                expected_revision: initial.revision,
+                name: "无关变更".into(),
+                color_hex: None,
+            },
+        )
+        .unwrap();
+        assert!(after_unrelated.revision > initial.revision);
+        let edited = update_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryRequest {
+                expected_revision: after_unrelated.revision,
+                entry_id: entry.id.to_string(),
+                text: Some("准备 会议资料".into()),
+                kind: None,
+                base_revision: initial.revision,
+                original_text: entry.text.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            edited
+                .entries
+                .iter()
+                .find(|item| item.id == entry.id)
+                .unwrap()
+                .text,
+            "准备 会议资料"
+        );
+
+        // Another writer changes the same entry; submitting the stale draft
+        // with the latest expected revision must not overwrite it.
+        let externally_edited = update_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryRequest {
+                expected_revision: edited.revision,
+                entry_id: entry.id.to_string(),
+                text: Some("外部修改后的标题".into()),
+                kind: None,
+                base_revision: edited.revision,
+                original_text: "准备 会议资料".into(),
+            },
+        )
+        .unwrap();
+        let conflict = update_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryRequest {
+                expected_revision: externally_edited.revision,
+                entry_id: entry.id.to_string(),
+                text: Some("基于旧草稿的标题".into()),
+                kind: None,
+                base_revision: edited.revision,
+                original_text: "准备 会议资料".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(conflict.contains("编辑冲突"), "{conflict}");
+        assert!(conflict.contains("草稿已保留"));
+        let after_conflict = snapshot(&session, directory.path(), mode);
+        assert_eq!(after_conflict.revision, externally_edited.revision);
+        assert_eq!(
+            after_conflict
+                .entries
+                .iter()
+                .find(|item| item.id == entry.id)
+                .unwrap()
+                .text,
+            "外部修改后的标题"
+        );
+
+        // Collection references: stale baseline after another reference edit
+        // is rejected instead of silently replacing the newer references.
+        let refs_changed = update_entry_collections_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryCollectionsRequest {
+                expected_revision: after_conflict.revision,
+                entry_id: entry.id.to_string(),
+                collection_ids: vec![collection.id.to_string()],
+                base_revision: after_conflict.revision,
+                original_collection_ids: vec![],
+            },
+        )
+        .unwrap();
+        let ref_conflict = update_entry_collections_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryCollectionsRequest {
+                expected_revision: refs_changed.revision,
+                entry_id: entry.id.to_string(),
+                collection_ids: vec![],
+                base_revision: after_conflict.revision,
+                original_collection_ids: vec![],
+            },
+        )
+        .unwrap_err();
+        assert!(ref_conflict.contains("编辑冲突"), "{ref_conflict}");
+        assert_eq!(
+            snapshot(&session, directory.path(), mode)
+                .entries
+                .iter()
+                .find(|item| item.id == entry.id)
+                .unwrap()
+                .collection_ids,
+            vec![collection.id]
+        );
+
+        // Rename conflict when the name changed externally.
+        let renamed = update_collection_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateCollectionRequest {
+                expected_revision: refs_changed.revision,
+                collection_id: collection.id.to_string(),
+                name: "项目新名".into(),
+                color_hex: collection.color_hex.clone(),
+                base_revision: refs_changed.revision,
+                original_name: collection.name.clone(),
+                original_color_hex: collection.color_hex.clone(),
+            },
+        )
+        .unwrap();
+        let rename_conflict = update_collection_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateCollectionRequest {
+                expected_revision: renamed.revision,
+                collection_id: collection.id.to_string(),
+                name: "旧草稿名称".into(),
+                color_hex: collection.color_hex.clone(),
+                base_revision: refs_changed.revision,
+                original_name: collection.name.clone(),
+                original_color_hex: collection.color_hex.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(rename_conflict.contains("编辑冲突"), "{rename_conflict}");
+        assert_eq!(
+            snapshot(&session, directory.path(), mode)
+                .collections
+                .iter()
+                .find(|item| item.id == collection.id)
+                .unwrap()
+                .name,
+            "项目新名"
+        );
+
+        // Unrelated color change is preserved when a stale rename draft is
+        // applied after reloading the latest snapshot.
+        let recolored = update_collection_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateCollectionRequest {
+                expected_revision: renamed.revision,
+                collection_id: collection.id.to_string(),
+                name: "项目新名".into(),
+                color_hex: Some("#B4690E".into()),
+                base_revision: renamed.revision,
+                original_name: "项目新名".into(),
+                original_color_hex: collection.color_hex.clone(),
+            },
+        )
+        .unwrap();
+        let stale_rename = update_collection_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateCollectionRequest {
+                expected_revision: recolored.revision,
+                collection_id: collection.id.to_string(),
+                name: "项目最终名".into(),
+                color_hex: collection.color_hex.clone(),
+                base_revision: renamed.revision,
+                original_name: "项目新名".into(),
+                original_color_hex: collection.color_hex.clone(),
+            },
+        )
+        .unwrap();
+        let final_collection = stale_rename
+            .collections
+            .iter()
+            .find(|item| item.id == collection.id)
+            .unwrap();
+        assert_eq!(final_collection.name, "项目最终名");
+        assert_eq!(final_collection.color_hex.as_deref(), Some("#B4690E"));
+
+        // Historical migration sources reject type changes through the
+        // command while storing the snapshot unchanged.
+        let history_error = update_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryRequest {
+                expected_revision: stale_rename.revision,
+                entry_id: source.id.to_string(),
+                text: None,
+                kind: Some(JournalEntryKind::Note),
+                base_revision: stale_rename.revision,
+                original_text: source.text.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(history_error.contains("迁移历史") || history_error.contains("编辑失败"));
+        assert_eq!(
+            snapshot(&session, directory.path(), mode).revision,
+            stale_rename.revision
+        );
+    }
+
+    #[test]
+    fn deleting_a_migration_target_keeps_scheduled_source_as_history() {
+        use crate::commands::journal::delete_entry_with;
+        use crate::commands::planning::{migrate_entry_with, move_entry_with};
+        use desktodo_contracts::{EntryDestination, MigrateEntryRequest, MoveEntryRequest};
+        let (directory, session, _, mode) = setup(Some("journal/v1-full.json"), false);
+        let initial = snapshot(&session, directory.path(), mode);
+        let source = initial
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == "77777777-7777-4777-8777-777777777777")
+            .unwrap()
+            .clone();
+        // Move the future task back to daily and migrate it into the future so
+        // the source is Scheduled with a live migration target link.
+        let moved = move_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            MoveEntryRequest {
+                expected_revision: initial.revision,
+                entry_id: source.id.to_string(),
+                destination: EntryDestination::Daily {
+                    date: "2026-12-23".into(),
+                },
+            },
+        )
+        .unwrap();
+        let migrated = migrate_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            MigrateEntryRequest {
+                expected_revision: moved.revision,
+                entry_id: source.id.to_string(),
+                destination: EntryDestination::Future {
+                    month: desktodo_core::JournalMonth::new(2027, 1),
+                },
+            },
+        )
+        .unwrap();
+        let scheduled = migrated
+            .entries
+            .iter()
+            .find(|entry| entry.id == source.id)
+            .unwrap()
+            .clone();
+        assert_eq!(scheduled.state, JournalEntryState::Scheduled);
+        let target_id = scheduled.migrated_to_id.expect("target link");
+        let deleted = delete_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            DeleteEntryRequest {
+                expected_revision: migrated.revision,
+                entry_id: target_id.to_string(),
+            },
+        )
+        .unwrap();
+        let detached = deleted
+            .entries
+            .iter()
+            .find(|entry| entry.id == source.id)
+            .unwrap();
+        assert_eq!(detached.migrated_to_id, None);
+        assert_eq!(detached.state, JournalEntryState::Migrated);
+        assert!(!detached.is_open_task());
+        // Reopening/moving/converting the detached source is rejected.
+        assert!(move_entry_with(
+            &session,
+            directory.path(),
+            mode,
+            MoveEntryRequest {
+                expected_revision: deleted.revision,
+                entry_id: source.id.to_string(),
+                destination: EntryDestination::Daily {
+                    date: "2026-12-23".into(),
+                },
+            },
+        )
+        .unwrap_err()
+        .contains("移动"));
+    }
+
+    #[test]
     fn index_aggregates_all_sources_and_readonly_rejects_mutations() {
         let (_directory, session, _, _mode) = setup(Some("journal/v1-full.json"), false);
         let all = get_index_with(&session, "").unwrap();
@@ -1126,6 +1530,8 @@ mod tests {
                 expected_revision: ro_before.revision,
                 entry_id: "33333333-3333-4333-8333-333333333333".into(),
                 collection_ids: vec![],
+                base_revision: ro_before.revision,
+                original_collection_ids: vec![],
             },
         )
         .unwrap_err()

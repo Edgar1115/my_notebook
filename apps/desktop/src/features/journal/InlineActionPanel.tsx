@@ -5,6 +5,7 @@ import type {
   JournalMonth,
   TaskActionOptionsView,
 } from "@desktodo/contracts";
+import type { CollectionEditDraft } from "../../app/uiState";
 import type { InlineAction } from "./types";
 
 function paletteTitle(action: InlineAction, entry: JournalEntry): string {
@@ -23,6 +24,11 @@ export function InlineActionPanel({
   disabled,
   busy,
   collections = [],
+  collectionDraft = null,
+  onBeginCollectionEdit,
+  onChangeCollectionEdit,
+  onCancelCollectionEdit,
+  onReloadCollectionEdit,
   onCancel,
   onRetry,
   onPickDate,
@@ -38,6 +44,11 @@ export function InlineActionPanel({
   disabled: boolean;
   busy: boolean;
   collections?: JournalCollection[];
+  collectionDraft?: CollectionEditDraft | null;
+  onBeginCollectionEdit?: () => void;
+  onChangeCollectionEdit?: (collectionIds: string[]) => void;
+  onCancelCollectionEdit?: () => void;
+  onReloadCollectionEdit?: () => void;
   onCancel: () => void;
   onRetry: () => void;
   onPickDate: (date: string) => void;
@@ -47,21 +58,37 @@ export function InlineActionPanel({
 }) {
   const [pickedDate, setPickedDate] = useState<string | null>(null);
   const [pickedMonthIndex, setPickedMonthIndex] = useState<number | null>(null);
-  const activeCollections = collections.filter((collection) => !collection.isArchived);
-  const activeCollectionIds = new Set(activeCollections.map((collection) => collection.id));
-  const [selectedCollections, setSelectedCollections] = useState<string[]>(
-    () => entry.collectionIds.filter((id) => activeCollectionIds.has(id)),
+  const ownerCollectionId =
+    entry.location.kind === "collection"
+      ? entry.location.collectionId
+      : null;
+  const activeCollections = collections.filter(
+    (collection) =>
+      !collection.isArchived && collection.id !== ownerCollectionId,
   );
+  const activeCollectionIds = new Set(activeCollections.map((collection) => collection.id));
+  const fallbackSelected = entry.collectionIds.filter((id) =>
+    activeCollectionIds.has(id),
+  );
+  const selectedCollections = (
+    collectionDraft ? collectionDraft.selectedCollectionIds : fallbackSelected
+  ).filter((id) => activeCollectionIds.has(id));
   const panelRef = useRef<HTMLElement>(null);
   const completingRef = useRef(false);
+  const beginRef = useRef(onBeginCollectionEdit);
+  beginRef.current = onBeginCollectionEdit;
+
+  useEffect(() => {
+    if (action === "collections") {
+      beginRef.current?.();
+    }
+  }, [action, entry.id]);
 
   async function completeCollectionEdit() {
     if (!onCompleteCollections || completingRef.current) return;
     completingRef.current = true;
     try {
-      await onCompleteCollections(
-        selectedCollections.filter((id) => activeCollectionIds.has(id)),
-      );
+      await onCompleteCollections(selectedCollections);
     } finally {
       completingRef.current = false;
     }
@@ -118,6 +145,29 @@ export function InlineActionPanel({
 
       {action === "collections" ? (
         <>
+          {collectionDraft?.conflict ? (
+            <div className="edit-conflict" role="alert">
+              <p className="edit-conflict-text">{collectionDraft.conflict}</p>
+              <div className="edit-conflict-actions">
+                <button
+                  type="button"
+                  className="pill-button"
+                  disabled={busy}
+                  onClick={() => void onReloadCollectionEdit?.()}
+                >
+                  重新载入
+                </button>
+                <button
+                  type="button"
+                  className="pill-button prominent"
+                  disabled={controlsDisabled}
+                  onClick={() => void completeCollectionEdit()}
+                >
+                  重试
+                </button>
+              </div>
+            </div>
+          ) : null}
           {activeCollections.length === 0 ? (
             <p className="palette-status">还没有合集，请到「合集」标签创建。</p>
           ) : (
@@ -131,13 +181,13 @@ export function InlineActionPanel({
                     className={`pill-button palette-collection-button${selected ? " active" : ""}`}
                     aria-pressed={selected}
                     disabled={controlsDisabled}
-                    onClick={() =>
-                      setSelectedCollections((current) =>
-                        selected
-                          ? current.filter((id) => id !== collection.id)
-                          : [...current, collection.id],
-                      )
-                    }
+                    onClick={() => {
+                      const next = selected
+                        ? selectedCollections.filter((id) => id !== collection.id)
+                        : [...selectedCollections, collection.id];
+                      if (!collectionDraft) onBeginCollectionEdit?.();
+                      onChangeCollectionEdit?.(next);
+                    }}
                   >
                     {selected ? `✓ ${collection.name}` : collection.name}
                   </button>
@@ -158,7 +208,10 @@ export function InlineActionPanel({
               type="button"
               className="pill-button"
               disabled={busy}
-              onClick={onCancel}
+              onClick={() => {
+                onCancelCollectionEdit?.();
+                onCancel();
+              }}
             >
               取消
             </button>

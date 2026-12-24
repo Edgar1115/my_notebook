@@ -10,6 +10,8 @@ import type {
 } from "@desktodo/contracts";
 import {
   monthFromDate,
+  type CollectionEditDraft,
+  type EntryEditDraft,
   type RapidDraft,
 } from "../../app/uiState";
 import { InlineActionPanel } from "./InlineActionPanel";
@@ -46,6 +48,8 @@ export function MonthlyLog({
   month,
   draft,
   onDraftChange,
+  entryEdits,
+  collectionEdits,
   busy,
   feedback,
   actions,
@@ -57,6 +61,8 @@ export function MonthlyLog({
   month: JournalMonth;
   draft: RapidDraft;
   onDraftChange: (patch: Partial<RapidDraft>) => void;
+  entryEdits: Record<string, EntryEditDraft>;
+  collectionEdits: Record<string, CollectionEditDraft>;
   busy: boolean;
   feedback: Feedback | null;
   actions: JournalActions;
@@ -177,10 +183,10 @@ export function MonthlyLog({
     if (accepted) closePalette();
   }
 
-  async function saveCollections(collectionIds: string[]) {
+  async function saveCollections() {
     const entryId = palette?.entryId;
     if (!entryId) return;
-    if (await actions.updateEntryCollections(entryId, collectionIds)) {
+    if (await actions.saveCollectionEdit(entryId)) {
       closePalette();
     }
   }
@@ -218,7 +224,12 @@ export function MonthlyLog({
           onCancel={(id) => void cancelEntry(id)}
           onMigrate={() => openPalette(entry, "migrate")}
           onPlan={() => openPalette(entry, "plan")}
-          onEdit={(id, text) => actions.editEntry(id, text)}
+          editDraft={entryEdits[entry.id]}
+                    onBeginEdit={() => actions.beginEntryEdit(entry)}
+                    onChangeEdit={(id, text) => actions.changeEntryEdit(id, text)}
+                    onCancelEdit={(id) => actions.cancelEntryEdit(id)}
+                    onSaveEdit={(id) => actions.saveEntryEdit(id)}
+                    onReloadEdit={(id) => actions.reloadEntryEdit(id)}
           onCollections={(id) => openPalette(entry, "collections")}
           onDelete={(id) => void deleteEntry(id)}
         />
@@ -233,7 +244,12 @@ export function MonthlyLog({
             disabled={!writable}
             busy={busy}
             collections={snapshot.collections}
-            onCompleteCollections={(ids) => void saveCollections(ids)}
+                  collectionDraft={collectionEdits[entry.id]}
+                  onBeginCollectionEdit={() => actions.beginCollectionEdit(entry)}
+                  onChangeCollectionEdit={(ids) => actions.changeCollectionEdit(entry.id, ids)}
+                  onCancelCollectionEdit={() => actions.cancelCollectionEdit(entry.id)}
+                  onReloadCollectionEdit={() => void actions.reloadCollectionEdit(entry.id)}
+            onCompleteCollections={() => void saveCollections()}
             onCancel={closePalette}
             onRetry={retryPalette}
             onPickDate={(date) =>

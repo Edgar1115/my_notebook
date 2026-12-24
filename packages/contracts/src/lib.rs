@@ -408,6 +408,9 @@ pub struct UpdateCollectionRequest {
     pub collection_id: String,
     pub name: String,
     pub color_hex: Option<String>,
+    pub base_revision: u64,
+    pub original_name: String,
+    pub original_color_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -443,6 +446,8 @@ pub struct UpdateEntryRequest {
     pub entry_id: String,
     pub text: Option<String>,
     pub kind: Option<JournalEntryKind>,
+    pub base_revision: u64,
+    pub original_text: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -451,6 +456,8 @@ pub struct UpdateEntryCollectionsRequest {
     pub expected_revision: u64,
     pub entry_id: String,
     pub collection_ids: Vec<String>,
+    pub base_revision: u64,
+    pub original_collection_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -899,6 +906,9 @@ pub fn generate_typescript_contract() -> String {
         "  collectionId: string;",
         "  name: string;",
         "  colorHex: string | null;",
+        "  baseRevision: number;",
+        "  originalName: string;",
+        "  originalColorHex: string | null;",
         "}",
         "export interface ArchiveCollectionRequest {",
         "  expectedRevision: number;",
@@ -922,11 +932,15 @@ pub fn generate_typescript_contract() -> String {
         "  entryId: string;",
         "  text: string | null;",
         "  kind: JournalEntryKind | null;",
+        "  baseRevision: number;",
+        "  originalText: string;",
         "}",
         "export interface UpdateEntryCollectionsRequest {",
         "  expectedRevision: number;",
         "  entryId: string;",
         "  collectionIds: string[];",
+        "  baseRevision: number;",
+        "  originalCollectionIds: string[];",
         "}",
         "export interface RemoveEntryFromCollectionRequest {",
         "  expectedRevision: number;",
@@ -1594,11 +1608,60 @@ mod tests {
             entry_id: "entry-1".into(),
             text: Some("新标题".into()),
             kind: None,
+            base_revision: 4,
+            original_text: "旧标题".into(),
         })
         .unwrap();
         assert_eq!(
             object_keys(&update_entry),
-            strings(&["entryId", "expectedRevision", "kind", "text"])
+            strings(&[
+                "baseRevision",
+                "entryId",
+                "expectedRevision",
+                "kind",
+                "originalText",
+                "text",
+            ])
+        );
+        let update_collection = serde_json::to_value(UpdateCollectionRequest {
+            expected_revision: 5,
+            collection_id: "collection-1".into(),
+            name: "新名称".into(),
+            color_hex: None,
+            base_revision: 4,
+            original_name: "旧名称".into(),
+            original_color_hex: None,
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&update_collection),
+            strings(&[
+                "baseRevision",
+                "collectionId",
+                "colorHex",
+                "expectedRevision",
+                "name",
+                "originalColorHex",
+                "originalName",
+            ])
+        );
+        let update_collections = serde_json::to_value(UpdateEntryCollectionsRequest {
+            expected_revision: 5,
+            entry_id: "entry-1".into(),
+            collection_ids: vec!["collection-1".into()],
+            base_revision: 4,
+            original_collection_ids: vec![],
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&update_collections),
+            strings(&[
+                "baseRevision",
+                "collectionIds",
+                "entryId",
+                "expectedRevision",
+                "originalCollectionIds",
+            ])
         );
         let target = serde_json::to_value(IndexTargetView::Collection {
             collection_id: "collection-1".into(),

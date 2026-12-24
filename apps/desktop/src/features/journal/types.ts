@@ -1,3 +1,4 @@
+import type { CollectionFormState } from "../../app/uiState";
 import type {
   EntryDestination,
   FutureRangeRequest,
@@ -5,6 +6,7 @@ import type {
   IndexRequest,
   IndexView,
   JournalEntryKind,
+  JournalEntry,
   JournalMonth,
   MonthCalendarRequest,
   MonthCalendarView,
@@ -51,11 +53,20 @@ export interface JournalActions {
   ) => Promise<TaskActionOptionsView>;
   loadMonthCalendar: (request: MonthCalendarRequest) => Promise<MonthCalendarView>;
   loadFutureRange: (request: FutureRangeRequest) => Promise<FutureRangeView>;
-  editEntry: (entryId: string, text: string) => Promise<boolean>;
-  updateEntryCollections: (
+  beginEntryEdit: (entry: JournalEntry) => void;
+  changeEntryEdit: (entryId: string, text: string) => void;
+  cancelEntryEdit: (entryId: string) => void;
+  saveEntryEdit: (entryId: string) => Promise<boolean>;
+  reloadEntryEdit: (entryId: string) => Promise<void>;
+  beginCollectionEdit: (entry: JournalEntry) => void;
+  changeCollectionEdit: (
     entryId: string,
-    collectionIds: string[],
-  ) => Promise<boolean>;
+    selectedCollectionIds: string[],
+  ) => void;
+  cancelCollectionEdit: (entryId: string) => void;
+  saveCollectionEdit: (entryId: string) => Promise<boolean>;
+  reloadCollectionEdit: (entryId: string) => Promise<void>;
+  reloadJournal: () => Promise<boolean>;
   removeEntryFromCollection: (
     entryId: string,
     collectionId: string,
@@ -65,7 +76,13 @@ export interface JournalActions {
     collectionId: string,
     name: string,
     colorHex: string | null,
+    baseline: {
+      baseRevision: number;
+      originalName: string;
+      originalColorHex: string | null;
+    },
   ) => Promise<boolean>;
+  reloadCollectionForm: (form: CollectionFormState) => Promise<void>;
   archiveCollection: (
     collectionId: string,
     archived: boolean,

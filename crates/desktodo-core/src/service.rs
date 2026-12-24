@@ -413,7 +413,18 @@ impl JournalData {
         if next_text == self.entries[index].text && next_kind == old_kind {
             return false;
         }
-        let mut updated = self.entries[index].clone();
+        let old_entry = self.entries[index].clone();
+        // Migration-chain records encode task history: converting their kind
+        // would either reset the historical state to open or break the
+        // bidirectional chain between source and target. Text edits remain
+        // allowed, while a record merely moved legally into the Future Log
+        // (Scheduled without migration links) is still an ordinary task.
+        let in_migration_chain =
+            old_entry.is_migration_history() || old_entry.migrated_from_id.is_some();
+        if next_kind != old_kind && in_migration_chain {
+            return false;
+        }
+        let mut updated = old_entry.clone();
         updated.text = next_text;
         if next_kind != old_kind {
             updated.kind = next_kind;
@@ -550,6 +561,20 @@ impl JournalData {
             }
             if entry.migrated_to_id == Some(id) {
                 entry.migrated_to_id = None;
+                // Deleting a migration target must not turn its source into
+                // an active or scheduled task that could be reactivated. The
+                // source stays unlinked migration history (Migrated).
+                if entry.kind == JournalEntryKind::Task
+                    && matches!(
+                        entry.state,
+                        JournalEntryState::Open
+                            | JournalEntryState::Migrated
+                            | JournalEntryState::Scheduled
+                    )
+                {
+                    entry.state = JournalEntryState::Migrated;
+                }
+                entry.updated_at = now;
             }
             if removed_kind == JournalEntryKind::Event && entry.event_id == Some(id) {
                 entry.event_id = None;

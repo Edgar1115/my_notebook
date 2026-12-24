@@ -2472,6 +2472,9 @@ describe("stage 2.3 collections and index migration", () => {
         collectionId: "collection-1",
         name: "工作",
         colorHex: "#1F44E6",
+        baseRevision: 8,
+        originalName: "项目",
+        originalColorHex: "#1F44E6",
       }),
     );
     expect(await screen.findByText("已重命名合集")).toBeTruthy();
@@ -2632,6 +2635,8 @@ describe("stage 2.3 collections and index migration", () => {
         entryId: "owned-1",
         text: "合集内容已更新",
         kind: null,
+        baseRevision: 11,
+        originalText: "合集自有记录",
       }),
     );
     await waitFor(() => expect(screen.queryByLabelText("编辑条目内容")).toBeNull());
@@ -2726,6 +2731,8 @@ describe("stage 2.3 collections and index migration", () => {
       expectedRevision: 12,
       entryId: "note-1",
       collectionIds: ["collection-1", "collection-2"],
+      baseRevision: 12,
+      originalCollectionIds: [],
     });
     expect(
       within(screen.getByTestId("inline-palette-note-1")).getByRole("button", {
@@ -2776,6 +2783,8 @@ describe("stage 2.3 collections and index migration", () => {
         expectedRevision: 13,
         entryId: "note-1",
         collectionIds: ["collection-2"],
+        baseRevision: 13,
+        originalCollectionIds: ["collection-1", "collection-2"],
       }),
     );
     await waitFor(() =>
@@ -2994,5 +3003,355 @@ describe("stage 2.3 collections and index migration", () => {
     goPrimary("索引");
     expect(await screen.findByText("共 5 条索引")).toBeTruthy();
     expect(screen.getByText("写周报")).toBeTruthy();
+  });
+});
+
+describe("stage 2.3 review follow-up: edit conflicts, drafts and scroll", () => {
+  it("keeps title drafts across navigation, protects against external edits, and reloads/retries", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+
+    fireEvent.click(screen.getByText("写周报"));
+    fireEvent.change(screen.getByLabelText("编辑条目内容"), {
+      target: { value: "我的标题草稿" },
+    });
+
+    // Navigating away and back must not discard the title edit draft.
+    goPrimary("索引");
+    await screen.findByRole("heading", { name: "索引", level: 2 });
+    goPrimary("日志");
+    expect(screen.getByLabelText("编辑条目内容")).toHaveProperty(
+      "value",
+      "我的标题草稿",
+    );
+
+    // A background refresh changes the same field while the draft is open.
+    const externalText = "外部更新后的标题";
+    const externalSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 8,
+      entries: baseEntries.map((entry) =>
+        entry.id === "task-open" ? { ...entry, text: externalText } : entry,
+      ),
+    };
+    bridge.loadSnapshot.mockResolvedValueOnce(externalSnapshot);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("编辑冲突");
+    expect(screen.getByLabelText("编辑条目内容")).toHaveProperty(
+      "value",
+      "我的标题草稿",
+    );
+
+    // Reload adopts the newest baseline while preserving the draft.
+    bridge.reloadJournal.mockResolvedValueOnce({
+      ...externalSnapshot,
+      revision: 9,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重新载入" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByLabelText("编辑条目内容")).toHaveProperty(
+      "value",
+      "我的标题草稿",
+    );
+
+    bridge.updateEntry.mockResolvedValueOnce({
+      ...externalSnapshot,
+      revision: 10,
+      entries: baseEntries.map((entry) =>
+        entry.id === "task-open" ? { ...entry, text: "我的标题草稿" } : entry,
+      ),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存编辑" }));
+    await waitFor(() =>
+      expect(bridge.updateEntry).toHaveBeenCalledWith({
+        expectedRevision: 9,
+        entryId: "task-open",
+        text: "我的标题草稿",
+        kind: null,
+        baseRevision: 9,
+        originalText: externalText,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByLabelText("编辑条目内容")).toBeNull(),
+    );
+    expect(screen.getByText("我的标题草稿")).toBeTruthy();
+  });
+
+  it("keeps title and collection drafts when writes become read-only", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+
+    fireEvent.click(screen.getByText("写周报"));
+    fireEvent.change(screen.getByLabelText("编辑条目内容"), {
+      target: { value: "写保护前标题草稿" },
+    });
+
+    const protectedSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 8,
+      readOnly: true,
+      writable: false,
+      writeProtection: {
+        kind: "externalModification",
+        title: "日志已在外部修改",
+        message: "请重新载入",
+        canRetryMigration: false,
+      },
+    };
+    bridge.loadSnapshot.mockResolvedValueOnce(protectedSnapshot);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    const input = screen.getByLabelText("编辑条目内容");
+    await waitFor(() => expect(input).toHaveProperty("disabled", true));
+    expect(input).toHaveProperty("value", "写保护前标题草稿");
+    // Only an explicit cancel clears the draft while protected.
+    expect(screen.getByRole("button", { name: "取消编辑" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+  });
+
+  it("detects stale title edits rejected by Rust and retains the draft for retry", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    fireEvent.click(screen.getByText("写周报"));
+    fireEvent.change(screen.getByLabelText("编辑条目内容"), {
+      target: { value: "服务器端冲突草稿" },
+    });
+    const externalSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 8,
+      entries: baseEntries.map((entry) =>
+        entry.id === "task-open" ? { ...entry, text: "外部已修改" } : entry,
+      ),
+    };
+    bridge.updateEntry.mockRejectedValueOnce(
+      new Error("编辑冲突：条目内容已被其他修改，草稿已保留，请重新载入后重试"),
+    );
+    bridge.loadSnapshot.mockResolvedValueOnce(externalSnapshot);
+    fireEvent.click(screen.getByRole("button", { name: "保存编辑" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("编辑冲突");
+    expect(screen.getByLabelText("编辑条目内容")).toHaveProperty(
+      "value",
+      "服务器端冲突草稿",
+    );
+    await waitFor(() => expect(bridge.loadSnapshot).toHaveBeenCalledTimes(2));
+  });
+
+  it("protects collection rename drafts against external changes and retries after reload", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    goPrimary("合集");
+    fireEvent.click(
+      within(screen.getByTestId("collection-collection-1")).getByRole("button", {
+        name: "重命名",
+      }),
+    );
+    fireEvent.change(screen.getByLabelText("合集名称"), {
+      target: { value: "我的重命名草稿" },
+    });
+
+    const externalCollection = {
+      ...baseSnapshot.collections[0],
+      name: "外部改名",
+      colorHex: "#B4690E",
+    };
+    const externalSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 9,
+      collections: [externalCollection],
+    };
+    bridge.loadSnapshot.mockResolvedValueOnce(externalSnapshot);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("编辑冲突");
+    expect(screen.getByLabelText("合集名称")).toHaveProperty(
+      "value",
+      "我的重命名草稿",
+    );
+
+    bridge.reloadJournal.mockResolvedValueOnce({
+      ...externalSnapshot,
+      revision: 10,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重新载入" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByLabelText("合集名称")).toHaveProperty(
+      "value",
+      "我的重命名草稿",
+    );
+
+    bridge.updateCollection.mockResolvedValueOnce({
+      ...externalSnapshot,
+      revision: 11,
+      collections: [{ ...externalCollection, name: "我的重命名草稿" }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存名称" }));
+    await waitFor(() =>
+      expect(bridge.updateCollection).toHaveBeenCalledWith({
+        expectedRevision: 10,
+        collectionId: "collection-1",
+        name: "我的重命名草稿",
+        colorHex: "#B4690E",
+        baseRevision: 10,
+        originalName: "外部改名",
+        originalColorHex: "#B4690E",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByLabelText("合集名称")).toBeNull());
+  });
+
+  it("adds the collection palette to collection detail, excludes the owner, preserves drafts and resolves conflicts", async () => {
+    const ownedEntry = makeEntry({
+      id: "owned-1",
+      kind: "note",
+      text: "合集自有条目",
+      location: { kind: "collection", collectionId: "collection-1" },
+      collectionIds: [],
+    });
+    const snapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      revision: 12,
+      collections: [
+        ...baseSnapshot.collections,
+        {
+          id: "collection-2",
+          name: "学习",
+          isArchived: false,
+          createdAt: "2026-12-02T09:00:00.000Z",
+          updatedAt: "2026-12-02T09:00:00.000Z",
+        },
+      ],
+      entries: [...baseEntries, ownedEntry],
+    };
+    const bridge = makeBridge(snapshot);
+    await renderApp(bridge);
+    goPrimary("合集");
+    fireEvent.click(
+      within(screen.getByTestId("collection-collection-1")).getByRole("button", {
+        name: "打开",
+      }),
+    );
+    const ownedRow = screen.getByTestId("entry-owned-1");
+    expect(within(ownedRow).getByText("删除原始记录")).toBeTruthy();
+    fireEvent.click(within(ownedRow).getByRole("button", { name: "合集" }));
+    let palette = screen.getByTestId("inline-palette-owned-1");
+    // The owning collection is not offered as a duplicate reference.
+    expect(within(palette).queryByRole("button", { name: "项目" })).toBeNull();
+    expect(within(palette).getByRole("button", { name: "学习" })).toBeTruthy();
+
+    fireEvent.click(within(palette).getByRole("button", { name: "学习" }));
+    expect(
+      within(palette)
+        .getByRole("button", { name: "✓ 学习" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    // Draft survives switching tabs; reopening the palette restores the choice.
+    goPrimary("索引");
+    await screen.findByRole("heading", { name: "索引", level: 2 });
+    goPrimary("合集");
+    fireEvent.click(
+      within(screen.getByTestId("entry-owned-1")).getByRole("button", {
+        name: "合集",
+      }),
+    );
+    palette = screen.getByTestId("inline-palette-owned-1");
+    expect(
+      within(palette)
+        .getByRole("button", { name: "✓ 学习" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    // External reference edit conflicts with the open draft.
+    const externalEntry = {
+      ...ownedEntry,
+      collectionIds: ["collection-2"],
+    };
+    const externalSnapshot: JournalSnapshot = {
+      ...snapshot,
+      revision: 13,
+      entries: snapshot.entries.map((entry) =>
+        entry.id === "owned-1" ? externalEntry : entry,
+      ),
+    };
+    bridge.loadSnapshot.mockResolvedValueOnce(externalSnapshot);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("编辑冲突");
+
+    bridge.reloadJournal.mockResolvedValueOnce({
+      ...externalSnapshot,
+      revision: 14,
+    });
+    fireEvent.click(within(palette).getByRole("button", { name: "重新载入" }));
+    await waitFor(() =>
+      expect(within(palette).queryByRole("alert")).toBeNull(),
+    );
+    expect(
+      within(palette)
+        .getByRole("button", { name: "✓ 学习" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    bridge.updateEntryCollections.mockResolvedValueOnce({
+      ...externalSnapshot,
+      revision: 15,
+    });
+    fireEvent.click(within(palette).getByRole("button", { name: "完成" }));
+    await waitFor(() =>
+      expect(bridge.updateEntryCollections).toHaveBeenCalledWith({
+        expectedRevision: 14,
+        entryId: "owned-1",
+        collectionIds: ["collection-2"],
+        baseRevision: 14,
+        originalCollectionIds: ["collection-2"],
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("inline-palette-owned-1")).toBeNull(),
+    );
+  });
+
+  it("restores separate scroll positions for the collections list and each detail", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    goPrimary("合集");
+    const area = document.querySelector(".scroll-area") as HTMLDivElement;
+
+    area.scrollTop = 90;
+    fireEvent.scroll(area);
+    fireEvent.click(
+      within(screen.getByTestId("collection-collection-1")).getByRole("button", {
+        name: "打开",
+      }),
+    );
+    await waitFor(() => expect(area.scrollTop).toBe(0));
+
+    area.scrollTop = 33;
+    fireEvent.scroll(area);
+    fireEvent.click(screen.getByRole("button", { name: "‹ 全部合集" }));
+    await waitFor(() => expect(area.scrollTop).toBe(90));
+
+    fireEvent.click(
+      within(screen.getByTestId("collection-collection-1")).getByRole("button", {
+        name: "打开",
+      }),
+    );
+    await waitFor(() => expect(area.scrollTop).toBe(33));
   });
 });

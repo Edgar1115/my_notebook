@@ -1341,3 +1341,28 @@ button:disabled {
 .index-error-text {
   margin: 0 0 0.35rem;
 }
+
+/* Stage 2.3 follow-up: inline edit conflict feedback */
+.edit-conflict {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.edit-conflict-text {
+  margin: 0;
+  flex: 1 1 220px;
+  color: var(--danger);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+.edit-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

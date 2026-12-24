@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { JournalEntry, JournalEntryLocation } from "@desktodo/contracts";
+import type { EntryEditDraft } from "../../app/uiState";
 
 const KIND_SYMBOL: Record<string, string> = {
   task: "•",
@@ -100,10 +101,6 @@ function isComposingKey(
   );
 }
 
-function normalizeSingleLine(raw: string): string {
-  return raw.split(/\s+/).filter(Boolean).join(" ");
-}
-
 export function JournalEntryRow({
   entry,
   nested,
@@ -112,16 +109,25 @@ export function JournalEntryRow({
   busy,
   entriesById,
   collectionNames,
+  editDraft,
+  onBeginEdit,
+  onChangeEdit,
+  onCancelEdit,
+  onSaveEdit,
+  onReloadEdit,
   onComplete,
   onReopen,
   onCancel,
   onMigrate,
   onPlan,
   onMove,
-  onEdit,
   onCollections,
   onRemoveFromCollection,
   onDelete,
+  deleteLabel = "删除",
+  deleteConfirmTitle = "删除这条记录？",
+  deleteConfirmDetail,
+  removeFromCollectionTitle,
 }: {
   entry: JournalEntry;
   nested: boolean;
@@ -130,20 +136,27 @@ export function JournalEntryRow({
   busy: boolean;
   entriesById: Map<string, JournalEntry>;
   collectionNames: Map<string, string>;
+  editDraft?: EntryEditDraft | null;
+  onBeginEdit?: (entryId: string) => void;
+  onChangeEdit?: (entryId: string, text: string) => void;
+  onCancelEdit?: (entryId: string) => void;
+  onSaveEdit?: (entryId: string) => Promise<boolean>;
+  onReloadEdit?: (entryId: string) => Promise<void>;
   onComplete?: (entryId: string) => void;
   onReopen?: (entryId: string) => void;
   onCancel?: (entryId: string) => void;
   onMigrate?: (entryId: string) => void;
   onPlan?: (entryId: string) => void;
   onMove?: (entryId: string) => void;
-  onEdit?: (entryId: string, text: string) => Promise<boolean>;
   onCollections?: (entryId: string) => void;
   onRemoveFromCollection?: (entryId: string) => void;
   onDelete: (entryId: string) => void;
+  deleteLabel?: string;
+  deleteConfirmTitle?: string;
+  deleteConfirmDetail?: string;
+  removeFromCollectionTitle?: string;
 }) {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(entry.text);
   const [savingEdit, setSavingEdit] = useState(false);
   const editInputRef = useRef<HTMLInputElement>(null);
   const compositionRef = useRef(false);
@@ -151,9 +164,6 @@ export function JournalEntryRow({
   useEffect(() => {
     if (!writable || busy) {
       setConfirmingDelete(false);
-    }
-    if (!writable) {
-      setEditing(false);
     }
   }, [writable, busy]);
 
@@ -179,34 +189,33 @@ export function JournalEntryRow({
     (entry.state === "completed" || entry.state === "cancelled") &&
     !entry.migratedToId;
   const canMove = Boolean(onMove) && !isMigrationHistory;
+  const editing = Boolean(editDraft);
 
   function startEditing() {
-    if (!onEdit || disabled) return;
-    setDraft(entry.text);
-    setEditing(true);
+    if (!onBeginEdit || disabled) return;
     setConfirmingDelete(false);
+    onBeginEdit(entry.id);
   }
 
   function cancelEditing() {
-    setDraft(entry.text);
-    setEditing(false);
+    if (savingEdit) return;
+    compositionRef.current = false;
+    onCancelEdit?.(entry.id);
   }
 
   async function saveEditing() {
-    if (!onEdit || savingEdit) return;
-    const normalized = normalizeSingleLine(draft);
-    if (!normalized || normalized === entry.text) {
-      cancelEditing();
-      return;
-    }
+    if (!editDraft || !onSaveEdit || savingEdit || busy) return;
+    if (compositionRef.current) return;
     setSavingEdit(true);
     try {
-      const accepted = await onEdit(entry.id, draft);
-      if (accepted) setEditing(false);
+      await onSaveEdit(entry.id);
     } finally {
       setSavingEdit(false);
     }
   }
+
+  const inputDisabled = savingEdit || busy || !writable;
+  const saveDisabled = savingEdit || busy || !writable;
 
   return (
     <article
@@ -221,73 +230,99 @@ export function JournalEntryRow({
       >
         {symbol}
       </span>
-      {editing ? (
-        <div
-          className="entry-edit"
-          onBlur={(event) => {
-            const next = event.relatedTarget as Node | null;
-            if (next && event.currentTarget.contains(next)) return;
-            void saveEditing();
-          }}
-        >
-          <input
-            ref={editInputRef}
-            className="entry-edit-input"
-            type="text"
-            aria-label="编辑条目内容"
-            value={draft}
-            disabled={savingEdit || busy}
-            autoComplete="off"
-            spellCheck={false}
-            autoFocus
-            onChange={(event) => setDraft(event.target.value)}
-            onCompositionStart={() => {
-              compositionRef.current = true;
+      {editing && editDraft ? (
+        <>
+          <div
+            className="entry-edit"
+            onBlur={(event) => {
+              const next = event.relatedTarget as Node | null;
+              if (next && event.currentTarget.contains(next)) return;
+              if (compositionRef.current) return;
+              void saveEditing();
             }}
-            onCompositionEnd={() => {
-              compositionRef.current = false;
-            }}
-            onKeyDown={(event) => {
-              if (isComposingKey(event, compositionRef)) return;
-              if (event.key === "Enter") {
-                event.preventDefault();
-                void saveEditing();
-              } else if (event.key === "Escape") {
-                event.preventDefault();
-                cancelEditing();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="pill-button entry-edit-button"
-            aria-label="取消编辑"
-            title="取消编辑"
-            disabled={savingEdit}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={cancelEditing}
           >
-            ×
-          </button>
-          <button
-            type="button"
-            className="pill-button prominent entry-edit-button"
-            aria-label="保存编辑"
-            title="保存编辑"
-            disabled={savingEdit || busy}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => void saveEditing()}
-          >
-            ✓
-          </button>
-        </div>
+            <input
+              ref={editInputRef}
+              className="entry-edit-input"
+              type="text"
+              aria-label="编辑条目内容"
+              value={editDraft.text}
+              disabled={inputDisabled}
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+              onChange={(event) => onChangeEdit?.(entry.id, event.target.value)}
+              onCompositionStart={() => {
+                compositionRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                compositionRef.current = false;
+              }}
+              onKeyDown={(event) => {
+                if (isComposingKey(event, compositionRef)) return;
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  if (!saveDisabled) void saveEditing();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  if (!savingEdit) cancelEditing();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="pill-button entry-edit-button"
+              aria-label="取消编辑"
+              title="取消编辑"
+              disabled={savingEdit}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={cancelEditing}
+            >
+              ×
+            </button>
+            <button
+              type="button"
+              className="pill-button prominent entry-edit-button"
+              aria-label="保存编辑"
+              title="保存编辑"
+              disabled={saveDisabled}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => void saveEditing()}
+            >
+              ✓
+            </button>
+          </div>
+          {editDraft.conflict ? (
+            <div className="edit-conflict" role="alert">
+              <p className="edit-conflict-text">{editDraft.conflict}</p>
+              <div className="edit-conflict-actions">
+                <button
+                  type="button"
+                  className="pill-button"
+                  disabled={busy}
+                  onClick={() => void onReloadEdit?.(entry.id)}
+                >
+                  重新载入
+                </button>
+                <button
+                  type="button"
+                  className="pill-button prominent"
+                  disabled={saveDisabled}
+                  onClick={() => void saveEditing()}
+                >
+                  重试
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </>
       ) : (
         <button
           type="button"
           className={`entry-text entry-text-button${isDone ? " done" : ""}`}
           onClick={startEditing}
-          disabled={!onEdit || disabled}
-          title={onEdit ? "编辑条目内容" : undefined}
+          disabled={!onBeginEdit || disabled}
+          title={onBeginEdit ? "编辑条目内容" : undefined}
         >
           {entry.text}
         </button>
@@ -296,9 +331,9 @@ export function JournalEntryRow({
 
       {confirmingDelete ? (
         <div className="delete-confirm" role="group" aria-label="确认删除">
-          <p className="delete-confirm-title">删除这条记录？</p>
+          <p className="delete-confirm-title">{deleteConfirmTitle}</p>
           <p className="delete-confirm-detail">
-            「{entry.text}」删除后无法恢复。
+            {deleteConfirmDetail ?? `「${entry.text}」删除后无法恢复。`}
           </p>
           <div className="delete-confirm-actions">
             <button
@@ -398,6 +433,7 @@ export function JournalEntryRow({
               type="button"
               className="pill-button"
               disabled={disabled}
+              title={removeFromCollectionTitle ?? "仅取消合集引用，不删除原始记录"}
               onClick={() => onRemoveFromCollection(entry.id)}
             >
               移出合集
@@ -407,9 +443,10 @@ export function JournalEntryRow({
             type="button"
             className="pill-button delete-button"
             disabled={disabled}
+            title={deleteLabel === "删除原始记录" ? "从原日志永久删除，不只是移出合集" : undefined}
             onClick={() => setConfirmingDelete(true)}
           >
-            删除
+            {deleteLabel}
           </button>
         </div>
       )}
