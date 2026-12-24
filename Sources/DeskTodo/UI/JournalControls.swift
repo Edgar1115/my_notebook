@@ -21,6 +21,9 @@ final class JournalEntryInputBar: NSView, NSTextFieldDelegate {
     var onTextChanged: ((String) -> Void)?
     var onFocusChanged: ((Bool) -> Void)?
     var onCancel: (() -> Void)?
+    var isWritable: Bool = true {
+        didSet { applyWritableState() }
+    }
 
     private var isFocused = false
 
@@ -43,10 +46,24 @@ final class JournalEntryInputBar: NSView, NSTextFieldDelegate {
         submitButton.action = #selector(submitPressed)
         submitButton.toolTip = "记录（回车）"
         addSubview(submitButton)
+        applyWritableState()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func applyWritableState() {
+        textField.isEnabled = isWritable
+        textField.isEditable = isWritable
+        submitButton.isEnabled = isWritable
+        if !isWritable {
+            isFocused = false
+            if textField.currentEditor() != nil {
+                window?.makeFirstResponder(nil)
+            }
+        }
+        needsDisplay = true
     }
 
     private func applyPlaceholder() {
@@ -110,6 +127,7 @@ final class JournalEntryInputBar: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isWritable else { return }
         window?.makeFirstResponder(textField)
     }
 
@@ -129,6 +147,7 @@ final class JournalEntryInputBar: NSView, NSTextFieldDelegate {
 
     @discardableResult
     private func submit() -> Bool {
+        guard isWritable else { return false }
         let raw = textField.stringValue
         guard passesEmptyToCommit || !JournalValidation.normalizeLine(raw).isEmpty else { return false }
         let accepted = onCommit?(raw) ?? false
@@ -139,6 +158,7 @@ final class JournalEntryInputBar: NSView, NSTextFieldDelegate {
     }
 
     func focus() {
+        guard isWritable else { return }
         window?.makeFirstResponder(textField)
     }
 
@@ -214,6 +234,9 @@ final class JournalCollectionPicker: NSView {
     private(set) var activeCollections: [JournalCollection] = []
     private(set) var selectedCollectionID: UUID?
     private(set) var isCreating = false
+    var isWritable: Bool = true {
+        didSet { applyWritableState() }
+    }
 
     var onRequestLayout: (() -> Void)?
     var onCollectionCreated: ((JournalCollection) -> Void)?
@@ -260,15 +283,29 @@ final class JournalCollectionPicker: NSView {
         addSubview(createErrorLabel)
 
         refresh(collections: [])
+        applyWritableState()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private func applyWritableState() {
+        popup.isEnabled = isWritable
+        creatorBar.isWritable = isWritable
+        cancelCreateButton.isEnabled = isWritable
+        if !isWritable, isCreating {
+            cancelCreatingCollection()
+        }
+        updatePopupTooltip()
+    }
+
     func configureCollectionCreation(store: BulletJournalStore) {
         createCollection = { [weak store] raw in
             guard let store else { return .failure("保存失败") }
+            guard store.isWritable else {
+                return .failure(store.writeProtection?.title ?? "数据写保护中")
+            }
             if let issue = JournalValidation.collectionNameIssue(raw, in: store.collections) {
                 return .failure(issue)
             }
@@ -294,6 +331,10 @@ final class JournalCollectionPicker: NSView {
     }
 
     private func updatePopupTooltip() {
+        guard isWritable else {
+            popup.toolTip = "数据写保护中，暂不可新建合集或记录条目"
+            return
+        }
         popup.toolTip = activeCollections.isEmpty
             ? "还没有合集；点击可在菜单中「新建合集」"
             : "可选：把这条新记录引用加入一个合集；也可新建合集"
@@ -311,6 +352,7 @@ final class JournalCollectionPicker: NSView {
     }
 
     @objc private func changed() {
+        guard isWritable else { return }
         let index = popup.selectedIndex
         if index > 0, activeCollections.indices.contains(index - 1) {
             selectedCollectionID = activeCollections[index - 1].id
@@ -322,6 +364,7 @@ final class JournalCollectionPicker: NSView {
     // MARK: - Inline collection creation
 
     func beginCreatingCollection() {
+        guard isWritable else { return }
         guard !isCreating else {
             creatorBar.focus()
             return
@@ -371,6 +414,7 @@ final class JournalCollectionPicker: NSView {
     }
 
     private func commitCreation(_ raw: String) -> Bool {
+        guard isWritable else { return false }
         guard let createCollection else {
             createErrorLabel.stringValue = "当前无法创建合集"
             createErrorLabel.isHidden = false
@@ -487,6 +531,12 @@ final class JournalCollectionPicker: NSView {
 final class JournalEventPicker: NSView {
     let label = JournalUI.singleLineLabel("归属事件", font: Typography.sheetHint, color: Palette.inkSecondary)
     let popup = SheetPopupButton(frame: .zero)
+    var isWritable: Bool = true {
+        didSet {
+            popup.isEnabled = isWritable
+            updatePopupTooltip()
+        }
+    }
     private(set) var events: [JournalEventOption] = []
     private(set) var selectedEventID: UUID?
 
@@ -502,6 +552,7 @@ final class JournalEventPicker: NSView {
         addSubview(label)
         addSubview(popup)
         refresh(events: [])
+        popup.isEnabled = isWritable
     }
 
     required init?(coder: NSCoder) {
@@ -527,6 +578,10 @@ final class JournalEventPicker: NSView {
     }
 
     private func updatePopupTooltip() {
+        guard isWritable else {
+            popup.toolTip = "数据写保护中，暂不可修改任务归属"
+            return
+        }
         popup.toolTip = events.isEmpty
             ? "还没有事件；先用 ○ 记录一个事件，再把任务归到它下面"
             : "可选：把这条任务归到某个事件下面，或选择不归属事件"
@@ -543,6 +598,7 @@ final class JournalEventPicker: NSView {
     }
 
     @objc private func changed() {
+        guard isWritable else { return }
         let index = popup.selectedIndex
         if index > 0, events.indices.contains(index - 1) {
             selectedEventID = events[index - 1].id
@@ -626,6 +682,9 @@ final class JournalRapidLogPanel: NSView {
     var onSubmit: ((RapidLogInput) -> Bool)?
     var onRequestLayout: (() -> Void)?
     var onCollectionCreated: ((JournalCollection) -> Void)?
+    var isWritable: Bool = true {
+        didSet { applyWritableState() }
+    }
     private(set) var selectedKind: JournalEntryKind = .task
     let showsRecordDate: Bool
     private var recordCalendar: Calendar = .weeklyPlan()
@@ -700,7 +759,7 @@ final class JournalRapidLogPanel: NSView {
         kindHintLabel.setAccessibilityLabel("条目类型说明")
         addSubview(kindHintLabel)
         inputBar.onCommit = { [weak self] raw in
-            guard let self else { return false }
+            guard let self, self.isWritable else { return false }
             guard let parsed = RapidLogParser.parse(raw, defaultKind: self.selectedKind) else {
                 return false
             }
@@ -711,10 +770,19 @@ final class JournalRapidLogPanel: NSView {
         updateKindHint()
         updateRecordDateVisibility()
         updateEventVisibility()
+        applyWritableState()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func applyWritableState() {
+        inputBar.isWritable = isWritable
+        for button in kindButtons { button.isEnabled = isWritable }
+        recordDatePicker.isEnabled = isWritable
+        collectionPicker.isWritable = isWritable
+        eventPicker.isWritable = isWritable
     }
 
     private func updateKindButtons() {
@@ -807,11 +875,12 @@ final class JournalRapidLogPanel: NSView {
     }
 
     @objc private func recordDateChanged() {
+        guard isWritable else { return }
         selectedRecordDate = LocalDate(date: recordDatePicker.dateValue, calendar: recordCalendar)
     }
 
     @objc private func kindPressed(_ sender: NSButton) {
-        guard sender.tag >= 0, sender.tag < JournalEntryKind.allCases.count else { return }
+        guard isWritable, sender.tag >= 0, sender.tag < JournalEntryKind.allCases.count else { return }
         selectedKind = JournalEntryKind.allCases[sender.tag]
         updateKindButtons()
         updateKindHint()
@@ -999,6 +1068,7 @@ final class JournalRapidLogPanel: NSView {
     }
 
     func focusInput() {
+        guard isWritable else { return }
         inputBar.focus()
     }
 

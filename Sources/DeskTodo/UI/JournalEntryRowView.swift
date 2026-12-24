@@ -10,6 +10,9 @@ final class JournalEntryRowView: NSView, NSTextFieldDelegate {
     var extraDetail: String?
     var showsCollectionAction: Bool
     var showsRemoveCollectionAction: Bool
+    var isWritable: Bool = true {
+        didSet { applyWritableState() }
+    }
 
     var onComplete: ((UUID) -> Void)?
     var onReopen: ((UUID) -> Void)?
@@ -42,6 +45,14 @@ final class JournalEntryRowView: NSView, NSTextFieldDelegate {
     private let deleteButton = PillButton(title: "删除")
 
     private var visibleButtons: [PillButton] = []
+    private var titleClick: NSClickGestureRecognizer?
+    private var allButtons: [PillButton] {
+        [
+            completeButton, reopenButton, cancelButton, migrateButton, planButton,
+            moveButton, confirmEditButton, cancelEditButton, collectionButton,
+            eventButton, removeCollectionButton, deleteButton
+        ]
+    }
     private var textFrame: NSRect = .zero
     private var detailFrame: NSRect = .zero
     private var isEditing = false
@@ -85,9 +96,10 @@ final class JournalEntryRowView: NSView, NSTextFieldDelegate {
         textLabel.refusesFirstResponder = true
         textLabel.toolTip = "点击名称直接编辑"
         addSubview(textLabel)
-        let titleClick = NSClickGestureRecognizer(target: self, action: #selector(titleClicked(_:)))
-        titleClick.numberOfClicksRequired = 1
-        textLabel.addGestureRecognizer(titleClick)
+        let clickRecognizer = NSClickGestureRecognizer(target: self, action: #selector(titleClicked(_:)))
+        clickRecognizer.numberOfClicksRequired = 1
+        textLabel.addGestureRecognizer(clickRecognizer)
+        titleClick = clickRecognizer
 
         configureInlineTextField(
             editField,
@@ -111,11 +123,24 @@ final class JournalEntryRowView: NSView, NSTextFieldDelegate {
 
         configureButtons()
         configureContent()
+        applyWritableState()
         needsLayout = true
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func applyWritableState() {
+        if !isWritable, isEditing {
+            cancelEditing()
+        }
+        titleClick?.isEnabled = isWritable
+        editField.isEnabled = isWritable
+        textLabel.toolTip = isWritable ? "点击名称直接编辑" : "数据写保护中，当前不可编辑"
+        for button in allButtons {
+            button.isEnabled = isWritable
+        }
     }
 
     deinit {
@@ -450,7 +475,7 @@ final class JournalEntryRowView: NSView, NSTextFieldDelegate {
     // MARK: - Editing
 
     func beginEditing() {
-        guard !isEditing else { return }
+        guard isWritable, !isEditing else { return }
         editingBaselineHeight = max(requiredHeight, bounds.height)
         isEditing = true
         isCancellingEdit = false
@@ -505,6 +530,10 @@ final class JournalEntryRowView: NSView, NSTextFieldDelegate {
 
     private func finishEditing(commit: Bool) {
         guard isEditing else { return }
+        if !isWritable {
+            cancelEditing()
+            return
+        }
         if !commit {
             isCancellingEdit = true
             isEditing = false
@@ -581,26 +610,26 @@ final class JournalEntryRowView: NSView, NSTextFieldDelegate {
         // switching windows. Defer so an explicit × / ✓ click wins first.
         guard isEditing else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isEditing else { return }
+            guard let self, self.isEditing, self.isWritable else { return }
             self.finishEditing(commit: true)
         }
     }
 
     // MARK: - Actions
 
-    @objc private func completePressed() { onComplete?(entry.id) }
-    @objc private func reopenPressed() { onReopen?(entry.id) }
-    @objc private func cancelPressed() { onCancel?(entry.id) }
-    @objc private func migratePressed() { onMigrate?(entry.id) }
-    @objc private func planPressed() { onPlan?(entry.id) }
-    @objc private func movePressed() { onMove?(entry.id) }
+    @objc private func completePressed() { guard isWritable else { return }; onComplete?(entry.id) }
+    @objc private func reopenPressed() { guard isWritable else { return }; onReopen?(entry.id) }
+    @objc private func cancelPressed() { guard isWritable else { return }; onCancel?(entry.id) }
+    @objc private func migratePressed() { guard isWritable else { return }; onMigrate?(entry.id) }
+    @objc private func planPressed() { guard isWritable else { return }; onPlan?(entry.id) }
+    @objc private func movePressed() { guard isWritable else { return }; onMove?(entry.id) }
     @objc private func titleClicked(_ sender: NSClickGestureRecognizer) { beginEditing() }
     @objc private func confirmEditPressed() { finishEditing(commit: true) }
     @objc private func cancelEditPressed() { cancelEditing() }
-    @objc private func collectionPressed() { onAddToCollection?(entry.id) }
-    @objc private func eventPressed() { onAssignEvent?(entry.id) }
-    @objc private func removeCollectionPressed() { onRemoveFromCollection?(entry.id) }
-    @objc private func deletePressed() { onDelete?(entry.id) }
+    @objc private func collectionPressed() { guard isWritable else { return }; onAddToCollection?(entry.id) }
+    @objc private func eventPressed() { guard isWritable else { return }; onAssignEvent?(entry.id) }
+    @objc private func removeCollectionPressed() { guard isWritable else { return }; onRemoveFromCollection?(entry.id) }
+    @objc private func deletePressed() { guard isWritable else { return }; onDelete?(entry.id) }
 
     // MARK: - Debug / test hooks
 

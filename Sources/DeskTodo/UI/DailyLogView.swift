@@ -116,6 +116,19 @@ final class DailyLogView: NSView, JournalDocumentPage {
         reflectionStatusLabel.maximumNumberOfLines = 0
         reflectionStatusLabel.lineBreakMode = .byWordWrapping
         renderReflectionStatus()
+        applyWritableState()
+    }
+
+    private func applyWritableState() {
+        let writable = store.isWritable
+        rapidPanel.isWritable = writable
+        reflectionEditor.isWritable = writable
+        saveReflectionButton.isEnabled = writable
+        for row in rows { row.isWritable = writable }
+        if !writable {
+            palette = nil
+            paletteAnchorEntryID = nil
+        }
     }
 
     // MARK: - Date navigation
@@ -200,6 +213,13 @@ final class DailyLogView: NSView, JournalDocumentPage {
     }
 
     @objc private func saveReflection() {
+        guard store.isWritable else {
+            reflectionStatusLabel.stringValue = store.writeProtection?.title ?? "数据写保护中，无法保存反思"
+            reflectionStatusIsError = true
+            renderReflectionStatus()
+            onRequestLayout?()
+            return
+        }
         let outcome = store.saveDailyReflection(date: date, text: reflectionEditor.string)
         switch outcome {
         case .saved:
@@ -255,6 +275,11 @@ final class DailyLogView: NSView, JournalDocumentPage {
     }
 
     private func addRapidEntry(_ input: RapidLogInput) -> Bool {
+        guard store.isWritable else {
+            setFeedback(store.writeProtection?.title ?? "数据写保护中，无法新增记录", isError: true)
+            onRequestLayout?()
+            return false
+        }
         let targetDate = rapidPanel.recordDateForSubmission ?? date
         let collectionID = rapidPanel.selectedCollectionID
         let references = collectionID.map { [$0] } ?? []
@@ -325,7 +350,7 @@ final class DailyLogView: NSView, JournalDocumentPage {
     }
 
     private func beginPalette(action: JournalInlinePalette.Action, entryID: UUID) {
-        guard let entry = store.entry(id: entryID) else { return }
+        guard store.isWritable, let entry = store.entry(id: entryID) else { return }
         if self.palette?.action == action && paletteAnchorEntryID == entryID {
             self.palette = nil
             paletteAnchorEntryID = nil
@@ -506,6 +531,7 @@ final class DailyLogView: NSView, JournalDocumentPage {
                 showsCollectionAction: true,
                 isNested: item.isNested
             )
+            row.isWritable = store.isWritable
             row.onComplete = { [weak self] id in
                 self?.applyMutation({ self?.store.toggleTaskCompletion(id: id) ?? false }, fallback: "无法完成任务")
             }
@@ -530,6 +556,7 @@ final class DailyLogView: NSView, JournalDocumentPage {
         entriesHeaderLabel.stringValue = "今日记录（\(entries.count)）"
         emptyLabel.stringValue = "今天还没有记录。用上方的 •、○、– 写下第一行。"
         emptyLabel.isHidden = !entries.isEmpty
+        applyWritableState()
     }
 
     // MARK: - Layout
@@ -673,6 +700,7 @@ final class DailyLogView: NSView, JournalDocumentPage {
         }
         rapidPanel.refreshCollections(store.collections)
         rapidPanel.refreshEvents(store: store)
+        applyWritableState()
         rebuildRows()
         needsLayout = true
     }

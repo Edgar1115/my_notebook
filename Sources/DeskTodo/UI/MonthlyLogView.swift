@@ -292,6 +292,22 @@ final class MonthlyLogView: NSView, JournalDocumentPage {
         addSubview(reviewEditor)
         addSubview(focusEditor)
         renderReflectionStatus()
+        applyWritableState()
+    }
+
+    private func applyWritableState() {
+        let writable = store.isWritable
+        rapidPanel.isWritable = writable
+        reviewEditor.isWritable = writable
+        focusEditor.isWritable = writable
+        saveReflectionButton.isEnabled = writable
+        migrateMonthButton.isEnabled = writable
+        for row in monthlyRows { row.isWritable = writable }
+        for row in openRows { row.isWritable = writable }
+        if !writable {
+            palette = nil
+            paletteAnchorEntryID = nil
+        }
     }
 
     // MARK: - Month navigation
@@ -377,6 +393,13 @@ final class MonthlyLogView: NSView, JournalDocumentPage {
     }
 
     @objc private func saveReflection() {
+        guard store.isWritable else {
+            reflectionStatusLabel.stringValue = store.writeProtection?.title ?? "数据写保护中，无法保存反思"
+            reflectionStatusIsError = true
+            renderReflectionStatus()
+            onRequestLayout?()
+            return
+        }
         let outcome = store.saveMonthlyReflection(
             month: month,
             review: reviewEditor.string,
@@ -433,6 +456,11 @@ final class MonthlyLogView: NSView, JournalDocumentPage {
     }
 
     private func addMonthlyEntry(_ input: RapidLogInput) -> Bool {
+        guard store.isWritable else {
+            setFeedback(store.writeProtection?.title ?? "数据写保护中，无法新增记录", isError: true)
+            onRequestLayout?()
+            return false
+        }
         let collectionID = rapidPanel.selectedCollectionID
         let references = collectionID.map { [$0] } ?? []
         let eventID = input.kind == .task ? rapidPanel.selectedEventID : nil
@@ -480,6 +508,7 @@ final class MonthlyLogView: NSView, JournalDocumentPage {
     }
 
     @objc private func migrateOpenTasks() {
+        guard store.isWritable else { return }
         let targets = openDailyTasksInMonth()
         guard !targets.isEmpty else { return }
         let next = month.adding(months: 1, calendar: calendar)
@@ -523,7 +552,7 @@ final class MonthlyLogView: NSView, JournalDocumentPage {
     }
 
     private func beginPalette(action: JournalInlinePalette.Action, entryID: UUID) {
-        guard let entry = store.entry(id: entryID) else { return }
+        guard store.isWritable, let entry = store.entry(id: entryID) else { return }
         if self.palette?.action == action && paletteAnchorEntryID == entryID {
             self.palette = nil
             paletteAnchorEntryID = nil
@@ -658,6 +687,7 @@ final class MonthlyLogView: NSView, JournalDocumentPage {
             extraDetail: detail.isEmpty ? nil : detail,
             showsCollectionAction: true
         )
+        row.isWritable = store.isWritable
         row.onComplete = { [weak self] id in
             self?.applyMutation({ self?.store.toggleTaskCompletion(id: id) ?? false }, fallback: "无法完成任务")
         }
@@ -704,6 +734,7 @@ final class MonthlyLogView: NSView, JournalDocumentPage {
         openEmptyLabel.stringValue = "本月日记没有未完成任务。"
         openEmptyLabel.isHidden = !openTasks.isEmpty
         calendarView.update(month: month)
+        applyWritableState()
     }
 
     // MARK: - Layout
@@ -872,6 +903,7 @@ final class MonthlyLogView: NSView, JournalDocumentPage {
         }
         rapidPanel.refreshCollections(store.collections)
         rapidPanel.refreshEvents(store: store)
+        applyWritableState()
         rebuildRows()
         needsLayout = true
     }

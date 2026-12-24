@@ -1,0 +1,21 @@
+{
+  "collections": [],
+  "dailyReflections": [],
+  "entries": [
+    {
+      "collectionIds": [],
+      "createdAt": "2026-12-23T08:00:00.000Z",
+      "id": "99999999-9999-4999-8999-999999999999",
+      "kind": "futureTask",
+      "location": {
+        "date": "2026-12-23",
+        "kind": "daily"
+      },
+      "state": "open",
+      "text": "未知枚举保护样例",
+      "updatedAt": "2026-12-23T08:00:00.000Z"
+    }
+  ],
+  "monthlyReflections": [],
+  "version": 1
+}

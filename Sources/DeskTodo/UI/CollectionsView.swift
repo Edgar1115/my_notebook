@@ -5,6 +5,9 @@ import DeskTodoCore
 final class CollectionRowView: NSView {
     let collection: JournalCollection
     let entryCount: Int
+    var isWritable: Bool = true {
+        didSet { applyWritableState() }
+    }
     var onOpen: ((UUID) -> Void)?
     var onRename: ((UUID) -> Void)?
     var onToggleArchive: ((UUID) -> Void)?
@@ -52,10 +55,18 @@ final class CollectionRowView: NSView {
         openButton.toolTip = "打开合集查看与添加条目"
         archiveButton.toolTip = collection.isArchived ? "取消归档" : "归档后仍保留记录"
         deleteButton.toolTip = "删除合集（条目移到创建当天日志，不删除记录）"
+        applyWritableState()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func applyWritableState() {
+        openButton.isEnabled = true
+        renameButton.isEnabled = isWritable
+        archiveButton.isEnabled = isWritable
+        deleteButton.isEnabled = isWritable
     }
 
     @discardableResult
@@ -229,6 +240,24 @@ final class CollectionsView: NSView, JournalDocumentPage {
         detailRapidPanel.refreshCollections(store.collections)
         detailRapidPanel.refreshEvents(store: store)
         addSubview(detailRapidPanel)
+        applyWritableState()
+    }
+
+    private func applyWritableState() {
+        let writable = store.isWritable
+        formBar.isWritable = writable
+        newButton.isEnabled = writable
+        detailRapidPanel.isWritable = writable
+        detailArchiveButton.isEnabled = writable
+        detailRenameButton.isEnabled = writable
+        detailDeleteButton.isEnabled = writable
+        for row in activeRows { row.isWritable = writable }
+        for row in archivedRows { row.isWritable = writable }
+        for row in detailRows { row.isWritable = writable }
+        if !writable {
+            palette = nil
+            paletteAnchorEntryID = nil
+        }
     }
 
     private func applyModeVisibility() {
@@ -298,6 +327,7 @@ final class CollectionsView: NSView, JournalDocumentPage {
     }
 
     @objc private func newCollectionPressed() {
+        guard store.isWritable else { return }
         selectedCollectionID = nil
         resetFormToCreate()
         isCreatingCollection = true
@@ -316,6 +346,7 @@ final class CollectionsView: NSView, JournalDocumentPage {
     }
 
     private func beginRename(collection: JournalCollection) {
+        guard store.isWritable else { return }
         selectedCollectionID = nil
         resetFormToCreate()
         editingCollectionID = collection.id
@@ -335,6 +366,11 @@ final class CollectionsView: NSView, JournalDocumentPage {
     }
 
     private func commitForm(_ raw: String) -> Bool {
+        guard store.isWritable else {
+            setListFeedback(store.writeProtection?.title ?? "数据写保护中，无法修改合集", isError: true)
+            onRequestLayout?()
+            return false
+        }
         let trimmed = JournalValidation.normalizeLine(raw)
         if let editingID = editingCollectionID {
             guard let existing = store.collection(id: editingID) else {
@@ -415,6 +451,7 @@ final class CollectionsView: NSView, JournalDocumentPage {
             }
             row.onToggleArchive = { [weak self] id in self?.toggleArchive(id: id) }
             row.onDelete = { [weak self] id in self?.deleteCollection(id: id) }
+            row.isWritable = store.isWritable
             addSubview(row)
             if collection.isArchived {
                 archivedRows.append(row)
@@ -424,10 +461,11 @@ final class CollectionsView: NSView, JournalDocumentPage {
         }
         emptyListLabel.isHidden = !store.collections.isEmpty
         archivedHeaderLabel.isHidden = archivedRows.isEmpty
+        applyWritableState()
     }
 
     private func toggleArchive(id: UUID) {
-        guard let collection = store.collection(id: id) else { return }
+        guard store.isWritable, let collection = store.collection(id: id) else { return }
         guard store.archiveCollection(id: id, archived: !collection.isArchived) else {
             setListFeedback(store.lastSaveError ?? "归档操作失败", isError: true)
             onRequestLayout?()
@@ -440,7 +478,7 @@ final class CollectionsView: NSView, JournalDocumentPage {
     }
 
     private func deleteCollection(id: UUID) {
-        guard let collection = store.collection(id: id) else { return }
+        guard store.isWritable, let collection = store.collection(id: id) else { return }
         let confirmed = confirmDeleteCollection?(collection)
             ?? JournalUI.confirmDeleteCollection(collection, parentWindow: window)
         guard confirmed else { return }
@@ -509,13 +547,20 @@ final class CollectionsView: NSView, JournalDocumentPage {
                 self?.removeFromCurrentCollection(entryID: entryID)
             }
             row.onRequestLayout = { [weak self] in self?.onRequestLayout?() }
+            row.isWritable = store.isWritable
             addSubview(row)
             detailRows.append(row)
         }
         detailEmptyLabel.isHidden = !detailRows.isEmpty
+        applyWritableState()
     }
 
     private func addDetailEntry(_ input: RapidLogInput) -> Bool {
+        guard store.isWritable else {
+            setDetailFeedback(store.writeProtection?.title ?? "数据写保护中，无法新增记录", isError: true)
+            onRequestLayout?()
+            return false
+        }
         guard let id = selectedCollectionID, store.collection(id: id) != nil else { return false }
         let collectionID = detailRapidPanel.selectedCollectionID
         let references = collectionID.map { [$0] } ?? []
@@ -576,7 +621,7 @@ final class CollectionsView: NSView, JournalDocumentPage {
     }
 
     private func removeFromCurrentCollection(entryID: UUID) {
-        guard let collectionID = selectedCollectionID else { return }
+        guard store.isWritable, let collectionID = selectedCollectionID else { return }
         if store.removeEntryFromCollection(entryID: entryID, collectionID: collectionID) {
             setDetailFeedback("已从合集移出，原记录仍保留在日志中", isError: false)
             palette = nil
@@ -588,7 +633,7 @@ final class CollectionsView: NSView, JournalDocumentPage {
     }
 
     private func beginPalette(action: JournalInlinePalette.Action, entryID: UUID) {
-        guard let entry = store.entry(id: entryID) else { return }
+        guard store.isWritable, let entry = store.entry(id: entryID) else { return }
         if self.palette?.action == action && paletteAnchorEntryID == entryID {
             self.palette = nil
             paletteAnchorEntryID = nil
@@ -849,6 +894,7 @@ final class CollectionsView: NSView, JournalDocumentPage {
     }
 
     func reloadFromStorePreservingState() {
+        applyWritableState()
         if let id = selectedCollectionID {
             if store.collection(id: id) == nil {
                 selectedCollectionID = nil
@@ -860,6 +906,7 @@ final class CollectionsView: NSView, JournalDocumentPage {
         } else {
             rebuildListRows()
         }
+        applyWritableState()
         needsLayout = true
     }
 

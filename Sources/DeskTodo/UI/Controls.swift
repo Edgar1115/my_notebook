@@ -254,6 +254,13 @@ final class PillButton: NSButton {
         }
     }
 
+    override var isEnabled: Bool {
+        didSet {
+            if !isEnabled { isHovered = false }
+            needsDisplay = true
+        }
+    }
+
     /// Marks the currently displayed weekly page button with an obvious
     /// selected treatment (soft accent fill, accent text and outline).
     var isActivePage: Bool = false {
@@ -323,6 +330,7 @@ final class PillButton: NSButton {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
         isHovered = true
         needsDisplay = true
     }
@@ -342,7 +350,7 @@ final class PillButton: NSButton {
     }
 
     private var showsHover: Bool {
-        isHovered && isPointerInsideBounds
+        isEnabled && isHovered && isPointerInsideBounds
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -352,6 +360,21 @@ final class PillButton: NSButton {
             y: ((bounds.height - size.height) / 2).rounded()
         )
         let radius = min(Typography.spacing(8), bounds.height / 2)
+        if !isEnabled {
+            let fill = isProminent
+                ? Palette.accent.withAlphaComponent(0.28)
+                : Palette.ink.withAlphaComponent(0.045)
+            Draw.fillRoundedRect(bounds, radius: radius, color: fill)
+            Draw.text(
+                titleText,
+                at: origin,
+                font: Typography.pill,
+                color: isProminent
+                    ? NSColor.white.withAlphaComponent(0.85)
+                    : Palette.inkTertiary
+            )
+            return
+        }
         let hovered = showsHover
         if isProminent {
             let base = Palette.accent

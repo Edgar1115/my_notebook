@@ -53,6 +53,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     var onFrameSettled: (() -> Void)?
     var onFontScaleCommand: ((FontScaleCommand) -> Void)?
     var onSetFontScale: ((Double) -> Void)?
+    var onRetryDataProtection: (() -> Void)?
 
     private let pinButton: IconButton
     private let closeButton: IconButton
@@ -60,6 +61,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     private let collectionsTabButton = TabButton(frame: .zero)
     private let indexTabButton = TabButton(frame: .zero)
     private let scrollView = TodoScrollView()
+    private let protectionBanner = WriteProtectionBanner()
     private(set) var journalView: JournalView?
     private(set) var collectionsView: CollectionsView?
     private(set) var indexView: IndexView?
@@ -153,9 +155,19 @@ final class RootView: NSView, NSTextFieldDelegate {
         scrollView.contentView.drawsBackground = false
         addSubview(scrollView)
 
+        protectionBanner.onAction = { [weak self] in
+            self?.onRetryDataProtection?()
+        }
+        addSubview(protectionBanner)
+        syncProtectionBanner()
+
         closeButton.toolTip = "关闭窗口（⌘W）；应用仍驻留 Dock 与菜单栏"
         updatePinButton()
         updateTabButtons()
+    }
+
+    private func syncProtectionBanner() {
+        protectionBanner.update(protection: store.writeProtection)
     }
 
     // MARK: - Debug / test hooks
@@ -169,6 +181,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     var debugScrollView: TodoScrollView { scrollView }
     var debugActiveDocument: NSView? { scrollView.documentView }
     var debugCurrentDocumentKey: String { currentDocumentKey }
+    var debugProtectionBanner: WriteProtectionBanner { protectionBanner }
     var debugScrollOriginY: CGFloat { scrollView.contentView.bounds.origin.y }
     func debugShowTab(_ tab: CardTab) { selectTab(tab) }
     func debugSavedScrollOriginY(for key: String) -> CGFloat? { scrollOrigins[key]?.y }
@@ -306,8 +319,25 @@ final class RootView: NSView, NSTextFieldDelegate {
             x = button.frame.maxX + Typography.spacing(4)
         }
 
-        let scrollTop = metrics.scrollTop
         let footerTop = height - metrics.footerHeight
+        let bannerWidth = max(0, width - metrics.horizontalInset * 2)
+        if protectionBanner.protection != nil {
+            let bannerTop = metrics.headerHeight + Typography.spacing(4)
+            let bannerHeight = protectionBanner.updateLayout(width: bannerWidth)
+            protectionBanner.frame = NSRect(
+                x: metrics.horizontalInset,
+                y: bannerTop,
+                width: bannerWidth,
+                height: bannerHeight
+            )
+            protectionBanner.isHidden = false
+        } else {
+            protectionBanner.frame = .zero
+            protectionBanner.isHidden = true
+        }
+        let scrollTop = protectionBanner.protection == nil
+            ? metrics.scrollTop
+            : protectionBanner.frame.maxY + Typography.spacing(6)
         scrollView.frame = NSRect(
             x: 0,
             y: scrollTop,
@@ -384,6 +414,7 @@ final class RootView: NSView, NSTextFieldDelegate {
         journalView?.applyTypographyChange()
         collectionsView?.applyTypographyChange()
         indexView?.applyTypographyChange()
+        protectionBanner.applyTypographyChange()
         updatePinButton()
         for button in [pinButton, closeButton, journalTabButton, collectionsTabButton, indexTabButton] as [NSButton] {
             button.invalidateIntrinsicContentSize()
@@ -395,6 +426,7 @@ final class RootView: NSView, NSTextFieldDelegate {
     /// Rebuilds data-dependent page content while preserving drafts, selected
     /// date/month, form fields, query text and scroll positions.
     func reloadAll() {
+        syncProtectionBanner()
         journalView?.reloadFromStorePreservingState()
         collectionsView?.reloadFromStorePreservingState()
         indexView?.reloadFromStorePreservingState()
@@ -573,6 +605,7 @@ final class RootView: NSView, NSTextFieldDelegate {
 
     /// Puts the caret in the daily rapid-log input so typing can start at once.
     func focusInput() {
+        guard store.isWritable else { return }
         if activeTab != .journal {
             selectTab(.journal)
         }

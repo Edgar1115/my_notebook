@@ -44,6 +44,7 @@ final class SelfTestRunner {
         checkIndex()
         checkFailedReflections()
         checkMigrationDisplay()
+        checkWriteProtectionUI()
         checkShortcutsAppearanceAndPin()
         checkAdaptiveLayouts()
         print("")
@@ -2547,6 +2548,195 @@ final class SelfTestRunner {
         } else {
             expect(true, "迁移条目日记布局不重叠不溢出")
         }
+    }
+
+    // MARK: - Write protection UI
+
+    private func checkWriteProtectionUI() {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeskTodoProtectionUI-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let journalURL = base.appendingPathComponent("journal.json")
+        let unknownEnumJSON = """
+        {
+          "collections": [],
+          "dailyReflections": [],
+          "entries": [
+            {
+              "collectionIds": [],
+              "createdAt": "2026-12-23T08:00:00.000Z",
+              "id": "99999999-9999-4999-8999-999999999999",
+              "kind": "futureTask",
+              "location": { "date": "2026-12-23", "kind": "daily" },
+              "state": "open",
+              "text": "未知枚举保护样例",
+              "updatedAt": "2026-12-23T08:00:00.000Z"
+            }
+          ],
+          "monthlyReflections": [],
+          "version": 1
+        }
+        """
+        _ = try? unknownEnumJSON.write(to: journalURL, atomically: true, encoding: .utf8)
+        let originalData = try? Data(contentsOf: journalURL)
+        let protectedStore = BulletJournalStore(fileURL: journalURL, calendar: calendar)
+        protectedStore.load()
+        expect(
+            protectedStore.writeProtection?.kind == .unknownEnumValue
+                && !protectedStore.isWritable,
+            "未知枚举值进入兼容性写保护而不是损坏恢复"
+        )
+
+        let root = RootView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 820),
+            store: protectedStore,
+            calendar: calendar
+        )
+        var retryCount = 0
+        root.onRetryDataProtection = { retryCount += 1 }
+        root.reloadAll()
+        root.needsLayout = true
+        root.layoutSubtreeIfNeeded()
+
+        let banner = root.debugProtectionBanner
+        expect(
+            !banner.isHidden
+                && banner.protection?.kind == .unknownEnumValue
+                && banner.debugMessageLabel.stringValue.contains("未知类型")
+                && (banner.debugActionButton as? PillButton)?.titleText == "重新载入"
+                && banner.debugActionButton.isEnabled,
+            "写保护横幅持续显示原因并提供重新载入入口"
+        )
+        banner.debugActionButton.performClick(nil)
+        expect(retryCount == 1, "写保护横幅按钮触发重新载入回调")
+        expect(
+            root.debugPinButton.isEnabled
+                && root.debugCloseButton.isEnabled
+                && root.debugJournalTabButton.isEnabled
+                && root.debugCollectionsTabButton.isEnabled
+                && root.debugIndexTabButton.isEnabled,
+            "写保护下窗口控制与页签仍可操作"
+        )
+        expect(
+            ((try? Data(contentsOf: journalURL)) ?? nil) == originalData,
+            "写保护界面操作后原日志文件字节保持不变"
+        )
+
+        guard let daily = root.journalView?.debugDailyView else {
+            expect(false, "写保护下找不到日记页")
+            return
+        }
+        let rapid = daily.debugRapidPanel
+        expect(
+            !rapid.debugInputBar.debugTextField.isEnabled
+                && !rapid.debugInputBar.debugTextField.isEditable
+                && !rapid.debugInputBar.debugSubmitButton.isEnabled
+                && !rapid.debugInputBar.debugSubmit(),
+            "写保护下日记快速记录输入与提交被禁用"
+        )
+        expect(
+            !rapid.debugRecordDatePicker.isEnabled
+                && !rapid.debugCollectionPicker.debugPopup.isEnabled
+                && !rapid.debugEventPicker.debugPopup.isEnabled,
+            "写保护下记录日期、合集与事件选择器被禁用"
+        )
+        expect(
+            !daily.debugReflectionEditor.debugIsEditable
+                && !daily.debugSaveReflectionButton.isEnabled,
+            "写保护下日反思编辑与保存被禁用"
+        )
+
+        root.journalView?.debugMonthlyButton.performClick(nil)
+        root.needsLayout = true
+        root.layoutSubtreeIfNeeded()
+        if let monthly = root.journalView?.debugMonthlyView {
+            expect(
+                !monthly.debugRapidPanel.debugInputBar.debugSubmitButton.isEnabled
+                    && !monthly.debugReviewEditor.debugIsEditable
+                    && !monthly.debugFocusEditor.debugIsEditable
+                    && !monthly.debugSaveReflectionButton.isEnabled
+                    && !monthly.debugMigrateMonthButton.isEnabled,
+                "写保护下月日志快速记录、迁移与月度反思被禁用"
+            )
+        } else {
+            expect(false, "写保护下找不到月日志页")
+        }
+
+        root.journalView?.debugFutureButton.performClick(nil)
+        root.needsLayout = true
+        root.layoutSubtreeIfNeeded()
+        if let future = root.journalView?.debugFutureView, let section = future.debugSections.first {
+            expect(
+                !section.debugInputBar.debugTextField.isEnabled
+                    && !section.debugInputBar.debugSubmitButton.isEnabled
+                    && !section.debugCollectionPicker.debugPopup.isEnabled
+                    && !section.debugEventPicker.debugPopup.isEnabled,
+                "写保护下未来日志各月份输入与选择器被禁用"
+            )
+        } else {
+            expect(false, "写保护下找不到未来日志月份分区")
+        }
+
+        root.debugCollectionsTabButton.performClick(nil)
+        root.needsLayout = true
+        root.layoutSubtreeIfNeeded()
+        if let collections = root.collectionsView {
+            expect(
+                root.debugActiveTab == .collections
+                    && !collections.debugNewButton.isEnabled
+                    && !collections.debugFormBar.debugTextField.isEnabled
+                    && !collections.debugFormBar.debugSubmitButton.isEnabled
+                    && !collections.debugIsCreatingCollection
+                    && !banner.isHidden,
+                "写保护下合集新建与详情修改被禁用但页签可切换且横幅持续显示"
+            )
+        } else {
+            expect(false, "写保护下找不到合集页")
+        }
+        root.debugJournalTabButton.performClick(nil)
+        root.journalView?.debugDailyButton.performClick(nil)
+        root.needsLayout = true
+        root.layoutSubtreeIfNeeded()
+        expectPageLayoutOK("写保护横幅与禁用状态页面布局正常")
+
+        let originalScale = Double(Typography.scale)
+        for scale in [1.0, 2.0] {
+            Typography.applyScale(CGFloat(scale))
+            root.applyTypographyChange()
+            let minSize = WindowGeometry.minimumSize(fontScale: CGFloat(scale))
+            root.frame = NSRect(
+                x: 0,
+                y: 0,
+                width: max(360, minSize.width),
+                height: max(760, minSize.height)
+            )
+            root.needsLayout = true
+            root.layoutSubtreeIfNeeded()
+            if let issue = deepLayoutIssue(in: root, path: "ProtectedRoot") {
+                expect(false, "写保护横幅在 \(Int(scale * 100))% 字体下布局异常：\(issue)")
+            } else {
+                expect(true, "写保护横幅在 \(Int(scale * 100))% 字体下不重叠不溢出")
+            }
+        }
+        Typography.applyScale(CGFloat(originalScale))
+
+        let retryBanner = WriteProtectionBanner(
+            frame: NSRect(x: 0, y: 0, width: 360, height: 120)
+        )
+        retryBanner.update(protection: JournalWriteProtection(
+            kind: .legacyMigrationFailed,
+            title: "旧版数据迁移未完成",
+            message: "备份失败，原文件已保留；请重试迁移。",
+            canRetryMigration: true
+        ))
+        retryBanner.updateLayout(width: 360)
+        expect(
+            !retryBanner.isHidden
+                && (retryBanner.debugActionButton as? PillButton)?.titleText == "重新尝试迁移"
+                && retryBanner.debugMessageLabel.stringValue.contains("迁移"),
+            "首次迁移失败横幅显示原因与重新尝试迁移入口"
+        )
     }
 
     // MARK: - Shortcuts, appearance, pin & hide

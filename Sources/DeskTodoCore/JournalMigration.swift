@@ -54,6 +54,8 @@ public enum JournalMigration {
     private static let todosFileName = "todos.json"
     private static let weeklyFileName = "weekly-plans.json"
     private static let sourceFileNames = [todosFileName, weeklyFileName]
+    private static let weeklyReviewMergeMarker = "【旧版周复盘·迁移合并】"
+    private static let weeklyGoalMergeMarker = "【旧版周目标·迁移合并】"
 
     private static func makeDecoder() -> JSONDecoder {
         let fractional = ISO8601DateFormatter()
@@ -179,7 +181,7 @@ public enum JournalMigration {
                 // bookkeeping; never guess or merge legacy files into it.
                 return report
             }
-        case .unsupportedVersion, .unsupportedSchema, .recoveredFromCorruption, .notLoaded:
+        case .unsupportedVersion, .unknownField, .unknownEnumValue, .recoveredFromCorruption, .notLoaded:
             return report
         }
 
@@ -250,6 +252,9 @@ public enum JournalMigration {
             report.error = "旧版数据备份失败，已保留原文件且未开始迁移：\(error.localizedDescription)"
             report.issues = [report.error!]
             report.pendingSources = previousState?.pendingSources?.map(\.fileName) ?? attemptedNames
+            if store.migrationState == nil && store.isEmptyJournal {
+                store.blockWritesForMigrationFailure(report.error!)
+            }
             return report
         }
 
@@ -598,19 +603,53 @@ public enum JournalMigration {
                             "weeks": rawWeeksForMonth
                         ])
                         : nil
-                    monthlyReflections.append(
-                        JournalMonthlyReflection(
-                            month: month,
-                            review: reviewText,
-                            nextFocus: goalsText,
-                            updatedAt: latest,
-                            legacyDetail: JournalLegacyDetail(
-                                source: "旧版周复盘",
-                                summary: "由旧版周计划中 \(reviews.count) 次周复盘合并，原始数据完整保留",
-                                rawJSON: rawBundle ?? rawJSON(bundle, encoder: encoder)
+                    let legacyDetail = JournalLegacyDetail(
+                        source: "旧版周复盘",
+                        summary: "由旧版周计划中 \(reviews.count) 次周复盘合并，原始数据完整保留",
+                        rawJSON: rawBundle ?? rawJSON(bundle, encoder: encoder)
+                    )
+                    if let existingIndex = monthlyReflections.firstIndex(where: { $0.month == month }) {
+                        let existing = monthlyReflections[existingIndex]
+                        let alreadyMerged = existing.legacyDetail?.source == legacyDetail.source
+                            && existing.legacyDetail?.rawJSON == legacyDetail.rawJSON
+                        if !alreadyMerged {
+                            var merged = existing
+                            if existing.review.isEmpty {
+                                merged.review = reviewText
+                            } else if !existing.review.contains(Self.weeklyReviewMergeMarker) {
+                                merged.review = "\(existing.review)\n\n\(Self.weeklyReviewMergeMarker)\n\(reviewText)"
+                            } else if !existing.review.contains(reviewText) {
+                                merged.review = "\(existing.review)\n\n\(reviewText)"
+                            }
+                            if existing.nextFocus.isEmpty {
+                                merged.nextFocus = goalsText
+                            } else if !existing.nextFocus.contains(Self.weeklyGoalMergeMarker) {
+                                merged.nextFocus = "\(existing.nextFocus)\n\n\(Self.weeklyGoalMergeMarker)\n\(goalsText)"
+                            } else if !existing.nextFocus.contains(goalsText) {
+                                merged.nextFocus = "\(existing.nextFocus)\n\n\(goalsText)"
+                            }
+                            let hasUserContent = !existing.review.isEmpty || !existing.nextFocus.isEmpty
+                            merged.legacyDetail = JournalLegacyDetail(
+                                source: legacyDetail.source,
+                                summary: hasUserContent
+                                    ? "已保留用户当前月度反思，与旧版周计划中 \(reviews.count) 次周复盘合并，原始数据完整保留"
+                                    : legacyDetail.summary,
+                                rawJSON: legacyDetail.rawJSON
+                            )
+                            merged.updatedAt = max(existing.updatedAt, latest)
+                            monthlyReflections[existingIndex] = merged
+                        }
+                    } else {
+                        monthlyReflections.append(
+                            JournalMonthlyReflection(
+                                month: month,
+                                review: reviewText,
+                                nextFocus: goalsText,
+                                updatedAt: latest,
+                                legacyDetail: legacyDetail
                             )
                         )
-                    )
+                    }
                     report.importedReviews += reviews.count
                 }
 
@@ -642,6 +681,9 @@ public enum JournalMigration {
             report.error = "无法写入 journal.json：\(message)；旧版文件与备份均保留"
             report.issues = issues + [report.error!]
             report.pendingSources = pending.map(\.fileName)
+            if store.migrationState == nil && store.isEmptyJournal {
+                store.blockWritesForMigrationFailure(report.error!)
+            }
             return report
         }
         report.performed = true

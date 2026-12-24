@@ -188,6 +188,9 @@ final class JournalReflectionEditor: NSView, NSTextViewDelegate {
     let textView = JournalReflectionTextView()
     private let scrollView = JournalReflectionScrollView()
     var onTextChange: (() -> Void)?
+    var isWritable: Bool = true {
+        didSet { applyWritableState() }
+    }
     private var isApplyingProgrammaticText = false
     private var lastEditorWidth: CGFloat = -1
 
@@ -233,10 +236,19 @@ final class JournalReflectionEditor: NSView, NSTextViewDelegate {
         textView.setAccessibilityLabel("反思输入")
         scrollView.documentView = textView
         addSubview(scrollView)
+        applyWritableState()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func applyWritableState() {
+        textView.isSelectable = true
+        textView.isEditable = isWritable
+        if !isWritable, window?.firstResponder === textView {
+            window?.makeFirstResponder(nil)
+        }
     }
 
     override func layout() {
@@ -301,7 +313,7 @@ final class JournalReflectionEditor: NSView, NSTextViewDelegate {
     }
 
     func textDidChange(_ notification: Notification) {
-        guard !isApplyingProgrammaticText else { return }
+        guard isWritable, !isApplyingProgrammaticText else { return }
         onTextChange?()
     }
 
@@ -309,6 +321,7 @@ final class JournalReflectionEditor: NSView, NSTextViewDelegate {
 
     var debugScrollView: JournalReflectionScrollView { scrollView }
     var debugCanScrollInternally: Bool { scrollView.canScrollVertically }
+    var debugIsEditable: Bool { textView.isEditable }
 }
 
 /// A page hosted by `RootView`'s shared main-window scroll view.

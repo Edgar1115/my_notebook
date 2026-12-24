@@ -61,7 +61,34 @@ public enum JournalLoadState: Equatable {
     case unsupportedVersion(Int)
     /// A current-version file contains fields this build does not understand.
     /// Refusing writes avoids silently dropping data on the next save.
-    case unsupportedSchema(String)
+    case unknownField(String)
+    /// A current-version file contains a valid JSON string for an enum field
+    /// (entry kind/state or location kind) that this build does not know.
+    case unknownEnumValue(String)
+}
+
+/// Explains why journal mutations are currently refused. Read-only access,
+/// window controls, navigation and appearance settings remain available.
+public struct JournalWriteProtection: Equatable {
+    public enum Kind: Equatable {
+        case legacyMigrationFailed
+        case unsupportedVersion
+        case unknownField
+        case unknownEnumValue
+        case corruptBackupFailed
+    }
+
+    public let kind: Kind
+    public let title: String
+    public let message: String
+    public let canRetryMigration: Bool
+
+    public init(kind: Kind, title: String, message: String, canRetryMigration: Bool) {
+        self.kind = kind
+        self.title = title
+        self.message = message
+        self.canRetryMigration = canRetryMigration
+    }
 }
 
 struct JournalMigrationPayload {
@@ -91,6 +118,7 @@ public final class BulletJournalStore {
         let dailyReflections: [JournalDailyReflection]
         let monthlyReflections: [JournalMonthlyReflection]
         let migrationState: JournalMigrationState?
+        let migrationFailureMessage: String?
     }
 
     private struct FileVersionProbe: Decodable {
@@ -129,6 +157,7 @@ public final class BulletJournalStore {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var writesBlocked = false
+    private var migrationFailureMessage: String?
 
     public init(
         fileURL: URL,
@@ -179,24 +208,92 @@ public final class BulletJournalStore {
             && migrationState == nil
     }
 
+    /// Current write protection, if any. When non-nil ordinary business
+    /// mutations are refused and the UI must remain in read-only protection
+    /// mode while exposing retry/reload or migration retry.
+    public var writeProtection: JournalWriteProtection? {
+        if let migrationFailureMessage {
+            return JournalWriteProtection(
+                kind: .legacyMigrationFailed,
+                title: "旧版数据迁移未完成",
+                message: migrationFailureMessage,
+                canRetryMigration: true
+            )
+        }
+        switch loadState {
+        case .unsupportedVersion(let version):
+            return JournalWriteProtection(
+                kind: .unsupportedVersion,
+                title: "日志数据版本不兼容",
+                message: lastLoadIssue ?? "当前应用不支持日志版本 v\(version)，已保护原文件。",
+                canRetryMigration: false
+            )
+        case .unknownField(let issue):
+            return JournalWriteProtection(
+                kind: .unknownField,
+                title: "日志包含未知字段",
+                message: lastLoadIssue ?? "无法识别字段 \(issue)，已保护原文件。",
+                canRetryMigration: false
+            )
+        case .unknownEnumValue(let issue):
+            return JournalWriteProtection(
+                kind: .unknownEnumValue,
+                title: "日志包含未知类型",
+                message: lastLoadIssue ?? "无法识别类型值 \(issue)，已保护原文件。",
+                canRetryMigration: false
+            )
+        case .recoveredFromCorruption(_, let blocked) where blocked:
+            return JournalWriteProtection(
+                kind: .corruptBackupFailed,
+                title: "日志损坏且备份失败",
+                message: lastLoadIssue ?? "无法备份损坏的日志文件，已禁止写入以保护原文件。",
+                canRetryMigration: false
+            )
+        case .notLoaded, .missing, .loaded, .recoveredFromCorruption:
+            break
+        }
+        if writesBlocked {
+            return JournalWriteProtection(
+                kind: .corruptBackupFailed,
+                title: "日志受写保护",
+                message: lastLoadIssue ?? "数据文件处于写保护状态，已禁止覆盖原文件。",
+                canRetryMigration: false
+            )
+        }
+        return nil
+    }
+
+    public var isWritable: Bool {
+        writeProtection == nil
+    }
+
     /// Migration imports mutate the journal and therefore must not run against
     /// an unreadable or unsupported file or a store whose writes are blocked.
     var canRunLegacyMigration: Bool {
-        guard !writesBlocked else { return false }
         switch loadState {
         case .notLoaded, .missing, .loaded:
             return true
         case .recoveredFromCorruption(_, let writesBlocked):
             return !writesBlocked
-        case .unsupportedVersion, .unsupportedSchema:
+        case .unsupportedVersion, .unknownField, .unknownEnumValue:
             return false
         }
+    }
+
+    /// Blocks all ordinary journal mutations when the first legacy migration
+    /// could not establish a journal/migration state. Retrying migration is
+    /// still allowed through `installMigration`/`migrateIfNeeded`.
+    func blockWritesForMigrationFailure(_ reason: String) {
+        guard migrationFailureMessage != reason else { return }
+        migrationFailureMessage = reason
+        onChange?()
     }
 
     public func load() {
         lastLoadIssue = nil
         lastSaveError = nil
         writesBlocked = false
+        migrationFailureMessage = nil
         entries = []
         collections = []
         dailyReflections = []
@@ -219,9 +316,15 @@ public final class BulletJournalStore {
                 return
             }
             if let issue = Self.unknownKeyIssue(in: data) {
-                loadState = .unsupportedSchema(issue)
+                loadState = .unknownField(issue)
                 writesBlocked = true
                 lastLoadIssue = "日志包含当前版本无法识别的数据字段（\(issue)），已禁止写入以保护原文件"
+                return
+            }
+            if let issue = Self.unknownEnumIssue(in: data) {
+                loadState = .unknownEnumValue(issue)
+                writesBlocked = true
+                lastLoadIssue = "日志包含当前版本无法识别的类型值（\(issue)），已禁止写入以保护原文件"
                 return
             }
             let envelope = try decoder.decode(FileEnvelope.self, from: data)
@@ -240,7 +343,9 @@ public final class BulletJournalStore {
     /// directory. Missing files are never created implicitly by `load()`.
     @discardableResult
     public func initializeEmptyJournalIfNeeded() -> Bool {
-        guard loadState == .missing, !fileManager.fileExists(atPath: fileURL.path) else {
+        guard loadState == .missing,
+              writeProtection == nil,
+              !fileManager.fileExists(atPath: fileURL.path) else {
             return false
         }
         do {
@@ -372,6 +477,44 @@ public final class BulletJournalStore {
         return nil
     }
 
+    /// Detects syntactically valid JSON holding enum strings this build does
+    /// not recognize. This is compatibility protection, not corruption
+    /// recovery, so the original file is never backed up or overwritten.
+    private static func unknownEnumDescription(_ value: Any) -> String {
+        if value is NSNull { return "null" }
+        if let string = value as? String { return string }
+        return String(describing: value)
+    }
+
+    private static func unknownEnumIssue(in data: Data) -> String? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let entries = root["entries"] as? [[String: Any]] else {
+            return nil
+        }
+        let kinds: Set<String> = ["task", "event", "note"]
+        let states: Set<String> = ["open", "completed", "cancelled", "migrated", "scheduled"]
+        let locationKinds: Set<String> = ["daily", "monthly", "future", "collection"]
+        func isKnown(_ value: Any, in allowed: Set<String>) -> Bool {
+            guard let string = value as? String else { return false }
+            return allowed.contains(string)
+        }
+        for (index, entry) in entries.enumerated() {
+            let path = "$.entries[\(index)]"
+            if let rawKind = entry["kind"], !isKnown(rawKind, in: kinds) {
+                return "\(path).kind = \(unknownEnumDescription(rawKind))"
+            }
+            if let rawState = entry["state"], !isKnown(rawState, in: states) {
+                return "\(path).state = \(unknownEnumDescription(rawState))"
+            }
+            if let location = entry["location"] as? [String: Any],
+               let rawKind = location["kind"],
+               !isKnown(rawKind, in: locationKinds) {
+                return "\(path).location.kind = \(unknownEnumDescription(rawKind))"
+            }
+        }
+        return nil
+    }
+
     private func recoverFromCorruptFile(reason: String) {
         entries = []
         collections = []
@@ -408,7 +551,8 @@ public final class BulletJournalStore {
             collections: collections,
             dailyReflections: dailyReflections,
             monthlyReflections: monthlyReflections,
-            migrationState: migrationState
+            migrationState: migrationState,
+            migrationFailureMessage: migrationFailureMessage
         )
     }
 
@@ -418,6 +562,7 @@ public final class BulletJournalStore {
         dailyReflections = snapshot.dailyReflections
         monthlyReflections = snapshot.monthlyReflections
         migrationState = snapshot.migrationState
+        migrationFailureMessage = snapshot.migrationFailureMessage
     }
 
     private func persist() throws {
@@ -444,11 +589,22 @@ public final class BulletJournalStore {
     /// Persists the current state; on failure restores `previous` so callers
     /// never observe in-memory changes that did not reach disk.
     @discardableResult
-    private func commit(restoring previous: Snapshot) -> Bool {
+    private func commit(restoring previous: Snapshot, allowsMigrationWrite: Bool = false) -> Bool {
+        if !allowsMigrationWrite, let protection = writeProtection {
+            restore(previous)
+            let message = "保存失败：\(protection.title) — \(protection.message)"
+            lastSaveError = message
+            onError?(message)
+            onChange?()
+            return false
+        }
         do {
             try persist()
             if loadState == .missing {
                 loadState = .loaded
+            }
+            if allowsMigrationWrite {
+                migrationFailureMessage = nil
             }
             lastSaveError = nil
             onChange?()
@@ -1047,6 +1203,6 @@ public final class BulletJournalStore {
         dailyReflections = payload.dailyReflections
         monthlyReflections = payload.monthlyReflections
         migrationState = payload.migrationState
-        return commit(restoring: before)
+        return commit(restoring: before, allowsMigrationWrite: true)
     }
 }

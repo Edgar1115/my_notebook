@@ -52,7 +52,7 @@ final class FutureMonthSectionView: NSView {
         inputBar.placeholder = "在 \(month.title) 记录…"
         inputBar.submitButton.titleText = "添加到本月"
         inputBar.onCommit = { [weak self] raw in
-            guard let self else { return false }
+            guard let self, self.store.isWritable else { return false }
             guard let parsed = RapidLogParser.parse(raw, defaultKind: .task) else { return false }
             let eventID = parsed.kind == .task ? self.eventPicker.selectedEventID : nil
             return self.onAdd?(
@@ -77,11 +77,21 @@ final class FutureMonthSectionView: NSView {
         addSubview(inputBar)
         refreshCollections()
         rebuildRows()
+        applyWritableState()
+    }
+
+    func applyWritableState() {
+        let writable = store.isWritable
+        inputBar.isWritable = writable
+        collectionPicker.isWritable = writable
+        eventPicker.isWritable = writable
+        for row in rows { row.isWritable = writable }
     }
 
     func refreshCollections() {
         collectionPicker.refresh(collections: store.collections)
         refreshEvents()
+        applyWritableState()
         needsLayout = true
     }
 
@@ -116,6 +126,7 @@ final class FutureMonthSectionView: NSView {
                 extraDetail: JournalDetailText.make(for: entry, store: store),
                 showsCollectionAction: true
             )
+            row.isWritable = store.isWritable
             row.onComplete = { [weak self] id in self?.onComplete?(id) }
             row.onReopen = { [weak self] id in self?.onReopen?(id) }
             row.onCancel = { [weak self] id in self?.onCancel?(id) }
@@ -132,6 +143,7 @@ final class FutureMonthSectionView: NSView {
         }
         countLabel.stringValue = entries.isEmpty ? "" : "\(entries.count) 条"
         emptyLabel.isHidden = !entries.isEmpty
+        applyWritableState()
         needsLayout = true
     }
 
@@ -353,6 +365,7 @@ final class FutureLogView: NSView, JournalDocumentPage {
             section.onRequestLayout = { [weak self] in self?.onRequestLayout?() }
             addSubview(section)
             sections.append(section)
+            section.applyWritableState()
         }
     }
 
@@ -408,6 +421,11 @@ final class FutureLogView: NSView, JournalDocumentPage {
         collectionID: UUID?,
         eventID: UUID?
     ) -> Bool {
+        guard store.isWritable else {
+            setFeedback(store.writeProtection?.title ?? "数据写保护中，无法新增记录", isError: true)
+            onRequestLayout?()
+            return false
+        }
         let references = collectionID.map { [$0] } ?? []
         guard store.addEntry(
             kind: input.kind,
@@ -464,7 +482,7 @@ final class FutureLogView: NSView, JournalDocumentPage {
     }
 
     private func beginPalette(action: JournalInlinePalette.Action, entryID: UUID) {
-        guard let entry = store.entry(id: entryID) else { return }
+        guard store.isWritable, let entry = store.entry(id: entryID) else { return }
         if self.palette?.action == action && paletteAnchorEntryID == entryID {
             self.palette = nil
             paletteAnchorEntryID = nil
@@ -664,6 +682,11 @@ final class FutureLogView: NSView, JournalDocumentPage {
     func reloadFromStorePreservingState() {
         refreshCollectionsInSections()
         refreshSectionRows()
+        for section in sections { section.applyWritableState() }
+        if !store.isWritable {
+            palette = nil
+            paletteAnchorEntryID = nil
+        }
         needsLayout = true
     }
 

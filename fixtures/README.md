@@ -17,6 +17,23 @@ Both stacks must load or migrate the same files with the same observable result.
 - Unknown fields in a v1 journal are never silently discarded. A reader that
   does not understand a field must refuse writes and leave the original file
   untouched; a future breaking layout requires a new `version`.
+- Valid JSON strings in enum fields (`entries[].kind`, `entries[].state`,
+  `entries[].location.kind`) are also validated against the v1 vocabulary.
+  Unknown enum values enter compatibility write protection: writes are refused,
+  the original bytes stay unchanged and no corruption backup is created. This
+  is distinct from malformed JSON syntax, which uses the corruption-backup path,
+  and from an unsupported `version`, which is rejected without backup.
+- When a source file's backup fails during the first legacy migration (no
+  existing journal or migration state), the reader must not create an empty
+  `journal.json` and must block ordinary journal mutations until migration is
+  retried successfully. The failure state is retryable after an app restart.
+- Legacy weekly reviews imported into a month that already has user-authored
+  monthly reflection content must merge into the single monthly reflection:
+  keep the user's current review/goals as the leading content, append legacy
+  reviews/goals under the explicit markers `【旧版周复盘·迁移合并】` and
+  `【旧版周目标·迁移合并】`, and retain the original weekly JSON in
+  `legacyDetail.rawJSON`. Repeating the retry must not duplicate the markers or
+  historical text, and each month has at most one monthly reflection.
 
 ## Files
 
@@ -24,11 +41,14 @@ Both stacks must load or migrate the same files with the same observable result.
 | --- | --- | --- |
 | `journal/v1-full.json` | Canonical v1 journal | 7 entries (task/event/note, migrated pair, future scheduled task, collection-owned legacy task), 1 collection, daily and monthly reflections; UUIDs, timestamps, event assignment, migration links, collection references and legacy raw JSON survive load/save. |
 | `journal/v1-pending-migration.json` | Interrupted migration | Existing todo import is preserved; `migrationState.pendingSources` lists only `weekly-plans.json`; retry imports that file once without re-importing `todos.json`. |
-| `journal/v1-unknown-field.json` | Same version, unknown top-level field | Must be rejected for writes as unsupported schema; original bytes must not change. |
-| `journal/unsupported-v99.json` | Future schema version | Rejected as unsupported version; original bytes must not be changed and no backup replaces it. |
+| `journal/v1-unknown-field.json` | Same version, unknown top-level field | Field/compatibility write protection; original bytes must not change and no backup replaces it. |
+| `journal/v1-unknown-kind.json` | Same version, unknown entry kind (`futureTask`) | Enum compatibility write protection (not corruption recovery); original bytes and backups stay unchanged, ordinary mutations refused. |
+| `journal/v1-unknown-state.json` | Same version, unknown entry state (`paused`) | Enum compatibility write protection (not corruption recovery); original bytes and backups stay unchanged, ordinary mutations refused. |
+| `journal/v1-unknown-location.json` | Same version, unknown location kind (`weekly`) | Enum compatibility write protection (not corruption recovery); original bytes and backups stay unchanged, ordinary mutations refused. |
+| `journal/unsupported-v99.json` | Future schema version | Version incompatibility write protection; original bytes must not change and no backup replaces it. |
 | `journal/corrupt.json` | Unparseable JSON | Copied to a unique `journal.corrupt-<epoch>[-n].json` backup, then the store starts empty; existing backups are never deleted. |
 | `legacy/todos-v1.json` | Legacy `todos.json` v1 | 2 items (open + completed) migrated as dated tasks with original IDs and read-only legacy detail. |
-| `legacy/weekly-plans-v1.json` | Legacy `weekly-plans.json` v1 | 1 category, 1 recurring template, 2 weeks (1 reviewed with execution/manual/actual minutes, 1 exception-only). Migrates to 1 occurrence task, 1 archived template note, 1 archive note, 1 monthly reflection and 3 collections; raw timing/exception history is retained. |
+| `legacy/weekly-plans-v1.json` | Legacy `weekly-plans.json` v1 | 1 category, 1 recurring template, 2 weeks (1 reviewed with execution/manual/actual minutes, 1 exception-only). Migrates to 1 occurrence task, 1 archived template note, 1 archive note, 1 monthly reflection and 3 collections; raw timing/exception history is retained. If the target month already has a user monthly reflection, merge in place with the markers above and keep one monthly reflection. |
 
 ## Ownership
 

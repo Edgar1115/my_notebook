@@ -481,6 +481,8 @@ final class BulletJournalCoreTests: XCTestCase {
         let store = makeStore()
         store.load()
         XCTAssertEqual(store.loadState, .unsupportedVersion(99))
+        XCTAssertEqual(store.writeProtection?.kind, .unsupportedVersion)
+        XCTAssertFalse(store.isWritable)
         XCTAssertNil(store.addEntry(
             kind: .note,
             text: "不应写入",
@@ -495,16 +497,61 @@ final class BulletJournalCoreTests: XCTestCase {
         try unknown.write(to: fileURL, options: .atomic)
         let unknownStore = makeStore()
         unknownStore.load()
-        guard case .unsupportedSchema(let issue) = unknownStore.loadState else {
-            return XCTFail("Expected unsupportedSchema, got \(unknownStore.loadState)")
+        guard case .unknownField(let issue) = unknownStore.loadState else {
+            return XCTFail("Expected unknownField, got \(unknownStore.loadState)")
         }
         XCTAssertTrue(issue.contains("futureMetadata"))
+        XCTAssertEqual(unknownStore.writeProtection?.kind, .unknownField)
+        XCTAssertFalse(unknownStore.isWritable)
         XCTAssertNil(unknownStore.addEntry(
             kind: .note,
             text: "不应写入",
             location: .daily(LocalDate(date: clock, calendar: calendar))
         ))
         XCTAssertEqual(try Data(contentsOf: fileURL), unknown)
+        let unknownExtras = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.contains("backup") || $0.contains("corrupt") }
+        XCTAssertTrue(unknownExtras.isEmpty)
+    }
+
+    func testUnknownEnumValuesUseCompatibilityWriteProtection() throws {
+        let cases: [(path: String, expectedIssue: String)] = [
+            ("journal/v1-unknown-kind.json", "kind = futureTask"),
+            ("journal/v1-unknown-state.json", "state = paused"),
+            ("journal/v1-unknown-location.json", "location.kind = weekly")
+        ]
+        let day = LocalDate(year: 2026, month: 12, day: 23)
+        let month = JournalMonth(year: 2026, month: 12)
+        for (path, expectedIssue) in cases {
+            let fixture = try fixtureData(path)
+            try fixture.write(to: fileURL, options: .atomic)
+            let store = makeStore()
+            store.load()
+            guard case .unknownEnumValue(let issue) = store.loadState else {
+                XCTFail("Expected unknownEnumValue for \(path), got \(store.loadState)")
+                continue
+            }
+            XCTAssertTrue(issue.contains(expectedIssue), "\(path): \(issue)")
+            XCTAssertEqual(store.writeProtection?.kind, .unknownEnumValue, path)
+            XCTAssertEqual(store.writeProtection?.canRetryMigration, false, path)
+            XCTAssertFalse(store.isWritable, path)
+            XCTAssertFalse(store.initializeEmptyJournalIfNeeded(), path)
+
+            XCTAssertNil(store.addEntry(kind: .note, text: "不应写入", location: .daily(day)), path)
+            XCTAssertNil(store.addCollection(name: "不应创建"), path)
+            if case .failed = store.saveDailyReflection(date: day, text: "不应保存") {
+            } else {
+                XCTFail("Expected daily reflection save to fail under protection: \(path)")
+            }
+            if case .failed = store.saveMonthlyReflection(month: month, review: "不应保存", nextFocus: "") {
+            } else {
+                XCTFail("Expected monthly reflection save to fail under protection: \(path)")
+            }
+            XCTAssertEqual(try Data(contentsOf: fileURL), fixture, "\(path) must stay byte-identical")
+            let extras = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+                .filter { $0.contains("backup") || $0.contains("corrupt") }
+            XCTAssertTrue(extras.isEmpty, "\(path) must not enter corrupt-file backup recovery")
+        }
     }
 
     func testCorruptJournalBacksUpWithoutDeletingOlderBackup() throws {
@@ -542,28 +589,240 @@ final class BulletJournalCoreTests: XCTestCase {
         try todosData.write(to: todosURL)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
         let permissionsEnforced = !FileManager.default.isWritableFile(atPath: directory.path)
-        let report: JournalMigrationReport
-        do {
-            let store = makeStore()
-            report = JournalMigration.migrateIfNeeded(
-                dataDirectory: directory,
-                store: store,
-                calendar: calendar
-            ) { [unowned self] in self.clock }
-        }
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         guard permissionsEnforced else {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             throw XCTSkip("Directory permissions are not enforced for the current test user")
         }
+        let store = makeStore()
+        let report = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
         XCTAssertNotNil(report.error)
         XCTAssertFalse(report.performed)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
-
-        let store = makeStore()
-        store.load()
         XCTAssertEqual(store.loadState, .missing)
+        XCTAssertEqual(store.writeProtection?.kind, .legacyMigrationFailed)
+        XCTAssertEqual(store.writeProtection?.canRetryMigration, true)
+        XCTAssertFalse(store.isWritable)
+
+        let day = LocalDate(year: 2026, month: 12, day: 23)
+        let month = JournalMonth(year: 2026, month: 12)
+        XCTAssertNil(store.addEntry(kind: .task, text: "迁移失败后不应写入", location: .daily(day)))
+        XCTAssertNil(store.addCollection(name: "不应创建"))
+        if case .failed = store.saveDailyReflection(date: day, text: "不应保存") {
+        } else {
+            XCTFail("Expected blocked daily reflection save after migration failure")
+        }
+        if case .failed = store.saveMonthlyReflection(month: month, review: "不应保存", nextFocus: "") {
+        } else {
+            XCTFail("Expected blocked monthly reflection save after migration failure")
+        }
+        XCTAssertFalse(store.initializeEmptyJournalIfNeeded())
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
         XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+        XCTAssertEqual(store.loadState, .missing)
+
+        // Relaunch while migration still fails: protection must remain active
+        // and ordinary edits must still not create an implicit journal.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        let relaunched = makeStore()
+        relaunched.load()
+        let failedAgain = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: relaunched,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(10) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        XCTAssertNotNil(failedAgain.error)
+        XCTAssertFalse(failedAgain.performed)
+        XCTAssertEqual(relaunched.writeProtection?.kind, .legacyMigrationFailed)
+        XCTAssertFalse(relaunched.isWritable)
+        XCTAssertNil(relaunched.addEntry(kind: .note, text: "重启后仍不应写入", location: .daily(day)))
+        XCTAssertFalse(relaunched.initializeEmptyJournalIfNeeded())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+
+        // Explicit retry (the protection banner action) succeeds and unlocks writes.
+        let retry = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: relaunched,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(20) }
+        XCTAssertNil(retry.error)
+        XCTAssertTrue(retry.performed)
+        XCTAssertEqual(retry.importedTodos, 2)
+        XCTAssertTrue(relaunched.isWritable)
+        XCTAssertNil(relaunched.writeProtection)
+        XCTAssertEqual(relaunched.loadState, .loaded)
+        XCTAssertEqual(relaunched.entries.count, 2)
+        XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+
+        let restarted = makeStore()
+        restarted.load()
+        XCTAssertEqual(restarted.loadState, .loaded)
+        XCTAssertTrue(restarted.isWritable)
+        XCTAssertEqual(restarted.entries.count, 2)
+        XCTAssertNotNil(relaunched.addEntry(kind: .note, text: "迁移完成后可写入", location: .daily(day)))
+        XCTAssertEqual(try Data(contentsOf: todosURL), todosData)
+    }
+
+    func testPartialMigrationMergesUserMonthlyReflectionAndRepeatedRetryIsIdempotent() throws {
+        let todosData = try fixtureData("legacy/todos-v1.json")
+        let todosURL = directory.appendingPathComponent("todos.json")
+        try todosData.write(to: todosURL)
+        let weeklyURL = directory.appendingPathComponent("weekly-plans.json")
+        let badWeekly = try fixtureData("journal/corrupt.json")
+        try badWeekly.write(to: weeklyURL)
+
+        let initialStore = makeStore()
+        let first = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: initialStore,
+            calendar: calendar
+        ) { [unowned self] in self.clock }
+        XCTAssertNil(first.error)
+        XCTAssertTrue(first.performed)
+        XCTAssertEqual(first.importedTodos, 2)
+        XCTAssertEqual(first.pendingSources, ["weekly-plans.json"])
+
+        let month = JournalMonth(year: 2026, month: 12)
+        XCTAssertEqual(
+            initialStore.saveMonthlyReflection(
+                month: month,
+                review: "我自己的月度反思",
+                nextFocus: "我的下月重点"
+            ),
+            .saved
+        )
+
+        // Fix the legacy weekly file and simulate a relaunch before retrying.
+        let weeklyData = try fixtureData("legacy/weekly-plans-v1.json")
+        try weeklyData.write(to: weeklyURL, options: .atomic)
+        let store = makeStore()
+        store.load()
+        XCTAssertEqual(store.loadState, .loaded)
+        XCTAssertEqual(store.migrationState?.pendingSources?.map(\.fileName), ["weekly-plans.json"])
+
+        let retry = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(60) }
+        XCTAssertNil(retry.error)
+        XCTAssertTrue(retry.performed)
+        XCTAssertEqual(retry.importedTodos, 0)
+        XCTAssertEqual(retry.importedOccurrences, 1)
+        XCTAssertEqual(retry.importedTemplates, 1)
+        XCTAssertEqual(retry.importedReviews, 1)
+        XCTAssertEqual(retry.pendingSources, [])
+        XCTAssertEqual(store.migrationState?.sources.map(\.fileName), ["todos.json", "weekly-plans.json"])
+        XCTAssertNil(store.migrationState?.pendingSources)
+
+        XCTAssertEqual(store.monthlyReflections.filter { $0.month == month }.count, 1)
+        let merged = try XCTUnwrap(store.monthlyReflection(for: month))
+        XCTAssertTrue(merged.review.hasPrefix("我自己的月度反思"))
+        XCTAssertTrue(merged.review.contains("【旧版周复盘·迁移合并】"))
+        XCTAssertTrue(merged.review.contains("2026-12-21 周复盘：\n本周不错"))
+        XCTAssertTrue(merged.nextFocus.hasPrefix("我的下月重点"))
+        XCTAssertTrue(merged.nextFocus.contains("【旧版周目标·迁移合并】"))
+        XCTAssertTrue(merged.nextFocus.contains("2026-12-21 下周目标：\n继续阅读"))
+        XCTAssertEqual(merged.legacyDetail?.source, "旧版周复盘")
+        XCTAssertTrue(merged.legacyDetail?.summary.contains("已保留用户当前月度反思") == true)
+        XCTAssertTrue(merged.legacyDetail?.rawJSON?.contains("weekAudit") == true)
+        XCTAssertTrue(merged.legacyDetail?.rawJSON?.contains("timerAudit") == true)
+        XCTAssertEqual(merged.review.components(separatedBy: "【旧版周复盘·迁移合并】").count - 1, 1)
+        XCTAssertEqual(merged.review.components(separatedBy: "本周不错").count - 1, 1)
+        XCTAssertEqual(merged.nextFocus.components(separatedBy: "【旧版周目标·迁移合并】").count - 1, 1)
+        XCTAssertEqual(merged.nextFocus.components(separatedBy: "继续阅读").count - 1, 1)
+        XCTAssertEqual(try Data(contentsOf: weeklyURL), weeklyData)
+
+        // Re-running after success is a no-op and keeps exactly one reflection.
+        let repeatNoop = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: store,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(120) }
+        XCTAssertFalse(repeatNoop.performed)
+        XCTAssertEqual(store.monthlyReflections.count, 1)
+        XCTAssertEqual(store.monthlyReflection(for: month)?.review, merged.review)
+        XCTAssertEqual(store.monthlyReflection(for: month)?.nextFocus, merged.nextFocus)
+
+        // Force the same weekly source to be attempted again against the
+        // already-merged reflection to verify merge markers/content stay single.
+        let journalData = try Data(contentsOf: fileURL)
+        let root = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: journalData) as? [String: Any]
+        )
+        var rewrittenRoot = root
+        if var reflections = rewrittenRoot["monthlyReflections"] as? [[String: Any]],
+           let index = reflections.firstIndex(where: {
+               guard let iso = $0["month"] as? [String: Any],
+                     let year = iso["year"] as? Int,
+                     let monthNumber = iso["month"] as? Int else { return false }
+               return year == month.year && monthNumber == month.month
+           }) {
+            reflections[index].removeValue(forKey: "legacyDetail")
+            rewrittenRoot["monthlyReflections"] = reflections
+        }
+        if var state = rewrittenRoot["migrationState"] as? [String: Any] {
+            if var sources = state["sources"] as? [[String: Any]] {
+                sources.removeAll { ($0["fileName"] as? String) == "weekly-plans.json" }
+                state["sources"] = sources
+            }
+            state["pendingSources"] = [[
+                "fileName": "weekly-plans.json",
+                "lastError": "格式错误",
+                "lastAttemptAt": "2026-12-23T12:00:00.000Z"
+            ]]
+            rewrittenRoot["migrationState"] = state
+        }
+        // Remove weekly-imported records so the retry only re-merges the
+        // reflection against the existing user reflection, matching a retry
+        // of a source whose non-reflection state was not persisted.
+        if let entries = rewrittenRoot["entries"] as? [[String: Any]] {
+            rewrittenRoot["entries"] = entries.filter { entry in
+                guard let detail = entry["legacyDetail"] as? [String: Any],
+                      let source = detail["source"] as? String else { return true }
+                return source != "旧版周计划" && source != "旧版周期模板"
+            }
+        }
+        if let collections = rewrittenRoot["collections"] as? [[String: Any]] {
+            rewrittenRoot["collections"] = collections.filter { collection in
+                let name = collection["name"] as? String ?? ""
+                return !name.hasPrefix("旧版周期模板") && !name.hasPrefix("旧版周计划归档")
+                    && name != "阅读"
+            }
+        }
+        let rewritten = try JSONSerialization.data(
+            withJSONObject: rewrittenRoot,
+            options: [.prettyPrinted, .sortedKeys]
+        )
+        try rewritten.write(to: fileURL, options: .atomic)
+
+        let retryStore = makeStore()
+        retryStore.load()
+        XCTAssertEqual(retryStore.loadState, .loaded)
+        XCTAssertEqual(retryStore.monthlyReflections.count, 1)
+        let forcedRetry = JournalMigration.migrateIfNeeded(
+            dataDirectory: directory,
+            store: retryStore,
+            calendar: calendar
+        ) { [unowned self] in self.clock.addingTimeInterval(180) }
+        XCTAssertNil(forcedRetry.error)
+        XCTAssertTrue(forcedRetry.performed)
+        XCTAssertEqual(forcedRetry.pendingSources, [])
+        XCTAssertEqual(retryStore.monthlyReflections.count, 1)
+        let afterForcedRetry = try XCTUnwrap(retryStore.monthlyReflection(for: month))
+        XCTAssertEqual(afterForcedRetry.review, merged.review)
+        XCTAssertEqual(afterForcedRetry.nextFocus, merged.nextFocus)
+        XCTAssertEqual(afterForcedRetry.review.components(separatedBy: "【旧版周复盘·迁移合并】").count - 1, 1)
+        XCTAssertEqual(afterForcedRetry.review.components(separatedBy: "本周不错").count - 1, 1)
+        XCTAssertEqual(afterForcedRetry.nextFocus.components(separatedBy: "【旧版周目标·迁移合并】").count - 1, 1)
+        XCTAssertEqual(afterForcedRetry.nextFocus.components(separatedBy: "继续阅读").count - 1, 1)
     }
 
     func testPartialLegacyMigrationRetriesOnlyFailedFileWithoutDuplicates() throws {

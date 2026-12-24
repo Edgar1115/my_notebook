@@ -123,6 +123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rootView.onSetFontScale = { [weak self] scale in
             self?.applyFontScale(scale)
         }
+        rootView.onRetryDataProtection = { [weak self] in
+            self?.retryDataProtection()
+        }
         panel.delegate = self
         windowStateReady = true
         rootView.reloadAll()
@@ -273,13 +276,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func retryDataProtection() {
+        guard let store else { return }
+        guard store.writeProtection != nil else {
+            rootView?.reloadAll()
+            return
+        }
+        let wasMigrationRetry = store.writeProtection?.canRetryMigration == true
+        if !wasMigrationRetry {
+            store.load()
+            if store.loadState == .missing,
+               !JournalMigration.hasLegacyFiles(in: dataDirectory) {
+                _ = store.initializeEmptyJournalIfNeeded()
+            }
+            if let issue = store.lastLoadIssue {
+                fputs("Desk Todo: \(issue)\n", stderr)
+            }
+        }
+        let report = JournalMigration.migrateIfNeeded(
+            dataDirectory: dataDirectory,
+            store: store,
+            calendar: store.calendar
+        )
+        if report.performed || report.error != nil {
+            migrationReport = report
+        }
+        if let error = report.error {
+            fputs("Desk Todo: \(error)\n", stderr)
+        }
+        rootView?.reloadAll()
+        rootView?.needsLayout = true
+        rootView?.layoutSubtreeIfNeeded()
+    }
+
     private func presentMigrationNoticeIfNeeded() {
         guard let report = migrationReport else { return }
         if let error = report.error {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "旧版数据迁移未完成"
-            alert.informativeText = "\(error)\n\n旧版文件已原样保留；解决后重新启动可再次尝试迁移。"
+            alert.informativeText = "\(error)\n\n旧版文件已原样保留；窗口顶部会持续显示写保护提示，修复问题后可点击「重新尝试迁移」，重新启动也会再次尝试。"
             alert.addButton(withTitle: "知道了")
             _ = alert.runModal()
             return
@@ -746,6 +782,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 print(summary)
             }
+        }
+        if let protection = store.writeProtection {
+            print("  保护    \(protection.title)：\(protection.message)")
         }
         print("  日志    \(AppPaths.displayPath(dataDirectory.appendingPathComponent("journal.json")))")
         print("  窗口    普通 macOS 应用窗口，显示在 Dock 与 ⌘Tab；右上角图钉可切换「始终置顶」")
