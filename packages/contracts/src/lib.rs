@@ -481,17 +481,22 @@ pub struct SetTaskEventRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SaveDailyReflectionRequest {
     pub expected_revision: u64,
+    pub base_revision: u64,
     pub date: String,
     pub text: String,
+    pub original_text: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveMonthlyReflectionRequest {
     pub expected_revision: u64,
+    pub base_revision: u64,
     pub month: JournalMonth,
     pub review: String,
     pub next_focus: String,
+    pub original_review: String,
+    pub original_next_focus: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1003,14 +1008,19 @@ pub fn generate_typescript_contract() -> String {
         "}",
         "export interface SaveDailyReflectionRequest {",
         "  expectedRevision: number;",
+        "  baseRevision: number;",
         "  date: string;",
         "  text: string;",
+        "  originalText: string;",
         "}",
         "export interface SaveMonthlyReflectionRequest {",
         "  expectedRevision: number;",
+        "  baseRevision: number;",
         "  month: JournalMonth;",
         "  review: string;",
         "  nextFocus: string;",
+        "  originalReview: string;",
+        "  originalNextFocus: string;",
         "}",
         "export type ReflectionSaveStatus = \"saved\" | \"unchanged\";",
         "export interface ReflectionSaveView {",
@@ -1838,24 +1848,43 @@ mod tests {
 
         let daily_reflection = serde_json::to_value(SaveDailyReflectionRequest {
             expected_revision: 5,
+            base_revision: 4,
             date: "2026-12-23".into(),
             text: "日反思".into(),
+            original_text: "旧日反思".into(),
         })
         .unwrap();
         assert_eq!(
             object_keys(&daily_reflection),
-            strings(&["date", "expectedRevision", "text"])
+            strings(&[
+                "baseRevision",
+                "date",
+                "expectedRevision",
+                "originalText",
+                "text"
+            ])
         );
         let monthly_reflection = serde_json::to_value(SaveMonthlyReflectionRequest {
             expected_revision: 6,
+            base_revision: 5,
             month: JournalMonth::new(2026, 12),
             review: "本月回顾".into(),
             next_focus: "下月重点".into(),
+            original_review: "原回顾".into(),
+            original_next_focus: "原重点".into(),
         })
         .unwrap();
         assert_eq!(
             object_keys(&monthly_reflection),
-            strings(&["expectedRevision", "month", "nextFocus", "review"])
+            strings(&[
+                "baseRevision",
+                "expectedRevision",
+                "month",
+                "nextFocus",
+                "originalNextFocus",
+                "originalReview",
+                "review"
+            ])
         );
         assert_eq!(
             serde_json::to_value(ReflectionSaveStatus::Saved).unwrap(),

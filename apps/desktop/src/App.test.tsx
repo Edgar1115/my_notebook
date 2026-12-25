@@ -2063,6 +2063,12 @@ describe("stage 2.2 review follow-up", () => {
           location: { kind: "future", month: futureMonth },
           migratedFromId: "history-open",
         }),
+        makeEntry({
+          id: "scheduled-plain",
+          text: "普通计划任务",
+          state: "scheduled",
+          location: { kind: "future", month: futureMonth },
+        }),
       ],
     };
     const bridge = makeBridge(snapshot);
@@ -2072,7 +2078,7 @@ describe("stage 2.2 review follow-up", () => {
 
     for (const id of ["history-open", "history-scheduled"]) {
       const row = screen.getByTestId(`entry-${id}`);
-      for (const label of ["完成", "取消", "迁移", "计划", "移到"]) {
+      for (const label of ["完成", "取消", "迁移", "计划", "移到", "合集", "归属事件"]) {
         expect(within(row).queryByRole("button", { name: label })).toBeNull();
       }
       expect(within(row).getByRole("button", { name: "删除" })).toBeTruthy();
@@ -2081,6 +2087,14 @@ describe("stage 2.2 review follow-up", () => {
     expect(within(target).getByRole("button", { name: "完成" })).toBeTruthy();
     expect(within(target).getByRole("button", { name: "移到" })).toBeTruthy();
     expect(within(target).getByRole("button", { name: "迁移" })).toBeTruthy();
+    expect(within(target).getByRole("button", { name: "合集" })).toBeTruthy();
+    expect(within(target).getByRole("button", { name: "归属事件" })).toBeTruthy();
+    // A Scheduled task without migration links is an ordinary planned task.
+    const scheduledPlain = screen.getByTestId("entry-scheduled-plain");
+    expect(within(scheduledPlain).getByRole("button", { name: "合集" })).toBeTruthy();
+    expect(
+      within(scheduledPlain).getByRole("button", { name: "归属事件" }),
+    ).toBeTruthy();
   });
 
   it("offers retry migration for a writable journal with pending sources and hides it in readonly", async () => {
@@ -3431,8 +3445,10 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     fireEvent.click(screen.getByRole("button", { name: "保存反思" }));
     await waitFor(() => expect(bridge.saveDailyReflection).toHaveBeenCalledWith({
       expectedRevision: 7,
+      baseRevision: 7,
       date: "2026-12-23",
       text: "今天很专注",
+      originalText: "",
     }));
     expect(await screen.findByText("已保存")).toBeTruthy();
 
@@ -3478,8 +3494,10 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     await waitFor(() =>
       expect(bridge.saveDailyReflection).toHaveBeenLastCalledWith({
         expectedRevision: 8,
+        baseRevision: 8,
         date: "2026-12-23",
         text: "新的反思草稿",
+        originalText: "今天很专注",
       }),
     );
     await waitFor(() => expect(screen.getByText("已保存")).toBeTruthy());
@@ -3582,9 +3600,12 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     await waitFor(() =>
       expect(bridge.saveMonthlyReflection).toHaveBeenLastCalledWith({
         expectedRevision: 7,
+        baseRevision: 7,
         month: { year: 2026, month: 12 },
         review: "12月回顾草稿",
         nextFocus: "1月重点草稿",
+        originalReview: "已有回顾",
+        originalNextFocus: "",
       }),
     );
     expect(await screen.findByText("已保存")).toBeTruthy();
@@ -3914,5 +3935,588 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     await waitFor(() =>
       expect(screen.queryByTestId("inline-palette-task-open")).toBeNull(),
     );
+  });
+});
+
+describe("stage 2.4 review fixes: reflection baselines, conflicts and draft retention", () => {
+  const dec = (review: string, nextFocus: string) => ({
+    month: { year: 2026, month: 12 },
+    review,
+    nextFocus,
+    updatedAt: "2026-12-23T02:00:00.000Z",
+  });
+  const jan = (review: string, nextFocus: string) => ({
+    month: { year: 2027, month: 1 },
+    review,
+    nextFocus,
+    updatedAt: "2026-12-23T02:00:00.000Z",
+  });
+
+  it("starts monthly drafts from both saved fields, preserves untouched fields, supports explicit clearing, cross-month edits and restart", async () => {
+    let latest: JournalSnapshot = {
+      ...baseSnapshot,
+      monthlyReflections: [
+        dec("十二月回顾", "十二月重点"),
+        jan("一月回顾", "一月重点"),
+      ],
+    };
+    const bridge = makeBridge(latest);
+    bridge.loadSnapshot.mockImplementation(async () => latest);
+    bridge.saveMonthlyReflection.mockImplementation(async (request) => {
+      const existing = latest.monthlyReflections.find(
+        (reflection) =>
+          reflection.month.year === request.month.year &&
+          reflection.month.month === request.month.month,
+      );
+      const nextReflection = {
+        month: request.month,
+        review: request.review,
+        nextFocus: request.nextFocus,
+        updatedAt: "2026-12-23T03:00:00.000Z",
+        ...(existing?.legacyDetail ? { legacyDetail: existing.legacyDetail } : {}),
+      };
+      latest = {
+        ...latest,
+        revision: latest.revision + 1,
+        monthlyReflections: existing
+          ? latest.monthlyReflections.map((reflection) =>
+              reflection.month.year === request.month.year &&
+              reflection.month.month === request.month.month
+                ? nextReflection
+                : reflection,
+            )
+          : [...latest.monthlyReflections, nextReflection],
+      };
+      return { snapshot: latest, outcome: "saved" };
+    });
+    await renderApp(bridge);
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await screen.findByText("2026年12月 · 月日志");
+
+    const review = screen.getByLabelText("本月回顾") as HTMLTextAreaElement;
+    const focus = screen.getByLabelText("下月重点") as HTMLTextAreaElement;
+    expect(review.value).toBe("十二月回顾");
+    expect(focus.value).toBe("十二月重点");
+
+    // Edit only review: the untouched next-focus field must be submitted too.
+    fireEvent.change(review, { target: { value: "十二月新回顾" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存月度反思" }));
+    await waitFor(() =>
+      expect(bridge.saveMonthlyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 7,
+        baseRevision: 7,
+        month: { year: 2026, month: 12 },
+        review: "十二月新回顾",
+        nextFocus: "十二月重点",
+        originalReview: "十二月回顾",
+        originalNextFocus: "十二月重点",
+      }),
+    );
+    expect(await screen.findByText("已保存")).toBeTruthy();
+    expect(review.value).toBe("十二月新回顾");
+    expect(focus.value).toBe("十二月重点");
+
+    // Cross-month: January starts from January's own saved fields.
+    fireEvent.click(screen.getByRole("button", { name: "下个月 ›" }));
+    await screen.findByText("2027年1月 · 月日志");
+    let janReview = screen.getByLabelText("本月回顾") as HTMLTextAreaElement;
+    let janFocus = screen.getByLabelText("下月重点") as HTMLTextAreaElement;
+    expect(janReview.value).toBe("一月回顾");
+    expect(janFocus.value).toBe("一月重点");
+    fireEvent.change(janFocus, { target: { value: "一月新重点" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存月度反思" }));
+    await waitFor(() =>
+      expect(bridge.saveMonthlyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 8,
+        baseRevision: 8,
+        month: { year: 2027, month: 1 },
+        review: "一月回顾",
+        nextFocus: "一月新重点",
+        originalReview: "一月回顾",
+        originalNextFocus: "一月重点",
+      }),
+    );
+    expect(await screen.findByText("已保存")).toBeTruthy();
+
+    // Back to December: clearing only next-focus keeps review untouched.
+    fireEvent.click(screen.getByRole("button", { name: "‹ 上个月" }));
+    await screen.findByText("2026年12月 · 月日志");
+    const decReview = screen.getByLabelText("本月回顾") as HTMLTextAreaElement;
+    const decFocus = screen.getByLabelText("下月重点") as HTMLTextAreaElement;
+    expect(decReview.value).toBe("十二月新回顾");
+    expect(decFocus.value).toBe("十二月重点");
+    fireEvent.change(decFocus, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存月度反思" }));
+    await waitFor(() =>
+      expect(bridge.saveMonthlyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 9,
+        baseRevision: 9,
+        month: { year: 2026, month: 12 },
+        review: "十二月新回顾",
+        nextFocus: "",
+        originalReview: "十二月新回顾",
+        originalNextFocus: "十二月重点",
+      }),
+    );
+    expect(await screen.findByText("已保存")).toBeTruthy();
+    expect(decReview.value).toBe("十二月新回顾");
+    expect(decFocus.value).toBe("");
+
+    // Restart: a fresh app instance reads saved fields in both months.
+    cleanup();
+    const restarted = makeBridge(latest);
+    restarted.loadSnapshot.mockResolvedValue(latest);
+    await renderApp(restarted);
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await screen.findByText("2026年12月 · 月日志");
+    expect((screen.getByLabelText("本月回顾") as HTMLTextAreaElement).value).toBe(
+      "十二月新回顾",
+    );
+    expect((screen.getByLabelText("下月重点") as HTMLTextAreaElement).value).toBe(
+      "",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "下个月 ›" }));
+    await screen.findByText("2027年1月 · 月日志");
+    expect((screen.getByLabelText("本月回顾") as HTMLTextAreaElement).value).toBe(
+      "一月回顾",
+    );
+    expect((screen.getByLabelText("下月重点") as HTMLTextAreaElement).value).toBe(
+      "一月新重点",
+    );
+  });
+
+  it("shows monthly field conflicts, keeps the draft, reloads the latest baseline and retries", async () => {
+    let latest: JournalSnapshot = {
+      ...baseSnapshot,
+      monthlyReflections: [dec("原回顾", "原重点")],
+    };
+    const bridge = makeBridge(latest);
+    bridge.loadSnapshot.mockImplementation(async () => latest);
+    bridge.reloadJournal.mockImplementation(async () => latest);
+    bridge.saveMonthlyReflection.mockRejectedValueOnce(
+      new Error(
+        "编辑冲突：月度反思的本月回顾已被其他修改，草稿已保留，请重新载入后重试",
+      ),
+    );
+    await renderApp(bridge);
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await screen.findByText("2026年12月 · 月日志");
+    const region = screen.getByRole("region", { name: "月度反思" });
+    fireEvent.change(within(region).getByLabelText("本月回顾"), {
+      target: { value: "我的草稿" },
+    });
+
+    // External change to the same field while the draft is open.
+    latest = {
+      ...latest,
+      revision: 8,
+      monthlyReflections: [dec("外部回顾", "原重点")],
+    };
+    fireEvent.click(within(region).getByRole("button", { name: "保存月度反思" }));
+    const conflictAlert = await within(region).findByRole("alert");
+    expect(conflictAlert.textContent).toContain("编辑冲突");
+    expect(conflictAlert.textContent).toContain("草稿已保留");
+    expect(
+      (within(region).getByLabelText("本月回顾") as HTMLTextAreaElement).value,
+    ).toBe("我的草稿");
+    expect(
+      (within(region).getByLabelText("下月重点") as HTMLTextAreaElement).value,
+    ).toBe("原重点");
+    expect(bridge.saveMonthlyReflection).toHaveBeenLastCalledWith({
+      expectedRevision: 7,
+      baseRevision: 7,
+      month: { year: 2026, month: 12 },
+      review: "我的草稿",
+      nextFocus: "原重点",
+      originalReview: "原回顾",
+      originalNextFocus: "原重点",
+    });
+
+    // Reload updates the baseline while keeping the user's draft.
+    fireEvent.click(within(region).getByRole("button", { name: "重新载入" }));
+    expect(
+      await within(region).findByText(
+        "已重新载入最新内容，草稿已保留，可重试保存",
+      ),
+    ).toBeTruthy();
+    expect(
+      (within(region).getByLabelText("本月回顾") as HTMLTextAreaElement).value,
+    ).toBe("我的草稿");
+    expect(within(region).queryByRole("alert")).toBeNull();
+
+    bridge.saveMonthlyReflection.mockImplementationOnce(async (request) => {
+      latest = {
+        ...latest,
+        revision: latest.revision + 1,
+        monthlyReflections: [
+          dec(request.review, request.nextFocus),
+        ],
+      };
+      return { snapshot: latest, outcome: "saved" };
+    });
+    fireEvent.click(
+      within(region).getByRole("button", { name: "保存月度反思" }),
+    );
+    await waitFor(() =>
+      expect(bridge.saveMonthlyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 8,
+        baseRevision: 8,
+        month: { year: 2026, month: 12 },
+        review: "我的草稿",
+        nextFocus: "原重点",
+        originalReview: "外部回顾",
+        originalNextFocus: "原重点",
+      }),
+    );
+    expect(await within(region).findByText("已保存")).toBeTruthy();
+    expect(
+      (within(region).getByLabelText("本月回顾") as HTMLTextAreaElement).value,
+    ).toBe("我的草稿");
+  });
+
+  it("shows daily conflicts, keeps the draft, reloads and retries", async () => {
+    let latest: JournalSnapshot = {
+      ...baseSnapshot,
+      dailyReflections: [
+        {
+          date: "2026-12-23",
+          text: "原日反思",
+          updatedAt: "2026-12-23T02:00:00.000Z",
+        },
+      ],
+    };
+    const bridge = makeBridge(latest);
+    bridge.loadSnapshot.mockImplementation(async () => latest);
+    bridge.reloadJournal.mockImplementation(async () => latest);
+    bridge.saveDailyReflection.mockRejectedValueOnce(
+      new Error("编辑冲突：日反思内容已被其他修改，草稿已保留，请重新载入后重试"),
+    );
+    await renderApp(bridge);
+    const region = screen.getByRole("region", { name: "日反思" });
+    const textarea = within(region).getByLabelText(
+      "日反思正文",
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("原日反思");
+    fireEvent.change(textarea, { target: { value: "我的日反思草稿" } });
+    latest = {
+      ...latest,
+      revision: 8,
+      dailyReflections: [
+        {
+          date: "2026-12-23",
+          text: "外部日反思",
+          updatedAt: "2026-12-23T03:00:00.000Z",
+        },
+      ],
+    };
+    fireEvent.click(within(region).getByRole("button", { name: "保存反思" }));
+    const alert = await within(region).findByRole("alert");
+    expect(alert.textContent).toContain("编辑冲突");
+    expect(textarea.value).toBe("我的日反思草稿");
+    fireEvent.click(within(region).getByRole("button", { name: "重新载入" }));
+    expect(
+      await within(region).findByText(
+        "已重新载入最新内容，草稿已保留，可重试保存",
+      ),
+    ).toBeTruthy();
+    bridge.saveDailyReflection.mockImplementationOnce(async (request) => {
+      latest = {
+        ...latest,
+        revision: latest.revision + 1,
+        dailyReflections: [
+          {
+            date: request.date,
+            text: request.text,
+            updatedAt: "2026-12-23T04:00:00.000Z",
+          },
+        ],
+      };
+      return { snapshot: latest, outcome: "saved" };
+    });
+    fireEvent.click(within(region).getByRole("button", { name: "保存反思" }));
+    await waitFor(() =>
+      expect(bridge.saveDailyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 8,
+        baseRevision: 8,
+        date: "2026-12-23",
+        text: "我的日反思草稿",
+        originalText: "外部日反思",
+      }),
+    );
+    expect(await within(region).findByText("已保存")).toBeTruthy();
+    expect(textarea.value).toBe("我的日反思草稿");
+  });
+
+  it("keeps edits made while reflection saves are in flight and clears only the submitted draft", async () => {
+    let latest: JournalSnapshot = {
+      ...baseSnapshot,
+      monthlyReflections: [dec("原回顾", "原重点")],
+    };
+    const bridge = makeBridge(latest);
+    bridge.loadSnapshot.mockImplementation(async () => latest);
+
+    let resolveDaily!: (view: ReflectionSaveView) => void;
+    bridge.saveDailyReflection.mockImplementationOnce(
+      () =>
+        new Promise<ReflectionSaveView>((resolve) => {
+          resolveDaily = resolve;
+        }),
+    );
+    let resolveMonthly!: (view: ReflectionSaveView) => void;
+    bridge.saveMonthlyReflection.mockImplementationOnce(
+      () =>
+        new Promise<ReflectionSaveView>((resolve) => {
+          resolveMonthly = resolve;
+        }),
+    );
+    await renderApp(bridge);
+    const daily = screen.getByLabelText("日反思正文") as HTMLTextAreaElement;
+    fireEvent.change(daily, { target: { value: "日反思第一次提交" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存反思" }));
+    await waitFor(() => expect(bridge.saveDailyReflection).toHaveBeenCalledTimes(1));
+    fireEvent.change(daily, { target: { value: "请求期间追加的日反思" } });
+    latest = {
+      ...latest,
+      revision: 8,
+      dailyReflections: [
+        {
+          date: "2026-12-23",
+          text: "日反思第一次提交",
+          updatedAt: "2026-12-23T05:00:00.000Z",
+        },
+      ],
+    };
+    await act(async () => {
+      resolveDaily({ snapshot: latest, outcome: "saved" });
+    });
+    expect(await screen.findByText("已保存")).toBeTruthy();
+    expect(daily.value).toBe("请求期间追加的日反思");
+
+    // The retained draft was rebased on the saved snapshot, so the next save
+    // submits the newer text without a false conflict.
+    let resolveSecondDaily!: (view: ReflectionSaveView) => void;
+    bridge.saveDailyReflection.mockImplementationOnce(
+      () =>
+        new Promise<ReflectionSaveView>((resolve) => {
+          resolveSecondDaily = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存反思" }));
+    await waitFor(() =>
+      expect(bridge.saveDailyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 8,
+        baseRevision: 8,
+        date: "2026-12-23",
+        text: "请求期间追加的日反思",
+        originalText: "日反思第一次提交",
+      }),
+    );
+    latest = {
+      ...latest,
+      revision: 9,
+      dailyReflections: [
+        {
+          date: "2026-12-23",
+          text: "请求期间追加的日反思",
+          updatedAt: "2026-12-23T06:00:00.000Z",
+        },
+      ],
+    };
+    await act(async () => {
+      resolveSecondDaily({ snapshot: latest, outcome: "saved" });
+    });
+    await waitFor(() => expect(daily.value).toBe("请求期间追加的日反思"));
+
+    // Monthly: edit another field while the save request is in flight.
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await screen.findByText("2026年12月 · 月日志");
+    const monthRegion = screen.getByRole("region", { name: "月度反思" });
+    const review = within(monthRegion).getByLabelText(
+      "本月回顾",
+    ) as HTMLTextAreaElement;
+    const focus = within(monthRegion).getByLabelText(
+      "下月重点",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(review, { target: { value: "月回顾提交" } });
+    fireEvent.click(
+      within(monthRegion).getByRole("button", { name: "保存月度反思" }),
+    );
+    await waitFor(() =>
+      expect(bridge.saveMonthlyReflection).toHaveBeenCalledTimes(1),
+    );
+    fireEvent.change(focus, { target: { value: "请求期间追加的重点" } });
+    latest = {
+      ...latest,
+      revision: 10,
+      monthlyReflections: [dec("月回顾提交", "原重点")],
+    };
+    await act(async () => {
+      resolveMonthly({ snapshot: latest, outcome: "saved" });
+    });
+    expect(await within(monthRegion).findByText("已保存")).toBeTruthy();
+    expect(review.value).toBe("月回顾提交");
+    expect(focus.value).toBe("请求期间追加的重点");
+
+    bridge.saveMonthlyReflection.mockImplementationOnce(async (request) => {
+      latest = {
+        ...latest,
+        revision: latest.revision + 1,
+        monthlyReflections: [dec(request.review, request.nextFocus)],
+      };
+      return { snapshot: latest, outcome: "saved" };
+    });
+    fireEvent.click(
+      within(monthRegion).getByRole("button", { name: "保存月度反思" }),
+    );
+    await waitFor(() =>
+      expect(bridge.saveMonthlyReflection).toHaveBeenLastCalledWith({
+        expectedRevision: 10,
+        baseRevision: 10,
+        month: { year: 2026, month: 12 },
+        review: "月回顾提交",
+        nextFocus: "请求期间追加的重点",
+        originalReview: "月回顾提交",
+        originalNextFocus: "原重点",
+      }),
+    );
+  });
+
+  it("keeps daily and monthly drafts when write protection activates or pages change", async () => {
+    let latest: JournalSnapshot = { ...baseSnapshot };
+    const bridge = makeBridge(latest);
+    bridge.loadSnapshot.mockImplementation(async () => latest);
+    await renderApp(bridge);
+    const daily = screen.getByLabelText("日反思正文") as HTMLTextAreaElement;
+    fireEvent.change(daily, { target: { value: "写保护前日反思" } });
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await screen.findByText("2026年12月 · 月日志");
+    const review = screen.getByLabelText("本月回顾") as HTMLTextAreaElement;
+    const focus = screen.getByLabelText("下月重点") as HTMLTextAreaElement;
+    fireEvent.change(review, { target: { value: "写保护前月回顾" } });
+    fireEvent.change(focus, { target: { value: "写保护前月重点" } });
+
+    latest = {
+      ...latest,
+      revision: latest.revision + 1,
+      writable: false,
+      readOnly: true,
+      writeProtection: {
+        kind: "legacyMigrationFailed",
+        title: "旧版数据迁移失败",
+        message: "请先处理迁移",
+        canRetryMigration: false,
+      },
+    };
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(review.disabled).toBe(true));
+    expect(review.value).toBe("写保护前月回顾");
+    expect(focus.value).toBe("写保护前月重点");
+
+    fireEvent.click(screen.getByRole("button", { name: "日记" }));
+    const protectedDaily = screen.getByLabelText(
+      "日反思正文",
+    ) as HTMLTextAreaElement;
+    expect(protectedDaily.disabled).toBe(true);
+    expect(protectedDaily.value).toBe("写保护前日反思");
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    await screen.findByText("2026年12月 · 月日志");
+    expect(
+      (screen.getByLabelText("本月回顾") as HTMLTextAreaElement).value,
+    ).toBe("写保护前月回顾");
+    expect((screen.getByLabelText("下月重点") as HTMLTextAreaElement).value).toBe(
+      "写保护前月重点",
+    );
+  });
+
+  it("retains in-flight reflection draft updates for unchanged outcomes via the reducer", () => {
+    let state = createInitialUiState();
+    state = journalUiReducer(state, {
+      type: "setDailyReflectionDraft",
+      date: "2026-12-23",
+      text: "已提交",
+      savedText: "",
+      baseRevision: 1,
+    });
+    state = journalUiReducer(state, {
+      type: "setDailyReflectionDraft",
+      date: "2026-12-23",
+      text: "期间新增",
+      savedText: "",
+      baseRevision: 1,
+    });
+    state = journalUiReducer(state, {
+      type: "clearDailyReflectionDraft",
+      date: "2026-12-23",
+      submittedText: "已提交",
+      savedText: "已提交",
+      baseRevision: 3,
+    });
+    expect(state.dailyReflectionDrafts["2026-12-23"]).toMatchObject({
+      text: "期间新增",
+      originalText: "已提交",
+      baseRevision: 3,
+      conflict: null,
+    });
+
+    const month = { year: 2026, month: 12 };
+    state = journalUiReducer(state, {
+      type: "setMonthlyReflectionDraft",
+      month,
+      patch: { review: "已提交回顾" },
+      savedReview: "原回顾",
+      savedNextFocus: "原重点",
+      baseRevision: 3,
+    });
+    expect(state.monthlyReflectionDrafts["2026-12"]).toMatchObject({
+      review: "已提交回顾",
+      nextFocus: "原重点",
+      originalReview: "原回顾",
+      originalNextFocus: "原重点",
+    });
+    state = journalUiReducer(state, {
+      type: "setMonthlyReflectionDraft",
+      month,
+      patch: { nextFocus: "期间新增重点" },
+      savedReview: "原回顾",
+      savedNextFocus: "原重点",
+      baseRevision: 3,
+    });
+    state = journalUiReducer(state, {
+      type: "clearMonthlyReflectionDraft",
+      month,
+      submitted: { review: "已提交回顾", nextFocus: "原重点" },
+      savedReview: "已提交回顾",
+      savedNextFocus: "原重点",
+      baseRevision: 4,
+    });
+    expect(state.monthlyReflectionDrafts["2026-12"]).toMatchObject({
+      review: "已提交回顾",
+      nextFocus: "期间新增重点",
+      originalReview: "已提交回顾",
+      originalNextFocus: "原重点",
+      baseRevision: 4,
+      conflict: null,
+    });
+
+    // Matching submissions clear the draft entirely.
+    state = journalUiReducer(state, {
+      type: "clearDailyReflectionDraft",
+      date: "2026-12-23",
+      submittedText: "期间新增",
+      savedText: "期间新增",
+      baseRevision: 5,
+    });
+    expect(state.dailyReflectionDrafts["2026-12-23"]).toBeUndefined();
+    state = journalUiReducer(state, {
+      type: "clearMonthlyReflectionDraft",
+      month,
+      submitted: { review: "已提交回顾", nextFocus: "期间新增重点" },
+      savedReview: "已提交回顾",
+      savedNextFocus: "期间新增重点",
+      baseRevision: 5,
+    });
+    expect(state.monthlyReflectionDrafts["2026-12"]).toBeUndefined();
   });
 });

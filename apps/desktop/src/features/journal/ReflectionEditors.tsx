@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { JournalMonth } from "@desktodo/contracts";
-import type { MonthlyReflectionDraft } from "../../app/uiState";
+import type {
+  DailyReflectionDraft,
+  MonthlyReflectionDraft,
+} from "../../app/uiState";
 import type { ReflectionSaveResult } from "./types";
 
 interface Status {
@@ -29,52 +32,93 @@ function StatusLine({ status }: { status: Status | null }) {
   );
 }
 
+function ConflictBox({
+  conflict,
+  disabled,
+  retryDisabled,
+  onReload,
+  onRetry,
+}: {
+  conflict: string;
+  disabled: boolean;
+  retryDisabled: boolean;
+  onReload: () => void;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="edit-conflict" role="alert">
+      <p className="edit-conflict-text">{conflict}</p>
+      <div className="edit-conflict-actions">
+        <button
+          type="button"
+          className="pill-button"
+          disabled={disabled}
+          onClick={onReload}
+        >
+          重新载入
+        </button>
+        <button
+          type="button"
+          className="pill-button prominent"
+          disabled={retryDisabled}
+          onClick={onRetry}
+        >
+          重试
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function DailyReflectionEditor({
   date,
   savedText,
-  draftText,
+  draft,
   writable,
   busy,
   writeProtectionTitle,
   onChange,
   onClearDraft,
   onSave,
+  onReload,
 }: {
   date: string;
   savedText: string;
-  draftText: string | undefined;
+  draft: DailyReflectionDraft | undefined;
   writable: boolean;
   busy: boolean;
   writeProtectionTitle?: string | null;
   onChange: (text: string) => void;
   onClearDraft: () => void;
   onSave: (text: string) => Promise<ReflectionSaveResult>;
+  onReload: () => Promise<boolean>;
 }) {
-  const dirty = draftText !== undefined && draftText !== savedText;
-  const value = draftText ?? savedText;
+  const dirty = draft !== undefined && draft.text !== savedText;
+  const value = draft?.text ?? savedText;
   const [status, setStatus] = useState<Status | null>(() =>
     dirty ? { tone: "info", text: "有未保存草稿" } : null,
   );
   const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const previousDateRef = useRef(date);
-  const draftRef = useRef(draftText);
-  draftRef.current = draftText;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const savedRef = useRef(savedText);
   savedRef.current = savedText;
 
   useEffect(() => {
     if (previousDateRef.current === date) return;
     previousDateRef.current = date;
-    const draft = draftRef.current;
+    const current = draftRef.current;
     setStatus(
-      draft !== undefined && draft !== savedRef.current
+      current !== undefined && current.text !== savedRef.current
         ? { tone: "info", text: "已恢复未保存草稿" }
         : null,
     );
   }, [date]);
 
   async function save() {
-    if (saving) return;
+    if (saving || reloading) return;
     if (!writable) {
       setStatus({
         tone: "error",
@@ -83,18 +127,27 @@ export function DailyReflectionEditor({
       return;
     }
     if (busy) return;
-    if (!dirty) {
-      if (draftRef.current !== undefined) onClearDraft();
+    const current = draftRef.current;
+    if (!current) {
+      setStatus({ tone: "info", text: "内容未更改" });
+      return;
+    }
+    if (!dirty || current.text === savedText) {
+      onClearDraft();
       setStatus({ tone: "info", text: "内容未更改" });
       return;
     }
     setSaving(true);
     try {
-      const result = await onSave(value);
+      const result = await onSave(current.text);
       if (result.outcome === "failed") {
-        setStatus(failureStatus(result.message ?? "保存失败"));
+        if (result.conflict) {
+          // The conflict box renders the Rust message and reload/retry actions.
+          setStatus(null);
+        } else {
+          setStatus(failureStatus(result.message ?? "保存失败"));
+        }
       } else if (result.outcome === "unchanged") {
-        onClearDraft();
         setStatus({ tone: "info", text: "内容未更改" });
       } else {
         setStatus({ tone: "info", text: "已保存" });
@@ -104,14 +157,32 @@ export function DailyReflectionEditor({
     }
   }
 
+  async function reload() {
+    if (saving || reloading || busy) return;
+    setReloading(true);
+    try {
+      const loaded = await onReload();
+      if (loaded) {
+        setStatus({
+          tone: "info",
+          text: "已重新载入最新内容，草稿已保留，可重试保存",
+        });
+      }
+    } finally {
+      setReloading(false);
+    }
+  }
+
   function discard() {
-    if (saving) return;
+    if (saving || reloading) return;
     onClearDraft();
     setStatus({
       tone: "info",
       text: savedText.length === 0 ? "已放弃草稿" : "已恢复为已保存内容",
     });
   }
+
+  const actionsDisabled = busy || saving || reloading;
 
   return (
     <section className="reflection-editor" aria-label="日反思">
@@ -133,7 +204,7 @@ export function DailyReflectionEditor({
         <button
           type="button"
           className="pill-button prominent"
-          disabled={!writable || busy || saving}
+          disabled={!writable || actionsDisabled}
           onClick={() => void save()}
         >
           保存反思
@@ -141,12 +212,21 @@ export function DailyReflectionEditor({
         <button
           type="button"
           className="pill-button"
-          disabled={saving}
+          disabled={saving || reloading}
           onClick={discard}
         >
           放弃草稿
         </button>
       </div>
+      {draft?.conflict ? (
+        <ConflictBox
+          conflict={draft.conflict}
+          disabled={actionsDisabled}
+          retryDisabled={!writable || actionsDisabled}
+          onReload={() => void reload()}
+          onRetry={() => void save()}
+        />
+      ) : null}
       <StatusLine status={status} />
     </section>
   );
@@ -164,6 +244,7 @@ export function MonthlyReflectionEditor({
   onChange,
   onClearDraft,
   onSave,
+  onReload,
 }: {
   month: JournalMonth;
   savedReview: string;
@@ -173,9 +254,10 @@ export function MonthlyReflectionEditor({
   writable: boolean;
   busy: boolean;
   writeProtectionTitle?: string | null;
-  onChange: (patch: Partial<MonthlyReflectionDraft>) => void;
+  onChange: (patch: { review?: string; nextFocus?: string }) => void;
   onClearDraft: () => void;
   onSave: (review: string, nextFocus: string) => Promise<ReflectionSaveResult>;
+  onReload: () => Promise<boolean>;
 }) {
   const review = draft?.review ?? savedReview;
   const nextFocus = draft?.nextFocus ?? savedNextFocus;
@@ -187,6 +269,7 @@ export function MonthlyReflectionEditor({
     dirty ? { tone: "info", text: "有未保存草稿" } : null,
   );
   const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const previousMonthRef = useRef(monthKey);
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -207,7 +290,7 @@ export function MonthlyReflectionEditor({
   }, [monthKey]);
 
   async function save() {
-    if (saving) return;
+    if (saving || reloading) return;
     if (!writable) {
       setStatus({
         tone: "error",
@@ -216,18 +299,29 @@ export function MonthlyReflectionEditor({
       return;
     }
     if (busy) return;
-    if (!dirty) {
-      if (draftRef.current !== undefined) onClearDraft();
+    const current = draftRef.current;
+    if (!current) {
+      setStatus({ tone: "info", text: "内容未更改" });
+      return;
+    }
+    if (
+      !dirty ||
+      (current.review === savedReview && current.nextFocus === savedNextFocus)
+    ) {
+      onClearDraft();
       setStatus({ tone: "info", text: "内容未更改" });
       return;
     }
     setSaving(true);
     try {
-      const result = await onSave(review, nextFocus);
+      const result = await onSave(current.review, current.nextFocus);
       if (result.outcome === "failed") {
-        setStatus(failureStatus(result.message ?? "保存失败"));
+        if (result.conflict) {
+          setStatus(null);
+        } else {
+          setStatus(failureStatus(result.message ?? "保存失败"));
+        }
       } else if (result.outcome === "unchanged") {
-        onClearDraft();
         setStatus({ tone: "info", text: "内容未更改" });
       } else {
         setStatus({ tone: "info", text: "已保存" });
@@ -237,11 +331,29 @@ export function MonthlyReflectionEditor({
     }
   }
 
+  async function reload() {
+    if (saving || reloading || busy) return;
+    setReloading(true);
+    try {
+      const loaded = await onReload();
+      if (loaded) {
+        setStatus({
+          tone: "info",
+          text: "已重新载入最新内容，草稿已保留，可重试保存",
+        });
+      }
+    } finally {
+      setReloading(false);
+    }
+  }
+
   function discard() {
-    if (saving) return;
+    if (saving || reloading) return;
     onClearDraft();
     setStatus({ tone: "info", text: "已放弃未保存草稿" });
   }
+
+  const actionsDisabled = busy || saving || reloading;
 
   return (
     <section className="reflection-editor" aria-label="月度反思">
@@ -285,7 +397,7 @@ export function MonthlyReflectionEditor({
         <button
           type="button"
           className="pill-button prominent"
-          disabled={!writable || busy || saving}
+          disabled={!writable || actionsDisabled}
           onClick={() => void save()}
         >
           保存月度反思
@@ -293,12 +405,21 @@ export function MonthlyReflectionEditor({
         <button
           type="button"
           className="pill-button"
-          disabled={saving}
+          disabled={saving || reloading}
           onClick={discard}
         >
           放弃草稿
         </button>
       </div>
+      {draft?.conflict ? (
+        <ConflictBox
+          conflict={draft.conflict}
+          disabled={actionsDisabled}
+          retryDisabled={!writable || actionsDisabled}
+          onReload={() => void reload()}
+          onRetry={() => void save()}
+        />
+      ) : null}
       <StatusLine status={status} />
     </section>
   );

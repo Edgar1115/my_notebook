@@ -1558,4 +1558,80 @@ mod tests {
             fs::read(fixtures_dir().join("journal/v1-full.json")).unwrap()
         );
     }
+
+    #[test]
+    fn collection_edits_allow_targets_and_scheduled_tasks_but_block_migration_history() {
+        let (directory, session, _, mode) = setup(Some("journal/v1-full.json"), false);
+        let initial = snapshot(&session, directory.path(), mode);
+        let collection_id = "11111111-1111-4111-8111-111111111111";
+        let history_id = "55555555-5555-4555-8555-555555555555";
+        let target_id = "66666666-6666-4666-8666-666666666666";
+        let scheduled_id = "77777777-7777-4777-8777-777777777777";
+
+        // A migration target carrying migratedFromId is an effective task.
+        let target_updated = update_entry_collections_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryCollectionsRequest {
+                expected_revision: initial.revision,
+                entry_id: target_id.into(),
+                collection_ids: vec![collection_id.into()],
+                base_revision: initial.revision,
+                original_collection_ids: vec![],
+            },
+        )
+        .unwrap();
+        let target = target_updated
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == target_id)
+            .unwrap();
+        assert_eq!(target.collection_ids.len(), 1);
+        assert_eq!(
+            target.migrated_from_id.map(|id| id.to_string()),
+            Some(history_id.to_string())
+        );
+        assert_eq!(target.state, JournalEntryState::Open);
+
+        // Migration history sources cannot add or edit collection references.
+        let history_error = update_entry_collections_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryCollectionsRequest {
+                expected_revision: target_updated.revision,
+                entry_id: history_id.into(),
+                collection_ids: vec![collection_id.into()],
+                base_revision: target_updated.revision,
+                original_collection_ids: vec![],
+            },
+        )
+        .unwrap_err();
+        assert!(history_error.contains("迁移历史"), "{history_error}");
+
+        // A Scheduled task without migration links (ordinary future-log task)
+        // can still edit collection references.
+        let scheduled_updated = update_entry_collections_with(
+            &session,
+            directory.path(),
+            mode,
+            UpdateEntryCollectionsRequest {
+                expected_revision: target_updated.revision,
+                entry_id: scheduled_id.into(),
+                collection_ids: vec![],
+                base_revision: target_updated.revision,
+                original_collection_ids: vec![collection_id.into()],
+            },
+        )
+        .unwrap();
+        let scheduled = scheduled_updated
+            .entries
+            .iter()
+            .find(|entry| entry.id.to_string() == scheduled_id)
+            .unwrap();
+        assert_eq!(scheduled.state, JournalEntryState::Scheduled);
+        assert!(scheduled.collection_ids.is_empty());
+        assert_eq!(scheduled.migrated_to_id, None);
+    }
 }

@@ -191,14 +191,11 @@ export function JournalEntryRow({
     (entry.state === "completed" || entry.state === "cancelled") &&
     !entry.migratedToId;
   const canMove = Boolean(onMove) && !isMigrationHistory;
-  const archivedTaskState =
-    entry.state === "migrated" || entry.state === "scheduled";
-  const canUseCollections = !archivedTaskState && !entry.migratedToId;
-  const canAssignEvent =
-    entry.kind === "task" &&
-    !archivedTaskState &&
-    !entry.migratedToId &&
-    !entry.migratedFromId;
+  // Migration history sources are excluded; a migration target that still
+  // carries `migratedFromId` and an ordinary Scheduled future task (no
+  // migration link) remain effective tasks with collection/event actions.
+  const canUseCollections = !isMigrationHistory;
+  const canAssignEvent = entry.kind === "task" && !isMigrationHistory;
   const editing = Boolean(editDraft);
 
   function startEditing() {

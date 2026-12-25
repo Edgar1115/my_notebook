@@ -8,6 +8,7 @@ import type {
 import {
   monthFromDate,
   type CollectionEditDraft,
+  type DailyReflectionDraft,
   type EntryEditDraft,
   type RapidDraft,
 } from "../../app/uiState";
@@ -74,6 +75,7 @@ export function DailyLog({
   onReflectionChange,
   onReflectionClear,
   onSaveReflection,
+  onReloadReflection,
 }: {
   snapshot: JournalSnapshot;
   dateView: LocalDateView;
@@ -88,10 +90,11 @@ export function DailyLog({
   onSelectDate: (date: string) => void;
   onGoToday: () => void;
   onSubmitRapid: (input: RapidLogSubmission) => Promise<boolean>;
-  reflectionDraft: string | undefined;
+  reflectionDraft: DailyReflectionDraft | undefined;
   onReflectionChange: (text: string) => void;
   onReflectionClear: () => void;
   onSaveReflection: (text: string) => Promise<ReflectionSaveResult>;
+  onReloadReflection: () => Promise<boolean>;
 }) {
   const { palette, togglePalette, closePalette, retryPalette } =
     useInlinePalette(actions.loadTaskActionOptions);
@@ -245,13 +248,14 @@ export function DailyLog({
       <DailyReflectionEditor
         date={dateView.date}
         savedText={savedReflection}
-        draftText={reflectionDraft}
+        draft={reflectionDraft}
         writable={writable}
         busy={busy}
         writeProtectionTitle={snapshot.writeProtection?.title}
         onChange={onReflectionChange}
         onClearDraft={onReflectionClear}
         onSave={onSaveReflection}
+        onReload={onReloadReflection}
       />
 
       <h3 className="section-label">

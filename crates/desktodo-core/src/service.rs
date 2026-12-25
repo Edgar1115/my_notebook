@@ -452,10 +452,12 @@ impl JournalData {
         let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
             return false;
         };
+        // Only effective tasks may belong to events. A migration target keeps
+        // its `migratedFromId` link and remains an active task; a source with
+        // `migratedToId` (or legacy `migrated` state) is history. An ordinary
+        // future task scheduled without a migration link is still a task.
         if self.entries[index].kind != JournalEntryKind::Task
             || self.entries[index].is_migration_history()
-            || self.entries[index].migrated_from_id.is_some()
-            || self.entries[index].state == JournalEntryState::Scheduled
         {
             return false;
         }
@@ -725,6 +727,9 @@ impl JournalData {
         let Some(index) = self.entries.iter().position(|entry| entry.id == entry_id) else {
             return Err("条目不存在".to_string());
         };
+        if self.entries[index].is_migration_history() {
+            return Err("迁移历史记录不能修改合集引用".to_string());
+        }
         let owner_id = self.entries[index].location.collection_id();
         let mut requested: Vec<Uuid> = Vec::new();
         for &id in collection_ids {
@@ -922,7 +927,16 @@ impl JournalData {
         }
         if normalized_review.is_empty() && normalized_next.is_empty() {
             if let Some(index) = existing_index {
-                self.monthly_reflections.remove(index);
+                if self.monthly_reflections[index].legacy_detail.is_some() {
+                    // Clearing visible fields must never discard migrated
+                    // history. Keep the record (and raw legacy payload) while
+                    // allowing ordinary empty reflections to be removed.
+                    self.monthly_reflections[index].review.clear();
+                    self.monthly_reflections[index].next_focus.clear();
+                    self.monthly_reflections[index].updated_at = now;
+                } else {
+                    self.monthly_reflections.remove(index);
+                }
             }
         } else if let Some(index) = existing_index {
             self.monthly_reflections[index].review = normalized_review;

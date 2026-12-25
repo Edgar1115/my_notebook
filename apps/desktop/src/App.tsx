@@ -1292,14 +1292,33 @@ export function App({
         },
       );
     },
-    setDailyReflectionDraft: (date, text) =>
-      dispatch({ type: "setDailyReflectionDraft", date, text }),
+    setDailyReflectionDraft: (date, text) => {
+      const current = snapshotRef.current;
+      if (!current) return;
+      const savedText =
+        current.dailyReflections.find((reflection) => reflection.date === date)
+          ?.text ?? "";
+      dispatch({
+        type: "setDailyReflectionDraft",
+        date,
+        text,
+        savedText,
+        baseRevision: current.revision,
+      });
+    },
     clearDailyReflectionDraft: (date) =>
       dispatch({ type: "clearDailyReflectionDraft", date }),
     saveDailyReflection: async (date, text) => {
       const current = snapshotRef.current;
-      if (!current || busyRef.current) {
+      const draft = uiRef.current.dailyReflectionDrafts[date];
+      if (!current || !draft || busyRef.current) {
         return { outcome: "failed", message: "正在处理其他操作，请稍后重试" };
+      }
+      if (!current.writable) {
+        return {
+          outcome: "failed",
+          message: current.writeProtection?.title ?? "数据写保护中，无法保存反思",
+        };
       }
       busyRef.current = true;
       setBusy(true);
@@ -1307,30 +1326,88 @@ export function App({
       try {
         const view = await bridge.saveDailyReflection({
           expectedRevision: current.revision,
+          baseRevision: draft.baseRevision,
           date,
           text,
+          originalText: draft.originalText,
         });
         applySnapshot(view.snapshot, seq);
-        dispatch({ type: "clearDailyReflectionDraft", date, submittedText: text });
+        const savedText =
+          view.snapshot.dailyReflections.find(
+            (reflection) => reflection.date === date,
+          )?.text ?? "";
+        dispatch({
+          type: "clearDailyReflectionDraft",
+          date,
+          submittedText: text,
+          savedText,
+          baseRevision: view.snapshot.revision,
+        });
         setFeedback(null);
         return { outcome: view.outcome };
       } catch (error: unknown) {
         const message = errorMessage(error);
+        const conflict = message.includes("编辑冲突");
+        if (conflict) {
+          dispatch({ type: "setDailyReflectionConflict", date, conflict: message });
+        }
         await resyncSnapshot();
-        return { outcome: "failed", message };
+        return { outcome: "failed", message, conflict };
       } finally {
         busyRef.current = false;
         setBusy(false);
       }
     },
-    setMonthlyReflectionDraft: (month, patch) =>
-      dispatch({ type: "setMonthlyReflectionDraft", month, patch }),
+    reloadDailyReflection: async (date) => {
+      const current = snapshotRef.current;
+      const draft = uiRef.current.dailyReflectionDrafts[date];
+      if (!current || !draft || busyRef.current) return false;
+      const reloaded = await reloadJournalAction();
+      if (!reloaded) return false;
+      const latest = snapshotRef.current;
+      if (!latest) return false;
+      const savedText =
+        latest.dailyReflections.find((reflection) => reflection.date === date)
+          ?.text ?? "";
+      dispatch({
+        type: "rebaseDailyReflectionDraft",
+        date,
+        savedText,
+        baseRevision: latest.revision,
+      });
+      setFeedback(null);
+      return true;
+    },
+    setMonthlyReflectionDraft: (month, patch) => {
+      const current = snapshotRef.current;
+      if (!current) return;
+      const saved = current.monthlyReflections.find(
+        (reflection) =>
+          reflection.month.year === month.year &&
+          reflection.month.month === month.month,
+      );
+      dispatch({
+        type: "setMonthlyReflectionDraft",
+        month,
+        patch,
+        savedReview: saved?.review ?? "",
+        savedNextFocus: saved?.nextFocus ?? "",
+        baseRevision: current.revision,
+      });
+    },
     clearMonthlyReflectionDraft: (month) =>
       dispatch({ type: "clearMonthlyReflectionDraft", month }),
     saveMonthlyReflection: async (month, review, nextFocus) => {
       const current = snapshotRef.current;
-      if (!current || busyRef.current) {
+      const draft = uiRef.current.monthlyReflectionDrafts[monthKey(month)];
+      if (!current || !draft || busyRef.current) {
         return { outcome: "failed", message: "正在处理其他操作，请稍后重试" };
+      }
+      if (!current.writable) {
+        return {
+          outcome: "failed",
+          message: current.writeProtection?.title ?? "数据写保护中，无法保存反思",
+        };
       }
       busyRef.current = true;
       setBusy(true);
@@ -1338,26 +1415,68 @@ export function App({
       try {
         const view = await bridge.saveMonthlyReflection({
           expectedRevision: current.revision,
+          baseRevision: draft.baseRevision,
           month,
           review,
           nextFocus,
+          originalReview: draft.originalReview,
+          originalNextFocus: draft.originalNextFocus,
         });
         applySnapshot(view.snapshot, seq);
+        const saved = view.snapshot.monthlyReflections.find(
+          (reflection) =>
+            reflection.month.year === month.year &&
+            reflection.month.month === month.month,
+        );
         dispatch({
           type: "clearMonthlyReflectionDraft",
           month,
           submitted: { review, nextFocus },
+          savedReview: saved?.review ?? "",
+          savedNextFocus: saved?.nextFocus ?? "",
+          baseRevision: view.snapshot.revision,
         });
         setFeedback(null);
         return { outcome: view.outcome };
       } catch (error: unknown) {
         const message = errorMessage(error);
+        const conflict = message.includes("编辑冲突");
+        if (conflict) {
+          dispatch({
+            type: "setMonthlyReflectionConflict",
+            month,
+            conflict: message,
+          });
+        }
         await resyncSnapshot();
-        return { outcome: "failed", message };
+        return { outcome: "failed", message, conflict };
       } finally {
         busyRef.current = false;
         setBusy(false);
       }
+    },
+    reloadMonthlyReflection: async (month) => {
+      const current = snapshotRef.current;
+      const draft = uiRef.current.monthlyReflectionDrafts[monthKey(month)];
+      if (!current || !draft || busyRef.current) return false;
+      const reloaded = await reloadJournalAction();
+      if (!reloaded) return false;
+      const latest = snapshotRef.current;
+      if (!latest) return false;
+      const saved = latest.monthlyReflections.find(
+        (reflection) =>
+          reflection.month.year === month.year &&
+          reflection.month.month === month.month,
+      );
+      dispatch({
+        type: "rebaseMonthlyReflectionDraft",
+        month,
+        savedReview: saved?.review ?? "",
+        savedNextFocus: saved?.nextFocus ?? "",
+        baseRevision: latest.revision,
+      });
+      setFeedback(null);
+      return true;
     },
     loadIndex: (request) => bridge.getIndex(request),
   };
@@ -1525,20 +1644,16 @@ export function App({
                 onSubmitRapid={handleAddRapid}
                 reflectionDraft={ui.dailyReflectionDrafts[dailyDate.date]}
                 onReflectionChange={(text) =>
-                  dispatch({
-                    type: "setDailyReflectionDraft",
-                    date: dailyDate.date,
-                    text,
-                  })
+                  actions.setDailyReflectionDraft(dailyDate.date, text)
                 }
                 onReflectionClear={() =>
-                  dispatch({
-                    type: "clearDailyReflectionDraft",
-                    date: dailyDate.date,
-                  })
+                  actions.clearDailyReflectionDraft(dailyDate.date)
                 }
                 onSaveReflection={(text) =>
                   actions.saveDailyReflection(dailyDate.date, text)
+                }
+                onReloadReflection={() =>
+                  actions.reloadDailyReflection(dailyDate.date)
                 }
               />
             ) : journalMode === "monthly" ? (
@@ -1568,17 +1683,10 @@ export function App({
                   ui.monthlyReflectionDrafts[monthKey(monthlyMonth)]
                 }
                 onReflectionChange={(patch) =>
-                  dispatch({
-                    type: "setMonthlyReflectionDraft",
-                    month: monthlyMonth,
-                    patch,
-                  })
+                  actions.setMonthlyReflectionDraft(monthlyMonth, patch)
                 }
                 onReflectionClear={() =>
-                  dispatch({
-                    type: "clearMonthlyReflectionDraft",
-                    month: monthlyMonth,
-                  })
+                  actions.clearMonthlyReflectionDraft(monthlyMonth)
                 }
                 onSaveReflection={(review, nextFocus) =>
                   actions.saveMonthlyReflection(
@@ -1586,6 +1694,9 @@ export function App({
                     review,
                     nextFocus,
                   )
+                }
+                onReloadReflection={() =>
+                  actions.reloadMonthlyReflection(monthlyMonth)
                 }
               />
             ) : (

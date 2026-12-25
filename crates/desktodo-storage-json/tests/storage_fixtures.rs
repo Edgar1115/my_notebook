@@ -913,3 +913,66 @@ fn failed_save_rolls_back_memory_state() {
     }
     assert!(store.daily_reflections().is_empty());
 }
+
+#[test]
+fn clearing_legacy_reflection_keeps_detail_across_reload_and_remigration() {
+    let directory = tempfile::tempdir().unwrap();
+    let weekly_path = directory.path().join("weekly-plans.json");
+    let weekly_data = fixture("legacy/weekly-plans-v1.json");
+    fs::write(&weekly_path, &weekly_data).unwrap();
+    let journal_path = directory.path().join("journal.json");
+
+    let mut store = store_with_clock(&journal_path, 0);
+    let report = migrate_if_needed(directory.path(), &mut store);
+    assert!(report.error.is_none(), "{:?}", report.error);
+    assert!(report.performed);
+    let month = JournalMonth::new(2026, 12);
+    let imported = store.data().monthly_reflection(month).unwrap().clone();
+    let legacy = imported
+        .legacy_detail
+        .clone()
+        .expect("imported legacy detail");
+    assert!(imported.review.contains("本周不错"));
+    assert!(imported.next_focus.contains("继续阅读"));
+
+    // Clearing both visible fields must keep the record and raw legacy data.
+    assert_eq!(
+        store.save_monthly_reflection(month, "", ""),
+        JournalSaveOutcome::Saved
+    );
+    let cleared = store.data().monthly_reflection(month).unwrap().clone();
+    assert_eq!(cleared.review, "");
+    assert_eq!(cleared.next_focus, "");
+    assert_eq!(cleared.legacy_detail, Some(legacy.clone()));
+    drop(store);
+
+    // Reopening from disk keeps the cleared fields and legacy detail.
+    let mut reloaded = store_with_clock(&journal_path, 30);
+    reloaded.load();
+    assert_eq!(reloaded.load_state(), &JournalLoadState::Loaded);
+    let after_reload = reloaded.data().monthly_reflection(month).unwrap().clone();
+    assert_eq!(after_reload.review, "");
+    assert_eq!(after_reload.next_focus, "");
+    assert_eq!(after_reload.legacy_detail, Some(legacy.clone()));
+
+    // Force the same legacy source to be considered pending again. The
+    // already-preserved legacy detail prevents the cleared reflection from
+    // being re-merged or duplicated, and the legacy file stays untouched.
+    let mut root: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    root["migrationState"]["pendingSources"] = json!([{
+        "fileName": "weekly-plans.json",
+        "lastError": "上次迁移中断",
+        "lastAttemptAt": "2026-12-23T12:00:00.000Z"
+    }]);
+    fs::write(&journal_path, serde_json::to_vec_pretty(&root).unwrap()).unwrap();
+
+    let mut retried = store_with_clock(&journal_path, 60);
+    let second = migrate_if_needed(directory.path(), &mut retried);
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert_eq!(retried.monthly_reflections().len(), 1);
+    let after_remigration = retried.data().monthly_reflection(month).unwrap().clone();
+    assert_eq!(after_remigration.review, "");
+    assert_eq!(after_remigration.next_focus, "");
+    assert_eq!(after_remigration.legacy_detail, Some(legacy));
+    assert_eq!(fs::read(&weekly_path).unwrap(), weekly_data);
+}

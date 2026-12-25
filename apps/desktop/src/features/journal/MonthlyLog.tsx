@@ -64,6 +64,7 @@ export function MonthlyLog({
   onReflectionChange,
   onReflectionClear,
   onSaveReflection,
+  onReloadReflection,
 }: {
   snapshot: JournalSnapshot;
   month: JournalMonth;
@@ -78,12 +79,13 @@ export function MonthlyLog({
   onOpenDaily: (date: LocalDateView) => void;
   onContentReady?: (key: string) => void;
   reflectionDraft: MonthlyReflectionDraft | undefined;
-  onReflectionChange: (patch: Partial<MonthlyReflectionDraft>) => void;
+  onReflectionChange: (patch: { review?: string; nextFocus?: string }) => void;
   onReflectionClear: () => void;
   onSaveReflection: (
     review: string,
     nextFocus: string,
   ) => Promise<ReflectionSaveResult>;
+  onReloadReflection: () => Promise<boolean>;
 }) {
   const [calendar, setCalendar] = useState<MonthCalendarView | null>(null);
   const [calendarError, setCalendarError] = useState<string | null>(null);
@@ -441,6 +443,7 @@ export function MonthlyLog({
         onChange={onReflectionChange}
         onClearDraft={onReflectionClear}
         onSave={onSaveReflection}
+        onReload={onReloadReflection}
       />
     </section>
   );

@@ -30,6 +30,7 @@ export interface RapidLogSubmission {
 export interface ReflectionSaveResult {
   outcome: "saved" | "unchanged" | "failed";
   message?: string;
+  conflict?: boolean;
 }
 
 export type InlineAction =
@@ -114,6 +115,7 @@ export interface JournalActions {
   setDailyReflectionDraft: (date: string, text: string) => void;
   clearDailyReflectionDraft: (date: string) => void;
   saveDailyReflection: (date: string, text: string) => Promise<ReflectionSaveResult>;
+  reloadDailyReflection: (date: string) => Promise<boolean>;
   setMonthlyReflectionDraft: (
     month: JournalMonth,
     patch: { review?: string; nextFocus?: string },
@@ -124,5 +126,6 @@ export interface JournalActions {
     review: string,
     nextFocus: string,
   ) => Promise<ReflectionSaveResult>;
+  reloadMonthlyReflection: (month: JournalMonth) => Promise<boolean>;
   loadIndex: (request: IndexRequest) => Promise<IndexView>;
 }

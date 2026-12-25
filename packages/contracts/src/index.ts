@@ -258,14 +258,19 @@ export interface SetTaskEventRequest {
 }
 export interface SaveDailyReflectionRequest {
   expectedRevision: number;
+  baseRevision: number;
   date: string;
   text: string;
+  originalText: string;
 }
 export interface SaveMonthlyReflectionRequest {
   expectedRevision: number;
+  baseRevision: number;
   month: JournalMonth;
   review: string;
   nextFocus: string;
+  originalReview: string;
+  originalNextFocus: string;
 }
 export type ReflectionSaveStatus = "saved" | "unchanged";
 export interface ReflectionSaveView {

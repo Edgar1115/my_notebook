@@ -960,8 +960,14 @@ fn event_assignment_respects_migration_history_and_scheduled_tasks() {
         journal.entry(scheduled.id).unwrap().state,
         JournalEntryState::Scheduled
     );
-    assert!(!journal.set_task_event(scheduled.id, Some(event.id), t0));
-    assert_eq!(journal.entry(scheduled.id).unwrap().event_id, None);
+    // A scheduled task without migration links is still an ordinary planned
+    // task and keeps its state when assigned to an event.
+    assert!(journal.set_task_event(scheduled.id, Some(event.id), t0));
+    let scheduled = journal.entry(scheduled.id).unwrap();
+    assert_eq!(scheduled.event_id, Some(event.id));
+    assert_eq!(scheduled.state, JournalEntryState::Scheduled);
+    assert_eq!(scheduled.migrated_to_id, None);
+    assert_eq!(scheduled.migrated_from_id, None);
 
     let migrated = journal
         .add_entry(
@@ -980,9 +986,20 @@ fn event_assignment_respects_migration_history_and_scheduled_tasks() {
             t0,
         )
         .unwrap();
-    // Open migration target is part of the chain and cannot be reassigned.
-    assert!(!journal.set_task_event(target.id, Some(event.id), t0));
-    assert_eq!(journal.entry(target.id).unwrap().event_id, None);
+    // The open migration target keeps its bidirectional link and may still be
+    // assigned an event.
+    assert!(journal.set_task_event(target.id, Some(event.id), t0));
+    let target_after = journal.entry(target.id).unwrap();
+    assert_eq!(target_after.event_id, Some(event.id));
+    assert_eq!(target_after.migrated_from_id, Some(migrated.id));
+    assert_eq!(target_after.state, JournalEntryState::Open);
+    assert_eq!(
+        journal.entry(migrated.id).unwrap().migrated_to_id,
+        Some(target.id)
+    );
+    // The migration history source cannot be assigned an event.
+    assert!(!journal.set_task_event(migrated.id, Some(event.id), t0));
+    assert_eq!(journal.entry(migrated.id).unwrap().event_id, None);
     assert_eq!(
         journal.entry(migrated.id).unwrap().state,
         JournalEntryState::Migrated
@@ -1015,7 +1032,7 @@ fn editing_monthly_reflection_preserves_legacy_detail() {
     let saved = journal.monthly_reflection(month).unwrap();
     assert_eq!(saved.review, "新版回顾");
     assert_eq!(saved.next_focus, "新版重点");
-    assert_eq!(saved.legacy_detail, Some(legacy));
+    assert_eq!(saved.legacy_detail, Some(legacy.clone()));
     // Editing back to the stored text is a no-op and keeps the legacy record.
     assert_eq!(
         journal.save_monthly_reflection(month, "新版回顾", "新版重点", t0),
@@ -1026,4 +1043,24 @@ fn editing_monthly_reflection_preserves_legacy_detail() {
         .unwrap()
         .legacy_detail
         .is_some());
+    // Clearing visible fields keeps migrated history and its raw payload.
+    assert_eq!(
+        journal.save_monthly_reflection(month, "", "", t0),
+        JournalSaveOutcome::Saved
+    );
+    let cleared = journal.monthly_reflection(month).unwrap();
+    assert_eq!(cleared.review, "");
+    assert_eq!(cleared.next_focus, "");
+    assert_eq!(cleared.legacy_detail, Some(legacy));
+    // An ordinary empty reflection can still be removed.
+    let ordinary_month = JournalMonth::new(2027, 1);
+    assert_eq!(
+        journal.save_monthly_reflection(ordinary_month, "普通回顾", "", t0),
+        JournalSaveOutcome::Saved
+    );
+    assert_eq!(
+        journal.save_monthly_reflection(ordinary_month, "", "", t0),
+        JournalSaveOutcome::Saved
+    );
+    assert!(journal.monthly_reflection(ordinary_month).is_none());
 }

@@ -12,9 +12,20 @@ export interface RapidDraft {
   eventId: string | null;
 }
 
+export interface DailyReflectionDraft {
+  text: string;
+  baseRevision: number;
+  originalText: string;
+  conflict: string | null;
+}
+
 export interface MonthlyReflectionDraft {
   review: string;
   nextFocus: string;
+  baseRevision: number;
+  originalReview: string;
+  originalNextFocus: string;
+  conflict: string | null;
 }
 
 export interface CollectionFormState {
@@ -53,7 +64,7 @@ export interface JournalUiState {
   collectionForm: CollectionFormState | null;
   indexQuery: string;
   drafts: Record<string, RapidDraft>;
-  dailyReflectionDrafts: Record<string, string>;
+  dailyReflectionDrafts: Record<string, DailyReflectionDraft>;
   monthlyReflectionDrafts: Record<string, MonthlyReflectionDraft>;
   entryEdits: Record<string, EntryEditDraft>;
   collectionEdits: Record<string, CollectionEditDraft>;
@@ -78,17 +89,50 @@ export type JournalUiAction =
   | { type: "setIndexQuery"; query: string }
   | { type: "updateDraft"; scope: string; patch: Partial<RapidDraft> }
   | { type: "clearDraftIfSubmitted"; scope: string; submittedText: string }
-  | { type: "setDailyReflectionDraft"; date: string; text: string }
-  | { type: "clearDailyReflectionDraft"; date: string; submittedText?: string }
+  | {
+      type: "setDailyReflectionDraft";
+      date: string;
+      text: string;
+      savedText: string;
+      baseRevision: number;
+    }
+  | {
+      type: "clearDailyReflectionDraft";
+      date: string;
+      submittedText?: string;
+      savedText?: string;
+      baseRevision?: number;
+    }
+  | { type: "setDailyReflectionConflict"; date: string; conflict: string | null }
+  | {
+      type: "rebaseDailyReflectionDraft";
+      date: string;
+      savedText: string;
+      baseRevision: number;
+    }
   | {
       type: "setMonthlyReflectionDraft";
       month: JournalMonth;
-      patch: Partial<MonthlyReflectionDraft>;
+      patch: { review?: string; nextFocus?: string };
+      savedReview: string;
+      savedNextFocus: string;
+      baseRevision: number;
     }
   | {
       type: "clearMonthlyReflectionDraft";
       month: JournalMonth;
-      submitted?: MonthlyReflectionDraft;
+      submitted?: { review: string; nextFocus: string };
+      savedReview?: string;
+      savedNextFocus?: string;
+      baseRevision?: number;
+    }
+  | { type: "setMonthlyReflectionConflict"; month: JournalMonth; conflict: string | null }
+  | {
+      type: "rebaseMonthlyReflectionDraft";
+      month: JournalMonth;
+      savedReview: string;
+      savedNextFocus: string;
+      baseRevision: number;
     }
   | {
       type: "beginEntryEdit";
@@ -310,12 +354,29 @@ export function journalUiReducer(
       };
     }
     case "setDailyReflectionDraft": {
-      if (state.dailyReflectionDrafts[action.date] === action.text) return state;
+      const current = state.dailyReflectionDrafts[action.date];
+      const next: DailyReflectionDraft = current
+        ? { ...current, text: action.text }
+        : {
+            text: action.text,
+            baseRevision: action.baseRevision,
+            originalText: action.savedText,
+            conflict: null,
+          };
+      if (
+        current &&
+        current.text === next.text &&
+        current.baseRevision === next.baseRevision &&
+        current.originalText === next.originalText &&
+        current.conflict === next.conflict
+      ) {
+        return state;
+      }
       return {
         ...state,
         dailyReflectionDrafts: {
           ...state.dailyReflectionDrafts,
-          [action.date]: action.text,
+          [action.date]: next,
         },
       };
     }
@@ -324,23 +385,79 @@ export function journalUiReducer(
       if (current === undefined) return state;
       if (
         action.submittedText !== undefined &&
-        current !== action.submittedText
+        current.text !== action.submittedText
       ) {
-        return state;
+        if (
+          action.savedText === undefined ||
+          action.baseRevision === undefined
+        ) {
+          return state;
+        }
+        // Keep edits made while the request was in flight, but rebase them on
+        // the snapshot that was just saved so the next save does not conflict
+        // with our own write.
+        return {
+          ...state,
+          dailyReflectionDrafts: {
+            ...state.dailyReflectionDrafts,
+            [action.date]: {
+              ...current,
+              baseRevision: action.baseRevision,
+              originalText: action.savedText,
+              conflict: null,
+            },
+          },
+        };
       }
       const next = { ...state.dailyReflectionDrafts };
       delete next[action.date];
       return { ...state, dailyReflectionDrafts: next };
     }
+    case "setDailyReflectionConflict": {
+      const current = state.dailyReflectionDrafts[action.date];
+      if (!current || current.conflict === action.conflict) return state;
+      return {
+        ...state,
+        dailyReflectionDrafts: {
+          ...state.dailyReflectionDrafts,
+          [action.date]: { ...current, conflict: action.conflict },
+        },
+      };
+    }
+    case "rebaseDailyReflectionDraft": {
+      const current = state.dailyReflectionDrafts[action.date];
+      if (!current) return state;
+      return {
+        ...state,
+        dailyReflectionDrafts: {
+          ...state.dailyReflectionDrafts,
+          [action.date]: {
+            ...current,
+            baseRevision: action.baseRevision,
+            originalText: action.savedText,
+            conflict: null,
+          },
+        },
+      };
+    }
     case "setMonthlyReflectionDraft": {
       const month = monthKey(action.month);
-      const current = state.monthlyReflectionDrafts[month] ?? {
-        review: "",
-        nextFocus: "",
-      };
-      const next = { ...current, ...action.patch };
+      const current = state.monthlyReflectionDrafts[month];
+      // First edit starts from the full saved reflection (both fields), never
+      // from empty placeholders, so editing one field keeps the other.
+      const next: MonthlyReflectionDraft = current
+        ? { ...current, ...action.patch }
+        : {
+            review: action.savedReview,
+            nextFocus: action.savedNextFocus,
+            ...action.patch,
+            baseRevision: action.baseRevision,
+            originalReview: action.savedReview,
+            originalNextFocus: action.savedNextFocus,
+            conflict: null,
+          };
       if (
-        state.monthlyReflectionDrafts[month] &&
+        current &&
         current.review === next.review &&
         current.nextFocus === next.nextFocus
       ) {
@@ -363,11 +480,60 @@ export function journalUiReducer(
         (current.review !== action.submitted.review ||
           current.nextFocus !== action.submitted.nextFocus)
       ) {
-        return state;
+        if (
+          action.savedReview === undefined ||
+          action.savedNextFocus === undefined ||
+          action.baseRevision === undefined
+        ) {
+          return state;
+        }
+        return {
+          ...state,
+          monthlyReflectionDrafts: {
+            ...state.monthlyReflectionDrafts,
+            [month]: {
+              ...current,
+              baseRevision: action.baseRevision,
+              originalReview: action.savedReview,
+              originalNextFocus: action.savedNextFocus,
+              conflict: null,
+            },
+          },
+        };
       }
       const next = { ...state.monthlyReflectionDrafts };
       delete next[month];
       return { ...state, monthlyReflectionDrafts: next };
+    }
+    case "setMonthlyReflectionConflict": {
+      const month = monthKey(action.month);
+      const current = state.monthlyReflectionDrafts[month];
+      if (!current || current.conflict === action.conflict) return state;
+      return {
+        ...state,
+        monthlyReflectionDrafts: {
+          ...state.monthlyReflectionDrafts,
+          [month]: { ...current, conflict: action.conflict },
+        },
+      };
+    }
+    case "rebaseMonthlyReflectionDraft": {
+      const month = monthKey(action.month);
+      const current = state.monthlyReflectionDrafts[month];
+      if (!current) return state;
+      return {
+        ...state,
+        monthlyReflectionDrafts: {
+          ...state.monthlyReflectionDrafts,
+          [month]: {
+            ...current,
+            baseRevision: action.baseRevision,
+            originalReview: action.savedReview,
+            originalNextFocus: action.savedNextFocus,
+            conflict: null,
+          },
+        },
+      };
     }
     case "beginEntryEdit": {
       if (state.entryEdits[action.entryId]) return state;

@@ -6,9 +6,7 @@ use desktodo_contracts::{
     MonthCalendarRequest, MonthCalendarView, MoveEntryRequest, ReopenEntryRequest,
     SetTaskEventRequest, TaskActionOptionsRequest, TaskActionOptionsView,
 };
-use desktodo_core::{
-    parse_rapid_log, JournalEntryKind, JournalEntryLocation, JournalEntryState, JournalMonth,
-};
+use desktodo_core::{parse_rapid_log, JournalEntryKind, JournalEntryLocation, JournalMonth};
 use desktodo_storage_json::{DataMode, JournalSession, SessionError};
 use std::path::Path;
 use tauri::State;
@@ -278,12 +276,13 @@ pub(crate) fn set_task_event_with(
             if entry.kind != JournalEntryKind::Task {
                 return Err(SessionError::Rejected("只有任务可以归属事件".to_string()));
             }
-            if entry.is_migration_history()
-                || entry.migrated_from_id.is_some()
-                || entry.state == JournalEntryState::Scheduled
-            {
+            // Migration targets (`migrated_from_id`) and ordinary future
+            // tasks (`scheduled` without a migration link) are effective
+            // tasks. Only a migration history source with a live/completed
+            // migration target link is rejected.
+            if entry.is_migration_history() {
                 return Err(SessionError::Rejected(
-                    "迁移历史或已计划任务不能修改事件归属".to_string(),
+                    "迁移历史记录不能修改事件归属".to_string(),
                 ));
             }
             if let Some(event_id) = event_id {
@@ -1605,5 +1604,187 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("归属事件不存在"), "{error}");
+    }
+
+    #[test]
+    fn set_task_event_allows_migration_targets_and_scheduled_tasks_but_blocks_history() {
+        let (directory, session, _) = setup(None);
+        let base = snapshot(&session, directory.path());
+        let event_snapshot = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddRapidEntryRequest {
+                expected_revision: base.revision,
+                page_date: base.today.date.clone(),
+                kind: JournalEntryKind::Event,
+                raw_text: "年度评审".into(),
+                record_date: None,
+                collection_ids: vec![],
+                event_id: None,
+            },
+        )
+        .unwrap();
+        let event_id = event_snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.kind == JournalEntryKind::Event)
+            .unwrap()
+            .id;
+
+        // A migrated target carries migratedFromId but is still an active task.
+        let task_snapshot = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddRapidEntryRequest {
+                expected_revision: event_snapshot.revision,
+                page_date: base.today.date.clone(),
+                kind: JournalEntryKind::Task,
+                raw_text: "迁移目标任务".into(),
+                record_date: None,
+                collection_ids: vec![],
+                event_id: None,
+            },
+        )
+        .unwrap();
+        let source_id = task_snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.text == "迁移目标任务")
+            .unwrap()
+            .id;
+        let migrated = migrate_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MigrateEntryRequest {
+                expected_revision: task_snapshot.revision,
+                entry_id: source_id.to_string(),
+                destination: EntryDestination::Future {
+                    month: JournalMonth::new(2027, 1),
+                },
+            },
+        )
+        .unwrap();
+        let target = migrated
+            .entries
+            .iter()
+            .find(|entry| entry.migrated_from_id == Some(source_id))
+            .unwrap()
+            .clone();
+        assert_eq!(target.state, JournalEntryState::Open);
+        let source = migrated
+            .entries
+            .iter()
+            .find(|entry| entry.id == source_id)
+            .unwrap()
+            .clone();
+
+        let assigned = set_task_event_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            SetTaskEventRequest {
+                expected_revision: migrated.revision,
+                entry_id: target.id.to_string(),
+                event_id: Some(event_id.to_string()),
+            },
+        )
+        .unwrap();
+        let updated_target = assigned
+            .entries
+            .iter()
+            .find(|entry| entry.id == target.id)
+            .unwrap();
+        assert_eq!(updated_target.event_id, Some(event_id));
+        assert_eq!(updated_target.migrated_from_id, Some(source_id));
+        assert_eq!(updated_target.state, JournalEntryState::Open);
+        assert_eq!(updated_target.location, target.location);
+        assert_eq!(updated_target.text, target.text);
+        let stored_source = assigned
+            .entries
+            .iter()
+            .find(|entry| entry.id == source_id)
+            .unwrap();
+        assert_eq!(stored_source.migrated_to_id, Some(target.id));
+        assert_eq!(stored_source.event_id, None);
+
+        // The history source cannot change its event assignment.
+        let history_error = set_task_event_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            SetTaskEventRequest {
+                expected_revision: assigned.revision,
+                entry_id: source.id.to_string(),
+                event_id: Some(event_id.to_string()),
+            },
+        )
+        .unwrap_err();
+        assert!(history_error.contains("迁移历史"), "{history_error}");
+
+        // An ordinary task moved into the Future Log becomes Scheduled but has
+        // no migration link; it remains eligible for event assignment.
+        let plain_snapshot = add_rapid_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            AddRapidEntryRequest {
+                expected_revision: assigned.revision,
+                page_date: base.today.date.clone(),
+                kind: JournalEntryKind::Task,
+                raw_text: "未来计划任务".into(),
+                record_date: None,
+                collection_ids: vec![],
+                event_id: None,
+            },
+        )
+        .unwrap();
+        let plain_id = plain_snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.text == "未来计划任务")
+            .unwrap()
+            .id;
+        let moved = move_entry_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            MoveEntryRequest {
+                expected_revision: plain_snapshot.revision,
+                entry_id: plain_id.to_string(),
+                destination: EntryDestination::Future {
+                    month: JournalMonth::new(2027, 2),
+                },
+            },
+        )
+        .unwrap();
+        let scheduled = moved
+            .entries
+            .iter()
+            .find(|entry| entry.id == plain_id)
+            .unwrap();
+        assert_eq!(scheduled.state, JournalEntryState::Scheduled);
+        assert_eq!(scheduled.migrated_from_id, None);
+        assert_eq!(scheduled.migrated_to_id, None);
+        let scheduled_assigned = set_task_event_with(
+            &session,
+            directory.path(),
+            DataMode::Test,
+            SetTaskEventRequest {
+                expected_revision: moved.revision,
+                entry_id: plain_id.to_string(),
+                event_id: Some(event_id.to_string()),
+            },
+        )
+        .unwrap();
+        let scheduled = scheduled_assigned
+            .entries
+            .iter()
+            .find(|entry| entry.id == plain_id)
+            .unwrap();
+        assert_eq!(scheduled.state, JournalEntryState::Scheduled);
+        assert_eq!(scheduled.event_id, Some(event_id));
     }
 }
