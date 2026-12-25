@@ -1,4 +1,5 @@
 use desktodo_storage_json::DataMode;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -21,40 +22,91 @@ pub struct DataPlan {
     pub use_instance_lock: bool,
 }
 
+#[derive(Clone, Debug)]
+enum PathStep {
+    Prefix(std::ffi::OsString),
+    Root,
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+fn push_steps(steps: &mut VecDeque<PathStep>, path: &Path) {
+    let mut parsed: Vec<PathStep> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => Some(PathStep::Prefix(prefix.as_os_str().to_os_string())),
+            Component::RootDir => Some(PathStep::Root),
+            Component::ParentDir => Some(PathStep::Parent),
+            Component::Normal(part) => Some(PathStep::Normal(part.to_os_string())),
+            Component::CurDir => None,
+        })
+        .collect();
+    parsed.reverse();
+    for step in parsed {
+        steps.push_front(step);
+    }
+}
+
 /// Resolves an absolute path left-to-right, following symlinks at the moment
-/// each component is visited. Processing `..` only after resolving earlier
-/// components prevents a symlink plus `..` from aliasing a protected path.
+/// each component is visited, including symlinks that are not dangling and
+/// components that do not exist yet. Processing `..` only after resolving
+/// earlier components prevents a symlink plus `..` from aliasing another path.
 fn normalize_path(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
+    let mut steps = VecDeque::new();
+    push_steps(&mut steps, &absolute);
     let mut resolved = PathBuf::new();
     let mut rooted = false;
-    for component in absolute.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                resolved.push(prefix.as_os_str());
+    let mut symlink_hops = 0usize;
+    while let Some(step) = steps.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => {
+                resolved.push(prefix);
+            }
+            PathStep::Root => {
+                resolved.push(Component::RootDir.as_os_str());
                 rooted = true;
             }
-            Component::RootDir => {
-                resolved.push(component.as_os_str());
-                rooted = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
+            PathStep::Parent => {
                 if rooted {
                     let _ = resolved.pop();
                 } else {
                     resolved.push("..");
                 }
             }
-            Component::Normal(part) => {
-                resolved.push(part);
-                if let Ok(canonical) = fs::canonicalize(&resolved) {
-                    resolved = canonical;
-                    rooted = resolved.has_root();
+            PathStep::Normal(part) => {
+                let candidate = resolved.join(&part);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() && symlink_hops < 40 => {
+                        symlink_hops += 1;
+                        match fs::read_link(&candidate) {
+                            Ok(target) => {
+                                if target.is_absolute() {
+                                    resolved.clear();
+                                    rooted = false;
+                                }
+                                push_steps(&mut steps, &target);
+                            }
+                            Err(_) => {
+                                resolved.push(part);
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        if let Ok(canonical) = fs::canonicalize(&candidate) {
+                            resolved = canonical;
+                            rooted = resolved.has_root();
+                        } else {
+                            resolved.push(part);
+                        }
+                    }
+                    Err(_) => {
+                        resolved.push(part);
+                    }
                 }
             }
         }
@@ -62,21 +114,73 @@ fn normalize_path(path: &Path) -> PathBuf {
     resolved
 }
 
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let normalized = normalize_path(path);
-    let text = normalized.to_string_lossy().replace('\\', "/");
+    let mut text = normalized.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = text.strip_prefix("//?/") {
+        text = stripped.to_string();
+    }
     if cfg!(windows) {
-        text.to_ascii_lowercase()
+        text = text.to_ascii_lowercase();
+    }
+    while text.len() > 1
+        && text.ends_with('/')
+        && !(cfg!(windows) && text.len() == 3 && text.ends_with(":/"))
+    {
+        text.pop();
+    }
+    text
+}
+
+pub(crate) fn is_same_or_inside(candidate: &str, protected: &str) -> bool {
+    if candidate == protected {
+        return true;
+    }
+    if protected.ends_with('/') {
+        candidate.starts_with(protected)
     } else {
-        text
+        candidate
+            .strip_prefix(protected)
+            .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
-fn is_same_or_inside(candidate: &str, protected: &str) -> bool {
-    candidate == protected
-        || candidate
-            .strip_prefix(protected)
-            .is_some_and(|rest| rest.starts_with('/'))
+pub(crate) fn directory_path_is_outside_preview(path: &Path, preview_root: &Path) -> bool {
+    !is_same_or_inside(&path_key(path), &path_key(preview_root))
+}
+
+/// Settings writes must judge the directory that actually holds the temporary
+/// file and the final directory entry being replaced. A symlinked settings
+/// path is never overwritten (neither the link nor its target may change),
+/// and unresolved paths are treated as unsafe rather than guessed.
+pub(crate) fn settings_path_is_outside_preview(path: &Path, preview_root: &Path) -> bool {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let Some(file_name) = absolute.file_name() else {
+        return false;
+    };
+    if file_name == "." || file_name == ".." {
+        return false;
+    }
+    let Some(parent) = absolute.parent() else {
+        return false;
+    };
+    let resolved_parent = normalize_path(parent);
+    let parent_key = path_key(&resolved_parent);
+    let preview_key = path_key(preview_root);
+    if is_same_or_inside(&parent_key, &preview_key) {
+        return false;
+    }
+    let entry = resolved_parent.join(file_name);
+    match fs::symlink_metadata(&entry) {
+        Ok(metadata) if metadata.file_type().is_symlink() => false,
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 /// Swift's user data directories are never valid test targets. The paths are
@@ -176,7 +280,7 @@ fn choose_readonly_settings_path(
     candidates.extend(fallback_roots.iter().map(|root| root.join(&file_name)));
     candidates
         .into_iter()
-        .find(|candidate| !is_same_or_inside(&path_key(candidate), &preview_key))
+        .find(|candidate| settings_path_is_outside_preview(candidate, preview_dir))
 }
 
 impl DataPlan {
@@ -284,6 +388,7 @@ impl DataPlan {
     /// `JournalSession` has acquired its instance lock. Read-only preview
     /// never creates directories, files, locks or backups.
     /// Stable mode name used to isolate single-instance keys per data mode.
+    /// Stable mode name used to isolate single-instance keys per data mode.
     pub fn mode_key(&self) -> &'static str {
         match self.mode {
             DataMode::Production => "production",
@@ -291,6 +396,10 @@ impl DataPlan {
             DataMode::Test => "test",
             DataMode::ReadOnlyPreview => "readonly",
         }
+    }
+
+    pub fn preview_scope(&self) -> Option<PathBuf> {
+        self.read_only.then(|| self.directory.clone())
     }
 
     pub fn prepare(&self) -> Result<(), String> {
@@ -720,6 +829,96 @@ mod tests {
             choose_readonly_settings_path(&app_dir, &root, std::slice::from_ref(&fallback)),
             None
         );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn readonly_settings_path_selection_handles_roots_same_dir_all_covered_aliases_and_missing_paths(
+    ) {
+        let root = temp_root("readonly-path-matrix");
+        let app_dir = root.join("app-missing");
+        let fallback = root.join("fallback-missing");
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                choose_readonly_settings_path(
+                    &app_dir,
+                    Path::new("/"),
+                    std::slice::from_ref(&fallback)
+                ),
+                None,
+                "a volume-root preview covers every absolute candidate path"
+            );
+            assert!(
+                is_same_or_inside(
+                    &path_key(&app_dir.join("settings.json")),
+                    &path_key(Path::new("/"))
+                ),
+                "volume root must contain descendants in path judgments"
+            );
+        }
+
+        // Final candidate path is missing as well as its parent; the preview
+        // is a missing sibling outside that parent, so the settings path is
+        // still provably outside the preview scope.
+        let missing_preview = root.join("preview-missing");
+        let selected = choose_readonly_settings_path(
+            &app_dir,
+            &missing_preview,
+            std::slice::from_ref(&fallback),
+        )
+        .expect("missing final path outside missing preview must be selectable");
+        assert!(selected.starts_with(&app_dir));
+        assert!(!selected.exists());
+        assert_eq!(
+            choose_readonly_settings_path(&app_dir, &root, &[app_dir.clone(), fallback.clone()]),
+            None,
+            "preview containing all candidate roots degrades to memory-only"
+        );
+
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&fallback).unwrap();
+        let same_dir =
+            choose_readonly_settings_path(&app_dir, &app_dir, std::slice::from_ref(&fallback))
+                .expect("fallback outside preview");
+        assert!(same_dir.starts_with(&fallback));
+        assert!(!settings_path_is_outside_preview(
+            &app_dir.join("settings.json"),
+            &app_dir
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let alias = root.join("preview-alias");
+            symlink(&app_dir, &alias).unwrap();
+            let aliased =
+                choose_readonly_settings_path(&app_dir, &alias, std::slice::from_ref(&fallback))
+                    .expect("alias must behave like the preview directory");
+            assert_eq!(aliased, same_dir);
+            let target = root.join("outside-target.json");
+            fs::write(&target, b"keep").unwrap();
+            let hash = fnv1a64(path_key(&missing_preview).as_bytes());
+            let linked_settings =
+                app_dir.join(format!("readonly-preview-settings-{hash:016x}.json"));
+            symlink(&target, &linked_settings).unwrap();
+            let after_link = choose_readonly_settings_path(
+                &app_dir,
+                &missing_preview,
+                std::slice::from_ref(&fallback),
+            )
+            .expect("symlinked final settings path must be skipped");
+            assert!(
+                after_link.starts_with(&fallback),
+                "a symlinked settings entry must not be selected for replacement"
+            );
+            assert!(!settings_path_is_outside_preview(
+                &linked_settings,
+                &missing_preview
+            ));
+        }
+
         fs::remove_dir_all(root).ok();
     }
 }

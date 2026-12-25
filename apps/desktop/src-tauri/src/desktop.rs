@@ -1,5 +1,5 @@
 use crate::settings::{normalize_font_scale, SettingsStore, FONT_SCALE_DEFAULT, FONT_SCALE_STEP};
-use crate::single_instance::InstanceGuard;
+use crate::single_instance::{ActivationReport, ActivationResult, InstanceGuard};
 use crate::window_layout::{
     best_monitor_index, refit_frame, reset_position_frame, reset_size_frame, resolve_initial_frame,
     MonitorArea, PixelRect, DEFAULT_HEIGHT_LOGICAL, DEFAULT_WIDTH_LOGICAL, MIN_HEIGHT_LOGICAL,
@@ -13,7 +13,7 @@ use desktodo_contracts::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::menu::{
@@ -44,6 +44,8 @@ const MENU_ID_FONT_DECREASE: &str = "desktop-font-decrease";
 const MENU_ID_FONT_RESET: &str = "desktop-font-reset";
 
 const GEOMETRY_DEBOUNCE: Duration = Duration::from_millis(250);
+const GEOMETRY_CONFIRM_TIMEOUT: Duration = Duration::from_millis(450);
+const GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const TRAY_TOOLTIP: &str = "Desk Todo";
 const TRAY_TOOLTIP_PINNED: &str = "Desk Todo · 已置顶";
 
@@ -88,17 +90,42 @@ enum GeometryMessage {
     Stop,
 }
 
+type GeometryNotifier = Arc<dyn Fn(&SettingsStore) + Send + Sync>;
+
+fn save_geometry_frame(
+    settings: &Arc<SettingsStore>,
+    notifier: &Arc<Mutex<Option<GeometryNotifier>>>,
+    frame: WindowFrameState,
+) {
+    let before_error = settings.last_error();
+    settings.set_frame(Some(frame));
+    let after_error = settings.last_error();
+    if before_error != after_error {
+        let callback = notifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback(settings);
+        }
+    }
+}
+
 /// Debounces position/size writes off the UI thread. Every write still goes
 /// through `SettingsStore`'s atomic temp-file rename, and Flush/Stop make
-/// hide/quit deterministic.
+/// hide/quit deterministic. Background write failures and recoveries notify
+/// the frontend through the same settings-changed event as other settings.
 struct GeometrySaver {
     tx: Mutex<mpsc::Sender<GeometryMessage>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    notifier: Arc<Mutex<Option<GeometryNotifier>>>,
 }
 
 impl GeometrySaver {
     fn new(settings: Arc<SettingsStore>) -> Self {
         let (tx, rx) = mpsc::channel::<GeometryMessage>();
+        let notifier: Arc<Mutex<Option<GeometryNotifier>>> = Arc::new(Mutex::new(None));
+        let thread_notifier = Arc::clone(&notifier);
         let join = thread::Builder::new()
             .name("desktodo-geometry".into())
             .spawn(move || {
@@ -122,7 +149,7 @@ impl GeometrySaver {
                     match message {
                         None => {
                             if let Some(frame) = pending.take() {
-                                settings.set_frame(Some(frame));
+                                save_geometry_frame(&settings, &thread_notifier, frame);
                             }
                             deadline = None;
                         }
@@ -132,14 +159,14 @@ impl GeometrySaver {
                         }
                         Some(GeometryMessage::Flush(ack)) => {
                             if let Some(frame) = pending.take() {
-                                settings.set_frame(Some(frame));
+                                save_geometry_frame(&settings, &thread_notifier, frame);
                             }
                             deadline = None;
                             let _ = ack.send(());
                         }
                         Some(GeometryMessage::Stop) => {
                             if let Some(frame) = pending.take() {
-                                settings.set_frame(Some(frame));
+                                save_geometry_frame(&settings, &thread_notifier, frame);
                             }
                             break;
                         }
@@ -150,7 +177,15 @@ impl GeometrySaver {
         Self {
             tx: Mutex::new(tx),
             join: Mutex::new(Some(join)),
+            notifier,
         }
+    }
+
+    fn set_notifier(&self, notifier: GeometryNotifier) {
+        *self
+            .notifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(notifier);
     }
 
     fn queue(&self, frame: WindowFrameState) {
@@ -214,13 +249,18 @@ pub struct DesktopState {
     tray: Mutex<Option<TrayIcon<Wry>>>,
     tray_pin_item: Mutex<Option<CheckMenuItem<Wry>>>,
     geometry: GeometrySaver,
+    geometry_event: (Mutex<u64>, Condvar),
     last_monitor_signature: Mutex<Option<Vec<MonitorSignature>>>,
     _instance_guard: Mutex<Option<InstanceGuard>>,
 }
 
 impl DesktopState {
-    pub fn new(settings_path: Option<PathBuf>, guard: Option<InstanceGuard>) -> Arc<Self> {
-        let settings = Arc::new(SettingsStore::load(settings_path));
+    pub fn new(
+        settings_path: Option<PathBuf>,
+        preview_scope: Option<PathBuf>,
+        guard: Option<InstanceGuard>,
+    ) -> Arc<Self> {
+        let settings = Arc::new(SettingsStore::load_scoped(settings_path, preview_scope));
         let geometry = GeometrySaver::new(Arc::clone(&settings));
         Arc::new(Self {
             settings,
@@ -230,6 +270,7 @@ impl DesktopState {
             tray: Mutex::new(None),
             tray_pin_item: Mutex::new(None),
             geometry,
+            geometry_event: (Mutex::new(0), Condvar::new()),
             last_monitor_signature: Mutex::new(None),
             _instance_guard: Mutex::new(guard),
         })
@@ -241,6 +282,28 @@ impl DesktopState {
 
     pub fn settings_view(&self) -> DesktopSettingsView {
         self.settings.view(self.tray_available())
+    }
+
+    fn notify_geometry_event(&self) {
+        let (lock, condvar) = &self.geometry_event;
+        let mut generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *generation = generation.wrapping_add(1);
+        condvar.notify_all();
+    }
+
+    fn release_instance_guard(&self) {
+        let guard = self
+            ._instance_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(guard);
+    }
+
+    fn wait_geometry_event(&self, timeout: Duration) {
+        let (lock, condvar) = &self.geometry_event;
+        let generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = condvar.wait_timeout(generation, timeout);
     }
 }
 
@@ -282,19 +345,28 @@ fn monitor_areas_with_primary(window: &WebviewWindow) -> (Vec<MonitorArea>, Opti
     (areas, primary_index)
 }
 
+fn valid_geometry_sample(rect: &PixelRect, scale_factor: f64) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
+        && scale_factor.is_finite()
+        && (0.25..=8.0).contains(&scale_factor)
+}
+
 fn current_rect(window: &WebviewWindow) -> Option<(PixelRect, f64)> {
     let position = window.outer_position().ok()?;
     let size = window.inner_size().ok()?;
     let scale_factor = window.scale_factor().ok()?;
-    Some((
-        PixelRect {
-            x: f64::from(position.x),
-            y: f64::from(position.y),
-            width: f64::from(size.width),
-            height: f64::from(size.height),
-        },
-        scale_factor,
-    ))
+    let rect = PixelRect {
+        x: f64::from(position.x),
+        y: f64::from(position.y),
+        width: f64::from(size.width),
+        height: f64::from(size.height),
+    };
+    valid_geometry_sample(&rect, scale_factor).then_some((rect, scale_factor))
 }
 
 fn frame_for_rect(rect: PixelRect, scale_factor: f64) -> WindowFrameState {
@@ -307,7 +379,53 @@ fn frame_for_rect(rect: PixelRect, scale_factor: f64) -> WindowFrameState {
     }
 }
 
-fn apply_rect_with<S, P>(rect: &PixelRect, set_size: S, set_position: P) -> Result<(), String>
+#[derive(Clone, Debug, Default)]
+struct GeometryApplyResult {
+    size_error: Option<String>,
+    position_error: Option<String>,
+}
+
+impl GeometryApplyResult {
+    #[cfg(test)]
+    fn from_result(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::default(),
+            Err(error) => Self {
+                size_error: Some(error),
+                position_error: None,
+            },
+        }
+    }
+
+    fn expects_size(&self) -> bool {
+        self.size_error.is_none()
+    }
+
+    fn expects_position(&self) -> bool {
+        self.position_error.is_none()
+    }
+
+    fn expects_any(&self) -> bool {
+        self.expects_size() || self.expects_position()
+    }
+
+    fn combined_error(&self) -> Option<String> {
+        let mut errors = Vec::new();
+        if let Some(error) = &self.size_error {
+            errors.push(error.clone());
+        }
+        if let Some(error) = &self.position_error {
+            errors.push(error.clone());
+        }
+        (!errors.is_empty()).then(|| errors.join("；"))
+    }
+}
+
+fn apply_rect_with_parts<S, P>(
+    rect: &PixelRect,
+    set_size: S,
+    set_position: P,
+) -> GeometryApplyResult
 where
     S: FnOnce(PhysicalSize<u32>) -> Result<(), String>,
     P: FnOnce(PhysicalPosition<i32>) -> Result<(), String>,
@@ -316,22 +434,31 @@ where
     let height = rect.height.round().max(1.0) as u32;
     let x = rect.x.round() as i32;
     let y = rect.y.round() as i32;
-    let mut errors = Vec::new();
-    if let Err(error) = set_size(PhysicalSize::new(width, height)) {
-        errors.push(format!("调整窗口大小失败：{error}"));
-    }
-    if let Err(error) = set_position(PhysicalPosition::new(x, y)) {
-        errors.push(format!("调整窗口位置失败：{error}"));
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("；"))
+    let size_error = set_size(PhysicalSize::new(width, height))
+        .err()
+        .map(|error| format!("调整窗口大小失败：{error}"));
+    let position_error = set_position(PhysicalPosition::new(x, y))
+        .err()
+        .map(|error| format!("调整窗口位置失败：{error}"));
+    GeometryApplyResult {
+        size_error,
+        position_error,
     }
 }
 
-fn apply_rect(window: &WebviewWindow, rect: &PixelRect) -> Result<(), String> {
-    apply_rect_with(
+#[cfg(test)]
+fn apply_rect_with<S, P>(rect: &PixelRect, set_size: S, set_position: P) -> Result<(), String>
+where
+    S: FnOnce(PhysicalSize<u32>) -> Result<(), String>,
+    P: FnOnce(PhysicalPosition<i32>) -> Result<(), String>,
+{
+    apply_rect_with_parts(rect, set_size, set_position)
+        .combined_error()
+        .map_or(Ok(()), Err)
+}
+
+fn apply_rect_parts(window: &WebviewWindow, rect: &PixelRect) -> GeometryApplyResult {
+    apply_rect_with_parts(
         rect,
         |size| window.set_size(size).map_err(|error| error.to_string()),
         |position| {
@@ -342,43 +469,74 @@ fn apply_rect(window: &WebviewWindow, rect: &PixelRect) -> Result<(), String> {
     )
 }
 
+fn apply_rect(window: &WebviewWindow, rect: &PixelRect) -> Result<(), String> {
+    apply_rect_parts(window, rect)
+        .combined_error()
+        .map_or(Ok(()), Err)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct GeometryOutcome {
     frame: Option<WindowFrameState>,
     error: Option<String>,
 }
 
-fn frame_matches_desired(desired: &PixelRect, frame: &WindowFrameState) -> bool {
+fn frame_matches_size(desired: &PixelRect, frame: &WindowFrameState) -> bool {
+    let tolerance = 2.0;
+    (desired.width.round().max(1.0) - frame.width).abs() <= tolerance
+        && (desired.height.round().max(1.0) - frame.height).abs() <= tolerance
+}
+
+fn frame_matches_position(desired: &PixelRect, frame: &WindowFrameState) -> bool {
     let tolerance = 2.0;
     (desired.x.round() - frame.x).abs() <= tolerance
         && (desired.y.round() - frame.y).abs() <= tolerance
-        && (desired.width.round().max(1.0) - frame.width).abs() <= tolerance
-        && (desired.height.round().max(1.0) - frame.height).abs() <= tolerance
 }
 
 /// The only frame eligible for persistence is the one read back from the real
 /// window. A failed or ignored geometry request keeps that actual frame (and
 /// therefore never records the unconfirmed target) while surfacing an explicit
-/// error for command feedback / logging.
-fn geometry_outcome(
+/// error for command feedback / logging. Size and position are reported
+/// separately so partial success preserves the axis that did take effect.
+fn geometry_outcome_with_apply(
     desired: &PixelRect,
-    apply: Result<(), String>,
+    apply: &GeometryApplyResult,
     actual: Option<(PixelRect, f64)>,
 ) -> GeometryOutcome {
-    let frame = actual.map(|(rect, scale)| frame_for_rect(rect, scale));
+    let frame = actual
+        .filter(|(rect, scale)| valid_geometry_sample(rect, *scale))
+        .map(|(rect, scale)| frame_for_rect(rect, scale));
     let mut errors = Vec::new();
-    if let Err(error) = apply {
-        errors.push(error);
+    if let Some(error) = &apply.size_error {
+        errors.push(error.clone());
+    }
+    if let Some(error) = &apply.position_error {
+        errors.push(error.clone());
     }
     match &frame {
         None => errors.push("无法读取窗口实际几何".to_string()),
-        Some(frame) if errors.is_empty() && !frame_matches_desired(desired, frame) => {
-            errors.push(format!(
-                "窗口管理器未应用目标窗口几何（当前 {}×{} @ {},{}）",
-                frame.width as i64, frame.height as i64, frame.x as i64, frame.y as i64
-            ));
+        Some(frame) => {
+            let size_matches = frame_matches_size(desired, frame);
+            let position_matches = frame_matches_position(desired, frame);
+            if !size_matches && !position_matches {
+                if apply.expects_any() {
+                    errors.push(format!(
+                        "窗口管理器未应用目标窗口几何（当前 {}×{} @ {},{}）",
+                        frame.width as i64, frame.height as i64, frame.x as i64, frame.y as i64
+                    ));
+                }
+            } else if !size_matches && apply.expects_size() {
+                errors.push(format!(
+                    "窗口管理器未应用目标窗口大小（当前 {}×{}）",
+                    frame.width as i64, frame.height as i64
+                ));
+            } else if !position_matches && apply.expects_position() {
+                errors.push(format!(
+                    "窗口管理器未应用目标窗口位置（当前 @ {},{}）",
+                    frame.x as i64, frame.y as i64
+                ));
+            }
         }
-        Some(_) => {}
     }
     GeometryOutcome {
         frame,
@@ -388,6 +546,82 @@ fn geometry_outcome(
             Some(errors.join("；"))
         },
     }
+}
+
+#[cfg(test)]
+fn geometry_outcome(
+    desired: &PixelRect,
+    apply: Result<(), String>,
+    actual: Option<(PixelRect, f64)>,
+) -> GeometryOutcome {
+    geometry_outcome_with_apply(desired, &GeometryApplyResult::from_result(apply), actual)
+}
+
+fn sample_matches_expected_axes(
+    desired: &PixelRect,
+    apply: &GeometryApplyResult,
+    sample: (PixelRect, f64),
+) -> bool {
+    let frame = frame_for_rect(sample.0, sample.1);
+    (!apply.expects_size() || frame_matches_size(desired, &frame))
+        && (!apply.expects_position() || frame_matches_position(desired, &frame))
+}
+
+/// Waits for the window manager to apply a submitted geometry within the
+/// deadline, using window events or bounded rechecks rather than trusting the
+/// first immediate readback. Partial success waits only for the axes whose
+/// request succeeded; the latest actual readback is returned for persistence.
+fn confirm_geometry_with<R, W>(
+    desired: &PixelRect,
+    apply: GeometryApplyResult,
+    mut read_actual: R,
+    mut wait: W,
+    deadline: Instant,
+    poll_interval: Duration,
+) -> GeometryOutcome
+where
+    R: FnMut() -> Option<(PixelRect, f64)>,
+    W: FnMut(Duration),
+{
+    let mut last_sample;
+    loop {
+        let sample = read_actual().filter(|(rect, scale)| valid_geometry_sample(rect, *scale));
+        last_sample = sample;
+        if let Some(sample) = sample {
+            if sample_matches_expected_axes(desired, &apply, sample) {
+                return geometry_outcome_with_apply(desired, &apply, Some(sample));
+            }
+        }
+        if !apply.expects_any() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        wait(poll_interval.min(deadline.saturating_duration_since(now)));
+    }
+    geometry_outcome_with_apply(desired, &apply, last_sample)
+}
+
+fn apply_and_confirm_rect(
+    window: &WebviewWindow,
+    state: Option<&Arc<DesktopState>>,
+    desired: &PixelRect,
+) -> GeometryOutcome {
+    let apply = apply_rect_parts(window, desired);
+    let deadline = Instant::now() + GEOMETRY_CONFIRM_TIMEOUT;
+    confirm_geometry_with(
+        desired,
+        apply,
+        || current_rect(window),
+        |duration| match state {
+            Some(state) => state.wait_geometry_event(duration),
+            None => thread::sleep(duration),
+        },
+        deadline,
+        GEOMETRY_POLL_INTERVAL,
+    )
 }
 
 fn persist_geometry_outcome(state: &Arc<DesktopState>, outcome: &GeometryOutcome) {
@@ -401,8 +635,7 @@ fn apply_and_persist_rect(
     state: &Arc<DesktopState>,
     desired: &PixelRect,
 ) -> Result<(), String> {
-    let apply = apply_rect(window, desired);
-    let outcome = geometry_outcome(desired, apply, current_rect(window));
+    let outcome = apply_and_confirm_rect(window, Some(state), desired);
     persist_geometry_outcome(state, &outcome);
     outcome.error.map_or(Ok(()), Err)
 }
@@ -800,24 +1033,35 @@ fn ensure_window_visible(window: &WebviewWindow, state: &Arc<DesktopState>) {
 pub fn initialize(
     app: &mut tauri::App,
     settings_path: Option<PathBuf>,
+    preview_scope: Option<PathBuf>,
     guard: Option<InstanceGuard>,
 ) -> Result<Arc<DesktopState>, String> {
-    let state = DesktopState::new(settings_path, guard);
+    let state = DesktopState::new(settings_path, preview_scope, guard);
     app.manage(Arc::clone(&state));
     let window = main_webview(app.handle()).ok_or_else(|| "未找到主窗口".to_string())?;
     let target_rect = restore_window(app, &window, &state)?;
     let menu = build_app_menu(app)?;
     app.set_menu(menu).map_err(|error| error.to_string())?;
     build_tray(app, &state);
+    let weak_state = Arc::downgrade(&state);
+    let notifier_handle = app.handle().clone();
+    state.geometry.set_notifier(Arc::new(move |_settings| {
+        if let Some(state) = weak_state.upgrade() {
+            let view = state.settings_view();
+            emit_settings_changed(&notifier_handle, &view);
+        }
+    }));
     #[cfg(target_os = "macos")]
     {
         let _ = app.show();
     }
     let _ = window.show();
     if current_rect(&window).map_or(true, |(actual, _)| actual != target_rect) {
-        if let Err(error) = apply_rect(&window, &target_rect) {
+        if let Err(error) = apply_and_persist_rect(&window, &state, &target_rect) {
             eprintln!("无法恢复窗口几何，将保留系统实际位置：{error}");
         }
+    } else {
+        persist_actual_window_frame(&window, &state);
     }
     let persisted = state.settings.get();
     if let Err(error) = window.set_always_on_top(persisted.pinned) {
@@ -826,9 +1070,6 @@ pub fn initialize(
         sync_tray_pin_indicator(&state, updated.pinned);
     }
     let _ = window.set_focus();
-    // Persist only the frame read back from the real window, never the
-    // unconfirmed target computed above.
-    persist_actual_window_frame(&window, &state);
     state.geometry_ready.store(true, Ordering::SeqCst);
     start_display_watch(app.handle().clone(), Arc::clone(&state));
     Ok(state)
@@ -876,56 +1117,144 @@ fn schedule_screen_refit(app: &AppHandle, state: &Arc<DesktopState>) {
         });
 }
 
+fn show_and_confirm_reachable<M, U, B, S, A, V, N>(
+    is_minimized: M,
+    unminimize: U,
+    before_show: B,
+    show: S,
+    after_show: A,
+    is_visible: V,
+    is_minimized_after: N,
+) -> Result<(), String>
+where
+    M: FnOnce() -> Result<bool, String>,
+    U: FnOnce() -> Result<(), String>,
+    B: FnOnce(),
+    S: FnOnce() -> Result<(), String>,
+    A: FnOnce(),
+    V: FnOnce() -> Result<bool, String>,
+    N: FnOnce() -> Result<bool, String>,
+{
+    if is_minimized()? {
+        unminimize()?;
+    }
+    before_show();
+    show()?;
+    after_show();
+    let visible = is_visible()?;
+    let minimized = is_minimized_after()?;
+    if !visible || minimized {
+        return Err(format!(
+            "主窗口尚未恢复可见可到达（visible={visible}, minimized={minimized}）"
+        ));
+    }
+    Ok(())
+}
+
 /// Shows and focuses the main window (from Dock reopen, tray, menu, or a
 /// duplicate launch). If the window ended up outside every monitor's work
-/// area it is first refitted onto the primary monitor.
-pub fn show_main_window(app: &AppHandle) {
-    let Some(window) = main_webview(app) else {
-        return;
-    };
+/// area it is first refitted onto the primary monitor. Returns `Ok` only
+/// when the existing window is confirmed visible and not minimized; focus is
+/// reported separately because some platforms block focus stealing.
+fn show_main_window_checked(app: &AppHandle) -> ActivationResult {
     let state = desktop_state(app);
+    if let Some(state) = &state {
+        if state.quitting.load(Ordering::SeqCst) {
+            return Err("主实例正在退出".to_string());
+        }
+    }
+    let window = main_webview(app).ok_or_else(|| "主窗口尚未就绪".to_string())?;
     #[cfg(target_os = "macos")]
     {
-        let _ = app.show();
+        app.show()
+            .map_err(|error| format!("显示应用失败：{error}"))?;
     }
-    let _ = window.unminimize();
-    if let Some(state) = &state {
-        ensure_window_visible(&window, state);
-    }
-    // AppKit can reposition a window that was ordered out when it is ordered
-    // back in (notably when the app is re-activated). Remember the intended
-    // frame and re-apply it if the compositor moved the window on show.
-    let intended = current_rect(&window);
-    let _ = window.show();
-    if let Some(state) = &state {
-        // Keep the persisted always-on-top level across hide/reopen even if a
-        // platform resets window levels when ordering a hidden window back in.
-        let pinned = state.settings.get().pinned;
-        if let Err(error) = window.set_always_on_top(pinned) {
-            eprintln!("无法恢复始终置顶状态：{error}");
-            state.settings.update(|settings| settings.pinned = false);
-        }
-        sync_tray_pin_indicator(state, state.settings.get().pinned);
-        let view = state.settings_view();
-        emit_settings_changed(app, &view);
-    }
-    let _ = window.set_focus();
-    if let Some((intended_rect, intended_scale)) = intended {
-        let after_show = current_rect(&window);
-        if after_show.map_or(true, |(actual, _)| actual != intended_rect) {
-            let apply = apply_rect(&window, &intended_rect);
-            let outcome = geometry_outcome(&intended_rect, apply, current_rect(&window));
+    let intended: std::cell::Cell<Option<(PixelRect, f64)>> = std::cell::Cell::new(None);
+    show_and_confirm_reachable(
+        || {
+            window
+                .is_minimized()
+                .map_err(|error| format!("无法读取窗口最小化状态：{error}"))
+        },
+        || {
+            window
+                .unminimize()
+                .map_err(|error| format!("取消最小化失败：{error}"))
+        },
+        || {
             if let Some(state) = &state {
-                persist_geometry_outcome(state, &outcome);
+                ensure_window_visible(&window, state);
             }
-            if let Some(error) = outcome.error {
-                eprintln!("重新显示窗口后未能恢复原几何：{error}");
+            // AppKit can reposition a window that was ordered out when it is
+            // ordered back in (notably when the app is re-activated). Remember
+            // the intended frame and re-apply it if the compositor moved the
+            // window on show.
+            intended.set(current_rect(&window));
+        },
+        || {
+            window
+                .show()
+                .map_err(|error| format!("显示主窗口失败：{error}"))
+        },
+        || {
+            if let Some(state) = &state {
+                // Keep the persisted always-on-top level across hide/reopen
+                // even if a platform resets window levels when ordering a
+                // hidden window back in.
+                let pinned = state.settings.get().pinned;
+                if let Err(error) = window.set_always_on_top(pinned) {
+                    eprintln!("无法恢复始终置顶状态：{error}");
+                    state.settings.update(|settings| settings.pinned = false);
+                }
+                sync_tray_pin_indicator(state, state.settings.get().pinned);
+                let view = state.settings_view();
+                emit_settings_changed(app, &view);
             }
-        } else if let (Some(state), Some((_, actual_scale))) = (&state, after_show) {
-            if (actual_scale - intended_scale).abs() > 1e-6 {
-                persist_actual_window_frame(&window, state);
+            if let Some((intended_rect, intended_scale)) = intended.get() {
+                let after_show = current_rect(&window);
+                if after_show.map_or(true, |(actual, _)| actual != intended_rect) {
+                    let outcome = apply_and_confirm_rect(&window, state.as_ref(), &intended_rect);
+                    if let Some(state) = &state {
+                        persist_geometry_outcome(state, &outcome);
+                    }
+                    if let Some(error) = outcome.error {
+                        eprintln!("重新显示窗口后未能恢复原几何：{error}");
+                    }
+                } else if let (Some(state), Some((_, actual_scale))) = (&state, after_show) {
+                    if (actual_scale - intended_scale).abs() > 1e-6 {
+                        persist_actual_window_frame(&window, state);
+                    }
+                }
             }
+        },
+        || {
+            window
+                .is_visible()
+                .map_err(|error| format!("无法确认主窗口可见状态：{error}"))
+        },
+        || {
+            window
+                .is_minimized()
+                .map_err(|error| format!("无法确认主窗口最小化状态：{error}"))
+        },
+    )?;
+    let focused = match window.set_focus() {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("主窗口已恢复可见，但未能获取焦点：{error}");
+            false
         }
+    };
+    Ok(ActivationReport { focused })
+}
+
+pub fn activate_main_window(app: &AppHandle) -> ActivationResult {
+    show_main_window_checked(app)
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    if let Err(error) = show_main_window_checked(app) {
+        eprintln!("无法显示主窗口：{error}");
     }
 }
 
@@ -962,6 +1291,7 @@ pub fn quit_app(app: &AppHandle, state: &Arc<DesktopState>) {
         persist_window_frame_sync(&window, state);
     }
     state.geometry.shutdown();
+    state.release_instance_guard();
     app.exit(0);
 }
 
@@ -1040,6 +1370,37 @@ pub fn reset_window_size(
         .map_err(|error| format!("无法恢复默认窗口大小：{error}"))
 }
 
+fn confirm_actual_readback<R, W>(
+    mut read_actual: R,
+    mut wait: W,
+    deadline: Instant,
+    poll_interval: Duration,
+    settle_first: bool,
+) -> Option<(PixelRect, f64)>
+where
+    R: FnMut() -> Option<(PixelRect, f64)>,
+    W: FnMut(Duration),
+{
+    if settle_first {
+        let now = Instant::now();
+        if now < deadline {
+            wait(poll_interval.min(deadline.saturating_duration_since(now)));
+        }
+    }
+    loop {
+        if let Some(sample) = read_actual() {
+            if valid_geometry_sample(&sample.0, sample.1) {
+                return Some(sample);
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        wait(poll_interval.min(deadline.saturating_duration_since(now)));
+    }
+}
+
 pub fn reset_window_position(
     app: &AppHandle,
     state: &Arc<DesktopState>,
@@ -1054,9 +1415,20 @@ pub fn reset_window_position(
             .center()
             .map_err(|error| format!("居中窗口失败：{error}"))
             .and_then(|()| {
-                persist_actual_window_frame(&window, state)
-                    .map(|_| ())
-                    .ok_or_else(|| "无法读取窗口实际位置".to_string())
+                let deadline = Instant::now() + GEOMETRY_CONFIRM_TIMEOUT;
+                match confirm_actual_readback(
+                    || current_rect(&window),
+                    |duration| state.wait_geometry_event(duration),
+                    deadline,
+                    GEOMETRY_POLL_INTERVAL,
+                    true,
+                ) {
+                    Some((rect, scale)) => {
+                        state.geometry.flush_frame(frame_for_rect(rect, scale));
+                        Ok(())
+                    }
+                    None => Err("无法读取窗口实际位置".to_string()),
+                }
             })
     };
     let view = state.settings_view();
@@ -1164,11 +1536,13 @@ pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             hide_main_window(app);
         }
         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+            state.notify_geometry_event();
             if let Some(webview) = main_webview(app) {
                 queue_window_frame(&webview, &state);
             }
         }
         tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            state.notify_geometry_event();
             schedule_screen_refit(app, &state);
         }
         tauri::WindowEvent::Focused(true) => {
@@ -1196,6 +1570,7 @@ pub fn handle_run_event(app: &AppHandle, event: &tauri::RunEvent) {
         tauri::RunEvent::Exit => {
             if let Some(state) = desktop_state(app) {
                 state.geometry.shutdown();
+                state.release_instance_guard();
             }
         }
         _ => {}
@@ -1206,6 +1581,7 @@ pub fn handle_run_event(app: &AppHandle, event: &tauri::RunEvent) {
 mod tests {
     use super::*;
     use desktodo_contracts::AppearanceMode;
+    use std::fs;
 
     fn temp_store() -> (tempfile::TempDir, Arc<SettingsStore>) {
         let directory = tempfile::tempdir().unwrap();
@@ -1397,5 +1773,434 @@ mod tests {
         assert_eq!(view.appearance, AppearanceMode::Dark);
         assert_eq!(view.font_scale, 1.0);
         assert!(!view.tray_available);
+    }
+
+    fn sample_reader(
+        samples: Vec<Option<(PixelRect, f64)>>,
+    ) -> impl FnMut() -> Option<(PixelRect, f64)> {
+        let mut index = 0usize;
+        move || {
+            let sample = samples.get(index).copied().flatten();
+            if index + 1 < samples.len() {
+                index += 1;
+            }
+            sample
+        }
+    }
+
+    #[test]
+    fn geometry_confirmation_waits_for_delayed_actual_size_position_and_dpi() {
+        let old = PixelRect {
+            x: 100.0,
+            y: 120.0,
+            width: 640.0,
+            height: 900.0,
+        };
+        let size_target = PixelRect {
+            width: 752.0,
+            height: 1240.0,
+            ..old
+        };
+        let size_outcome = confirm_geometry_with(
+            &size_target,
+            GeometryApplyResult::default(),
+            sample_reader(vec![Some((old, 1.0)), Some((size_target, 1.5))]),
+            |_| {},
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(5),
+        );
+        assert_eq!(size_outcome.error, None);
+        assert_eq!(
+            size_outcome.frame,
+            Some(frame_for_rect(size_target, 1.5)),
+            "size-only reset persists the final actual size and DPI after delayed WM update"
+        );
+
+        let position_target = PixelRect {
+            x: 260.0,
+            y: 40.0,
+            ..old
+        };
+        let position_outcome = confirm_geometry_with(
+            &position_target,
+            GeometryApplyResult::default(),
+            sample_reader(vec![Some((old, 1.0)), Some((position_target, 2.0))]),
+            |_| {},
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(5),
+        );
+        assert_eq!(position_outcome.error, None);
+        assert_eq!(
+            position_outcome.frame,
+            Some(frame_for_rect(position_target, 2.0)),
+            "position-only reset persists the final actual position and DPI"
+        );
+    }
+
+    #[test]
+    fn geometry_confirmation_reports_unapplied_request_and_partial_success() {
+        let old = PixelRect {
+            x: 100.0,
+            y: 120.0,
+            width: 640.0,
+            height: 900.0,
+        };
+        let desired = PixelRect {
+            x: 260.0,
+            y: 40.0,
+            width: 752.0,
+            height: 1240.0,
+        };
+        let never_applied = confirm_geometry_with(
+            &desired,
+            GeometryApplyResult::default(),
+            || Some((old, 1.0)),
+            |duration| thread::sleep(duration.min(Duration::from_millis(3))),
+            Instant::now() + Duration::from_millis(15),
+            Duration::from_millis(4),
+        );
+        let error = never_applied.error.as_deref().unwrap_or("");
+        assert!(error.contains("未应用目标窗口几何"), "{error}");
+        assert_eq!(
+            never_applied.frame,
+            Some(frame_for_rect(old, 1.0)),
+            "unapplied request persists only the real readback"
+        );
+
+        let size_failed = GeometryApplyResult {
+            size_error: Some("调整窗口大小失败：unsupported".to_string()),
+            position_error: None,
+        };
+        let new_position = PixelRect {
+            x: desired.x,
+            y: desired.y,
+            ..old
+        };
+        let size_partial = confirm_geometry_with(
+            &desired,
+            size_failed,
+            sample_reader(vec![Some((old, 1.0)), Some((new_position, 2.0))]),
+            |_| {},
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(5),
+        );
+        let error = size_partial.error.as_deref().unwrap_or("");
+        assert!(error.contains("调整窗口大小失败"), "{error}");
+        assert!(!error.contains("未应用目标窗口位置"), "{error}");
+        assert_eq!(
+            size_partial.frame,
+            Some(frame_for_rect(new_position, 2.0)),
+            "partial success keeps the applied position and actual size"
+        );
+
+        let position_failed = GeometryApplyResult {
+            size_error: None,
+            position_error: Some("调整窗口位置失败：unsupported".to_string()),
+        };
+        let new_size = PixelRect {
+            width: desired.width,
+            height: desired.height,
+            ..old
+        };
+        let position_partial = confirm_geometry_with(
+            &desired,
+            position_failed,
+            sample_reader(vec![Some((old, 1.0)), Some((new_size, 1.25))]),
+            |_| {},
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(5),
+        );
+        let error = position_partial.error.as_deref().unwrap_or("");
+        assert!(error.contains("调整窗口位置失败"), "{error}");
+        assert!(!error.contains("未应用目标窗口大小"), "{error}");
+        assert_eq!(
+            position_partial.frame,
+            Some(frame_for_rect(new_size, 1.25)),
+            "partial success keeps the applied size and actual DPI"
+        );
+    }
+
+    #[test]
+    fn geometry_final_readback_failure_preserves_last_confirmed_settings_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = DesktopState::new(Some(directory.path().join("settings.json")), None, None);
+        let previous = WindowFrameState {
+            x: 100.0,
+            y: 120.0,
+            width: 640.0,
+            height: 900.0,
+            scale_factor: 2.0,
+        };
+        state.settings.set_frame(Some(previous.clone()));
+        let desired = PixelRect {
+            x: 260.0,
+            y: 40.0,
+            width: 752.0,
+            height: 1240.0,
+        };
+        let outcome = confirm_geometry_with(
+            &desired,
+            GeometryApplyResult::default(),
+            sample_reader(vec![
+                Some((
+                    PixelRect {
+                        x: previous.x,
+                        y: previous.y,
+                        width: previous.width,
+                        height: previous.height,
+                    },
+                    2.0,
+                )),
+                None,
+            ]),
+            |duration| thread::sleep(duration.min(Duration::from_millis(3))),
+            Instant::now() + Duration::from_millis(15),
+            Duration::from_millis(4),
+        );
+        assert_eq!(outcome.frame, None);
+        assert!(outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("无法读取窗口实际几何")));
+        persist_geometry_outcome(&state, &outcome);
+        assert_eq!(
+            state.settings.get().frame,
+            Some(previous),
+            "unreadable final readback must preserve the last confirmed frame"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_geometry_save_failure_and_recovery_notify_frontend_and_persist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let journal_path = directory.path().join("journal.json");
+        let journal_bytes = b"{\"version\":1,\"entries\":[]}";
+        fs::write(&journal_path, journal_bytes).unwrap();
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        let notifications: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let notifications_for_callback = Arc::clone(&notifications);
+        state.geometry.set_notifier(Arc::new(move |settings| {
+            notifications_for_callback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(settings.last_error());
+        }));
+
+        let first = WindowFrameState {
+            x: 140.0,
+            y: 180.0,
+            width: 500.0,
+            height: 700.0,
+            scale_factor: 1.0,
+        };
+        let second = WindowFrameState {
+            x: 160.0,
+            y: 200.0,
+            width: 520.0,
+            height: 720.0,
+            scale_factor: 2.0,
+        };
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        state.geometry.queue(first.clone());
+        let wait_for_notifications = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if notifications
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len()
+                    >= count
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("timed out waiting for background geometry notification");
+        };
+        wait_for_notifications(1);
+        assert!(state.settings.last_error().is_some());
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        state.geometry.queue(second.clone());
+        wait_for_notifications(2);
+        state.geometry.flush();
+        assert_eq!(state.settings.last_error(), None);
+
+        let recorded = notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(
+            recorded.len() >= 2,
+            "failure and recovery must both emit settings-changed events"
+        );
+        assert!(recorded.first().is_some_and(Option::is_some));
+        assert_eq!(recorded.last(), Some(&None));
+        let reloaded = SettingsStore::load(Some(settings_path)).get();
+        assert_eq!(reloaded.frame, Some(second));
+        assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes);
+    }
+
+    #[test]
+    fn readonly_preview_desktop_state_never_writes_inside_preview_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let preview = root.path().join("preview");
+        fs::create_dir_all(&preview).unwrap();
+        let journal_path = preview.join("journal.json");
+        let journal_bytes = b"{\"version\":1,\"entries\":[]}";
+        fs::write(&journal_path, journal_bytes).unwrap();
+        let marker_path = preview.join("keep.txt");
+        fs::write(&marker_path, b"preview-marker").unwrap();
+
+        let state = DesktopState::new(
+            Some(preview.join("settings.json")),
+            Some(preview.clone()),
+            None,
+        );
+        assert!(
+            state.settings.path().is_none(),
+            "settings path inside preview must degrade to memory-only"
+        );
+        let view = update_appearance_with(
+            &state.settings,
+            UpdateAppearanceRequest {
+                font_scale: Some(1.5),
+                appearance: Some(AppearanceMode::Dark),
+            },
+            state.tray_available(),
+        );
+        assert_eq!(view.font_scale, 1.5);
+        assert_eq!(view.appearance, AppearanceMode::Dark);
+        state.settings.update(|settings| settings.pinned = true);
+        state.geometry.queue(WindowFrameState {
+            x: 140.0,
+            y: 180.0,
+            width: 500.0,
+            height: 700.0,
+            scale_factor: 2.0,
+        });
+        state.geometry.flush();
+        drop(state);
+
+        let mut names: Vec<_> = fs::read_dir(&preview)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["journal.json", "keep.txt"]);
+        assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes);
+        assert_eq!(fs::read(&marker_path).unwrap(), b"preview-marker");
+    }
+
+    #[test]
+    fn activation_requires_confirmed_visible_window_for_hidden_minimized_and_failures() {
+        use std::cell::Cell;
+
+        // Hidden window: it is not minimized, show makes it visible.
+        let visible = Cell::new(false);
+        let hidden = show_and_confirm_reachable(
+            || Ok(false),
+            || panic!("hidden window must not call unminimize"),
+            || {},
+            || {
+                visible.set(true);
+                Ok(())
+            },
+            || {},
+            || Ok(visible.get()),
+            || Ok(false),
+        );
+        assert_eq!(hidden, Ok(()));
+        assert!(visible.get());
+
+        // Minimized window: unminimize succeeds, show reveals it.
+        let minimized = Cell::new(true);
+        let visible = Cell::new(false);
+        let minimized_result = show_and_confirm_reachable(
+            || Ok(minimized.get()),
+            || {
+                minimized.set(false);
+                Ok(())
+            },
+            || {},
+            || {
+                visible.set(true);
+                Ok(())
+            },
+            || {},
+            || Ok(visible.get()),
+            || Ok(minimized.get()),
+        );
+        assert_eq!(minimized_result, Ok(()));
+        assert!(visible.get() && !minimized.get());
+
+        let not_ready = show_and_confirm_reachable(
+            || Err("主窗口尚未就绪".to_string()),
+            || Ok(()),
+            || {},
+            || Ok(()),
+            || {},
+            || Ok(true),
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert!(not_ready.contains("尚未就绪"), "{not_ready}");
+
+        let unminimize_failed = show_and_confirm_reachable(
+            || Ok(true),
+            || Err("取消最小化失败：unsupported".to_string()),
+            || {},
+            || Ok(()),
+            || {},
+            || Ok(true),
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert!(
+            unminimize_failed.contains("取消最小化失败"),
+            "{unminimize_failed}"
+        );
+
+        let show_failed = show_and_confirm_reachable(
+            || Ok(false),
+            || Ok(()),
+            || {},
+            || Err("显示主窗口失败：unsupported".to_string()),
+            || {},
+            || Ok(true),
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert!(show_failed.contains("显示主窗口失败"), "{show_failed}");
+
+        let still_hidden = show_and_confirm_reachable(
+            || Ok(false),
+            || Ok(()),
+            || {},
+            || Ok(()),
+            || {},
+            || Ok(false),
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert!(still_hidden.contains("尚未恢复可见"), "{still_hidden}");
+
+        let still_minimized = show_and_confirm_reachable(
+            || Ok(true),
+            || Ok(()),
+            || {},
+            || Ok(()),
+            || {},
+            || Ok(true),
+            || Ok(true),
+        )
+        .unwrap_err();
+        assert!(
+            still_minimized.contains("尚未恢复可见"),
+            "{still_minimized}"
+        );
     }
 }

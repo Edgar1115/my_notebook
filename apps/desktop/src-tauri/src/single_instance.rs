@@ -1,3 +1,4 @@
+use crate::adapters::paths::directory_path_is_outside_preview;
 use crate::secure_fs::{create_private_new, ensure_private_dir, open_private_rw};
 use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -19,6 +20,19 @@ const DEFAULT_CLAIM_TIMING: ClaimTiming = ClaimTiming {
     attempt: Duration::from_millis(500),
     socket: Duration::from_millis(400),
 };
+const ACTIVATION_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const LISTENER_IDLE_SLEEP: Duration = Duration::from_millis(8);
+
+/// Result returned by the primary's main-thread activation callback. Reaching
+/// the existing main window (`Ok`) is the recovery criterion; focus is tracked
+/// separately because some platforms deny focus stealing while the window is
+/// still visible and reachable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ActivationReport {
+    pub focused: bool,
+}
+
+pub type ActivationResult = Result<ActivationReport, String>;
 
 #[derive(Clone, Copy, Debug)]
 struct ClaimTiming {
@@ -39,6 +53,7 @@ pub enum Claim {
 #[derive(Debug)]
 pub struct InstanceGuard {
     stop: Arc<AtomicBool>,
+    activation_gate: Arc<Mutex<()>>,
     listener_thread: Option<JoinHandle<()>>,
     info_path: PathBuf,
     _lock_file: File,
@@ -46,6 +61,14 @@ pub struct InstanceGuard {
 
 impl InstanceGuard {
     fn release(&mut self) {
+        // Linearize exit with activation responses: once the gate is held no
+        // handler can confirm recovery, and any handler already inside the
+        // gate has finished sending its result (the old instance recovered)
+        // before the info marker is removed and the lock is released.
+        let _gate = self
+            .activation_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
@@ -122,6 +145,17 @@ fn marker_paths(mode: &str, data_directory: &Path, runtime_dir: &Path) -> (PathB
 }
 
 fn write_info_atomic(path: &Path, info: &InstanceInfo) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("拒绝覆盖符号链接实例信息文件：{}", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let bytes = serde_json::to_vec(info).map_err(io::Error::other)?;
     let temp = path.with_extension(format!("json.tmp-{}", Uuid::new_v4().simple()));
     let write_result = (|| -> io::Result<()> {
@@ -140,11 +174,19 @@ fn write_info_atomic(path: &Path, info: &InstanceInfo) -> io::Result<()> {
 /// Reads one newline-terminated UTF-8 frame, looping over partial TCP reads
 /// and enforcing a hard byte limit so a malformed peer cannot grow memory or
 /// hang the primary's single-instance listener indefinitely.
+#[cfg(test)]
 fn read_limited_line<R: Read>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    read_limited_line_with(max_bytes, |chunk| reader.read(chunk))
+}
+
+fn read_limited_line_with<F>(max_bytes: usize, mut read_chunk: F) -> io::Result<Option<String>>
+where
+    F: FnMut(&mut [u8]) -> io::Result<usize>,
+{
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 64];
     loop {
-        let read = reader.read(&mut chunk)?;
+        let read = read_chunk(&mut chunk)?;
         if read == 0 {
             return Ok(None);
         }
@@ -166,26 +208,80 @@ fn read_limited_line<R: Read>(reader: &mut R, max_bytes: usize) -> io::Result<Op
     }
 }
 
+fn read_limited_line_until(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<Option<String>> {
+    read_limited_line_with(max_bytes, |chunk| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "single-instance frame read deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.min(SOCKET_IO_TIMEOUT)))?;
+        stream.read(chunk)
+    })
+}
+
+fn runtime_dir_candidates() -> Vec<PathBuf> {
+    vec![
+        crate::secure_fs::user_private_runtime_dir(),
+        crate::secure_fs::user_private_temp_root().join("runtime"),
+    ]
+}
+
+fn select_runtime_dir_from(
+    candidates: &[PathBuf],
+    preview_scope: Option<&Path>,
+) -> Result<PathBuf, String> {
+    match preview_scope {
+        None => candidates
+            .first()
+            .cloned()
+            .ok_or_else(|| "没有可用的单实例运行目录候选".to_string()),
+        Some(preview) => candidates
+            .iter()
+            .find(|candidate| directory_path_is_outside_preview(candidate, preview))
+            .cloned()
+            .ok_or_else(|| "无法为只读预览选择预览范围外的单实例运行目录".to_string()),
+    }
+}
+
+fn select_runtime_dir(preview_scope: Option<&Path>) -> Result<PathBuf, String> {
+    select_runtime_dir_from(&runtime_dir_candidates(), preview_scope)
+}
+
 /// Claims the single-instance slot for one data mode and data directory.
 /// Marker files live in a per-user private runtime directory; the first
 /// process gets `Claim::Primary` and starts a loopback listener. A duplicate
 /// launch connects with the ephemeral token from the private info file, asks
 /// the primary to activate its existing window, and exits without opening a
 /// second writable session. Each mode and canonical directory has its own key.
-pub fn claim<F>(mode: &str, data_directory: &Path, on_activate: F) -> Result<Claim, String>
+/// Read-only previews force the runtime directory outside the preview scope.
+pub fn claim<F>(
+    mode: &str,
+    data_directory: &Path,
+    preview_scope: Option<&Path>,
+    on_activate: F,
+) -> Result<Claim, String>
 where
-    F: Fn() + Send + Sync + 'static,
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
 {
-    let runtime_dir = crate::secure_fs::user_private_runtime_dir();
-    claim_in_with(
+    let runtime_dir = select_runtime_dir(preview_scope)?;
+    claim_in_with_preview(
         mode,
         data_directory,
         &runtime_dir,
+        preview_scope,
         DEFAULT_CLAIM_TIMING,
         on_activate,
     )
 }
 
+#[cfg(test)]
 fn claim_in_with<F>(
     mode: &str,
     data_directory: &Path,
@@ -194,8 +290,30 @@ fn claim_in_with<F>(
     on_activate: F,
 ) -> Result<Claim, String>
 where
-    F: Fn() + Send + Sync + 'static,
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
 {
+    claim_in_with_preview(mode, data_directory, runtime_dir, None, timing, on_activate)
+}
+
+fn claim_in_with_preview<F>(
+    mode: &str,
+    data_directory: &Path,
+    runtime_dir: &Path,
+    preview_scope: Option<&Path>,
+    timing: ClaimTiming,
+    on_activate: F,
+) -> Result<Claim, String>
+where
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
+{
+    if let Some(preview) = preview_scope {
+        if !directory_path_is_outside_preview(runtime_dir, preview) {
+            return Err(format!(
+                "单实例运行目录位于只读预览范围内，拒绝写入：{}",
+                runtime_dir.display()
+            ));
+        }
+    }
     ensure_private_dir(runtime_dir).map_err(|error| format!("无法创建私有单实例目录：{error}"))?;
     let (lock_path, info_path) = marker_paths(mode, data_directory, runtime_dir);
     let lock_file =
@@ -203,14 +321,14 @@ where
     let deadline = Instant::now() + timing.total;
     loop {
         match FileExt::try_lock(&lock_file) {
-            Ok(()) => return become_primary(&info_path, lock_file, on_activate),
+            Ok(()) => return become_primary(&info_path, lock_file, timing, on_activate),
             Err(TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {
                     return Ok(Claim::Secondary { activated: false });
                 }
-                let attempt = timing.attempt.min(deadline.saturating_duration_since(now));
-                if !attempt.is_zero() && notify_primary(&info_path, attempt, timing.socket) {
+                let attempt_deadline = (now + timing.attempt).min(deadline);
+                if notify_primary(&info_path, attempt_deadline, timing.socket) {
                     return Ok(Claim::Secondary { activated: true });
                 }
                 let now = Instant::now();
@@ -222,7 +340,7 @@ where
                 // a short pause so startup/exit races resolve to either the
                 // live primary or a fresh primary instead of a lost launch.
                 thread::sleep(
-                    Duration::from_millis(30).min(deadline.saturating_duration_since(now)),
+                    Duration::from_millis(20).min(deadline.saturating_duration_since(now)),
                 );
             }
             Err(TryLockError::Error(error)) => {
@@ -232,9 +350,97 @@ where
     }
 }
 
-fn become_primary<F>(info_path: &Path, lock_file: File, on_activate: F) -> Result<Claim, String>
+fn invoke_activation_bounded<F>(
+    on_activate: &Arc<F>,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> ActivationResult
 where
-    F: Fn() + Send + Sync + 'static,
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
+{
+    if stop.load(Ordering::SeqCst) {
+        return Err("主实例正在退出".to_string());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("激活请求超过处理时限".to_string());
+    }
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let callback = Arc::clone(on_activate);
+    thread::Builder::new()
+        .name("desktodo-activate".into())
+        .spawn(move || {
+            let result = callback();
+            let _ = result_tx.send(result);
+        })
+        .map_err(|error| format!("无法调度窗口激活回调：{error}"))?;
+    match result_rx.recv_timeout(remaining) {
+        Ok(_result) if stop.load(Ordering::SeqCst) => Err("主实例正在退出".to_string()),
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("窗口激活回调超时".to_string()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("窗口激活回调未返回结果".to_string()),
+    }
+}
+
+fn handle_connection<F>(
+    mut stream: TcpStream,
+    expected_frame: String,
+    deadline: Instant,
+    socket_timeout: Duration,
+    on_activate: Arc<F>,
+    stop: Arc<AtomicBool>,
+    activation_gate: Arc<Mutex<()>>,
+) where
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
+{
+    // Accepted sockets can inherit the listener's non-blocking flag on some
+    // platforms; force blocking mode before applying bounded timeouts.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(socket_timeout));
+    let response = match read_limited_line_until(&mut stream, MAX_MESSAGE_BYTES, deadline) {
+        Ok(Some(message)) if message == expected_frame => {
+            let _gate = activation_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if stop.load(Ordering::SeqCst) {
+                "denied"
+            } else {
+                match invoke_activation_bounded(&on_activate, deadline, &stop) {
+                    Ok(report) => {
+                        if !report.focused {
+                            eprintln!("主窗口已恢复可见，但焦点未被授予");
+                        }
+                        "ok"
+                    }
+                    Err(error) => {
+                        eprintln!("未能确认主窗口已恢复：{error}");
+                        "denied"
+                    }
+                }
+            }
+        }
+        _ => "denied",
+    };
+    let now = Instant::now();
+    if now < deadline {
+        let _ = stream.set_write_timeout(Some(
+            deadline
+                .saturating_duration_since(now)
+                .min(SOCKET_IO_TIMEOUT),
+        ));
+        let _ = stream.write_all(format!("{response}\n").as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+fn become_primary<F>(
+    info_path: &Path,
+    lock_file: File,
+    timing: ClaimTiming,
+    on_activate: F,
+) -> Result<Claim, String>
+where
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
 {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|error| format!("无法启动单实例监听：{error}"))?;
@@ -256,6 +462,8 @@ where
         .map_err(|error| format!("无法设置单实例监听：{error}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
+    let activation_gate = Arc::new(Mutex::new(()));
+    let thread_gate = Arc::clone(&activation_gate);
     let on_activate = Arc::new(on_activate);
     let expected_frame = format!("activate {token}");
     let info_path_for_thread = info_path.to_path_buf();
@@ -264,25 +472,28 @@ where
         .spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((mut stream, _address)) => {
-                        // Accepted sockets can inherit the listener's
-                        // non-blocking flag on some platforms; force blocking
-                        // mode before applying bounded read/write timeouts.
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let response = match read_limited_line(&mut stream, MAX_MESSAGE_BYTES) {
-                            Ok(Some(message)) if message == expected_frame => {
-                                on_activate();
-                                "ok"
-                            }
-                            _ => "denied",
-                        };
-                        let _ = stream.write_all(format!("{response}\n").as_bytes());
-                        let _ = stream.flush();
+                    Ok((stream, _address)) => {
+                        let expected_frame = expected_frame.clone();
+                        let on_activate = Arc::clone(&on_activate);
+                        let stop = Arc::clone(&thread_stop);
+                        let activation_gate = Arc::clone(&thread_gate);
+                        let deadline = Instant::now() + timing.socket;
+                        let _ = thread::Builder::new()
+                            .name("desktodo-single-instance-conn".into())
+                            .spawn(move || {
+                                handle_connection(
+                                    stream,
+                                    expected_frame,
+                                    deadline,
+                                    timing.socket,
+                                    on_activate,
+                                    stop,
+                                    activation_gate,
+                                );
+                            });
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
+                        thread::sleep(LISTENER_IDLE_SLEEP);
                     }
                     Err(_) => thread::sleep(Duration::from_millis(40)),
                 }
@@ -297,25 +508,30 @@ where
     };
     Ok(Claim::Primary(InstanceGuard {
         stop,
+        activation_gate,
         listener_thread: Some(listener_thread),
         info_path: info_path_for_thread,
         _lock_file: lock_file,
     }))
 }
 
-fn notify_primary(info_path: &Path, attempt: Duration, socket_timeout: Duration) -> bool {
-    let deadline = Instant::now() + attempt;
+fn notify_primary(info_path: &Path, attempt_deadline: Instant, socket_timeout: Duration) -> bool {
     loop {
+        if Instant::now() >= attempt_deadline {
+            return false;
+        }
         if let Some((token, port)) = read_info(info_path) {
-            if send_activation(&token, port, socket_timeout) {
+            if send_activation(&token, port, socket_timeout, attempt_deadline) {
                 return true;
             }
         }
         let now = Instant::now();
-        if now >= deadline {
+        if now >= attempt_deadline {
             return false;
         }
-        thread::sleep(Duration::from_millis(40).min(deadline.saturating_duration_since(now)));
+        thread::sleep(
+            ACTIVATION_RETRY_INTERVAL.min(attempt_deadline.saturating_duration_since(now)),
+        );
     }
 }
 
@@ -328,13 +544,26 @@ fn read_info(path: &Path) -> Option<(String, u16)> {
     Some((info.token, info.port))
 }
 
-fn send_activation(token: &str, port: u16, timeout: Duration) -> bool {
+fn send_activation(
+    token: &str,
+    port: u16,
+    socket_timeout: Duration,
+    attempt_deadline: Instant,
+) -> bool {
+    let connection_deadline = attempt_deadline.min(Instant::now() + socket_timeout);
+    let connect_remaining = connection_deadline.saturating_duration_since(Instant::now());
+    if connect_remaining.is_zero() {
+        return false;
+    }
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, connect_remaining) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let write_remaining = connection_deadline.saturating_duration_since(Instant::now());
+    if write_remaining.is_zero() {
+        return false;
+    }
+    let _ = stream.set_write_timeout(Some(write_remaining));
     if stream
         .write_all(format!("activate {token}\n").as_bytes())
         .is_err()
@@ -345,7 +574,7 @@ fn send_activation(token: &str, port: u16, timeout: Duration) -> bool {
         return false;
     }
     matches!(
-        read_limited_line(&mut stream, 64),
+        read_limited_line_until(&mut stream, 64, connection_deadline),
         Ok(Some(response)) if response == "ok"
     )
 }
@@ -365,6 +594,10 @@ mod tests {
         socket: Duration::from_millis(180),
     };
 
+    fn ready() -> ActivationResult {
+        Ok(ActivationReport { focused: true })
+    }
+
     fn claim_in<F>(
         mode: &str,
         directory: &Path,
@@ -372,7 +605,7 @@ mod tests {
         on_activate: F,
     ) -> Result<Claim, String>
     where
-        F: Fn() + Send + Sync + 'static,
+        F: Fn() -> ActivationResult + Send + Sync + 'static,
     {
         claim_in_with(mode, directory, runtime, TEST_TIMING, on_activate)
     }
@@ -427,18 +660,19 @@ mod tests {
         let first_counter = Arc::clone(&activations);
         let first = claim_in("test", directory.path(), runtime.path(), move || {
             first_counter.fetch_add(1, Ordering::SeqCst);
+            ready()
         })
         .unwrap();
         assert!(matches!(first, Claim::Primary(_)));
 
-        let second = claim_in("test", directory.path(), runtime.path(), || {}).unwrap();
+        let second = claim_in("test", directory.path(), runtime.path(), ready).unwrap();
         match second {
             Claim::Secondary { activated } => assert!(activated),
             Claim::Primary(_) => panic!("second claim must not become primary"),
         }
         assert_eq!(activations.load(Ordering::SeqCst), 1);
 
-        let third = claim_in("test", directory.path(), runtime.path(), || {}).unwrap();
+        let third = claim_in("test", directory.path(), runtime.path(), ready).unwrap();
         assert!(matches!(third, Claim::Secondary { activated: true }));
         assert_eq!(activations.load(Ordering::SeqCst), 2);
         drop(first);
@@ -456,19 +690,21 @@ mod tests {
         fs::create_dir_all(&first_dir).unwrap();
         fs::create_dir_all(&second_dir).unwrap();
 
-        let primary = claim_in("production", &first_dir, runtime.path(), || {}).unwrap();
+        let primary = claim_in("production", &first_dir, runtime.path(), ready).unwrap();
         assert!(matches!(primary, Claim::Primary(_)));
 
-        let other_mode = claim_in("test", &first_dir, runtime.path(), || {}).unwrap();
+        let other_mode = claim_in("test", &first_dir, runtime.path(), ready).unwrap();
         assert!(matches!(other_mode, Claim::Primary(_)));
-        let other_dir = claim_in("production", &second_dir, runtime.path(), || {}).unwrap();
+        let other_dir = claim_in("production", &second_dir, runtime.path(), ready).unwrap();
         assert!(matches!(other_dir, Claim::Primary(_)));
         drop(other_mode);
         drop(other_dir);
 
         let spelled_differently = first_dir.join("..").join("first");
-        let duplicate =
-            claim_in("production", &spelled_differently, runtime.path(), || {}).unwrap();
+        let duplicate = claim_in("production", &spelled_differently, runtime.path(), || {
+            ready()
+        })
+        .unwrap();
         assert!(matches!(duplicate, Claim::Secondary { activated: true }));
 
         #[cfg(unix)]
@@ -476,14 +712,14 @@ mod tests {
             use std::os::unix::fs::symlink;
             let alias = root.path().join("alias-first");
             symlink(&first_dir, &alias).unwrap();
-            let aliased = claim_in("production", &alias, runtime.path(), || {}).unwrap();
+            let aliased = claim_in("production", &alias, runtime.path(), ready).unwrap();
             assert!(matches!(aliased, Claim::Secondary { activated: true }));
         }
 
         drop(primary);
-        let replacement = claim_in("production", &first_dir, runtime.path(), || {}).unwrap();
+        let replacement = claim_in("production", &first_dir, runtime.path(), ready).unwrap();
         assert!(matches!(replacement, Claim::Primary(_)));
-        let duplicate = claim_in("production", &first_dir, runtime.path(), || {}).unwrap();
+        let duplicate = claim_in("production", &first_dir, runtime.path(), ready).unwrap();
         assert!(matches!(duplicate, Claim::Secondary { activated: true }));
     }
 
@@ -499,6 +735,7 @@ mod tests {
         let counter = Arc::clone(&activations);
         let primary = claim_in("test", directory.path(), &runtime, move || {
             counter.fetch_add(1, Ordering::SeqCst);
+            ready()
         })
         .unwrap();
         assert!(matches!(primary, Claim::Primary(_)));
@@ -546,6 +783,7 @@ mod tests {
         let counter = Arc::clone(&activations);
         let primary = claim_in("readonly", directory.path(), runtime.path(), move || {
             counter.fetch_add(1, Ordering::SeqCst);
+            ready()
         })
         .unwrap();
         assert!(matches!(primary, Claim::Primary(_)));
@@ -569,7 +807,7 @@ mod tests {
         }
         assert_eq!(activations.load(Ordering::SeqCst), 0);
 
-        let duplicate = claim_in("readonly", directory.path(), runtime.path(), || {}).unwrap();
+        let duplicate = claim_in("readonly", directory.path(), runtime.path(), ready).unwrap();
         assert!(matches!(duplicate, Claim::Secondary { activated: true }));
         assert_eq!(activations.load(Ordering::SeqCst), 1);
     }
@@ -584,9 +822,9 @@ mod tests {
         ensure_private_dir(runtime.path()).unwrap();
         let (_, info_path) = marker_paths("demo", directory.path(), runtime.path());
         fs::write(&info_path, br#"{"token":"stale","port":9}"#).unwrap();
-        let primary = claim_in("demo", directory.path(), runtime.path(), || {}).unwrap();
+        let primary = claim_in("demo", directory.path(), runtime.path(), ready).unwrap();
         assert!(matches!(primary, Claim::Primary(_)));
-        let duplicate = claim_in("demo", directory.path(), runtime.path(), || {}).unwrap();
+        let duplicate = claim_in("demo", directory.path(), runtime.path(), ready).unwrap();
         assert!(matches!(duplicate, Claim::Secondary { activated: true }));
     }
 
@@ -618,6 +856,7 @@ mod tests {
                     },
                     move || {
                         activations.fetch_add(1, Ordering::SeqCst);
+                        ready()
                     },
                 )
                 .unwrap()
@@ -672,7 +911,7 @@ mod tests {
                 attempt: Duration::from_millis(40),
                 socket: Duration::from_millis(30),
             },
-            || {},
+            ready,
         )
         .unwrap();
         assert!(matches!(failed, Claim::Secondary { activated: false }));
@@ -691,7 +930,7 @@ mod tests {
                     attempt: Duration::from_millis(60),
                     socket: Duration::from_millis(40),
                 },
-                || {},
+                ready,
             )
             .unwrap()
         });
@@ -702,5 +941,406 @@ mod tests {
             matches!(claim, Claim::Primary(_)),
             "a launch racing with primary exit must acquire the released lock"
         );
+    }
+
+    #[test]
+    fn runtime_directory_race_without_existing_dir_elects_one_primary_repeatedly() {
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for iteration in 0..5 {
+            let directory = tempfile::tempdir().unwrap();
+            let runtime_root = tempfile::tempdir().unwrap();
+            let runtime = runtime_root.path().join("nested").join("runtime");
+            assert!(!runtime.exists(), "iteration {iteration} must start fresh");
+            let activations = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(6));
+            let mut threads = Vec::new();
+            for _ in 0..6 {
+                let path = directory.path().to_path_buf();
+                let runtime_path = runtime.clone();
+                let barrier = Arc::clone(&barrier);
+                let activations = Arc::clone(&activations);
+                threads.push(thread::spawn(move || {
+                    barrier.wait();
+                    claim_in_with(
+                        "test",
+                        &path,
+                        &runtime_path,
+                        ClaimTiming {
+                            total: Duration::from_secs(2),
+                            attempt: Duration::from_millis(250),
+                            socket: Duration::from_millis(180),
+                        },
+                        move || {
+                            activations.fetch_add(1, Ordering::SeqCst);
+                            ready()
+                        },
+                    )
+                    .unwrap_or_else(|error| panic!("iteration {iteration}: {error}"))
+                }));
+            }
+            let claims: Vec<Claim> = threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect();
+            let primaries = claims
+                .iter()
+                .filter(|claim| matches!(claim, Claim::Primary(_)))
+                .count();
+            let activated = claims
+                .iter()
+                .filter(|claim| matches!(claim, Claim::Secondary { activated: true }))
+                .count();
+            assert_eq!(primaries, 1, "iteration {iteration}");
+            assert_eq!(activated, 5, "iteration {iteration}");
+            assert_eq!(activations.load(Ordering::SeqCst), 5);
+            drop(claims);
+        }
+    }
+
+    #[test]
+    fn only_valid_existing_runtime_directories_enter_lock_contention() {
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+
+        let legal = root.path().join("legal-runtime");
+        fs::create_dir(&legal).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&legal, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let primary = claim_in("test", directory.path(), &legal, ready).unwrap();
+        assert!(matches!(primary, Claim::Primary(_)));
+        drop(primary);
+
+        let ordinary_file = root.path().join("ordinary-file");
+        fs::write(&ordinary_file, b"not a directory").unwrap();
+        let file_error = claim_in("test", directory.path(), &ordinary_file, ready).unwrap_err();
+        assert!(file_error.contains("不是普通目录"), "{file_error}");
+        assert_eq!(fs::read(&ordinary_file).unwrap(), b"not a directory");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let target = root.path().join("target-dir");
+            fs::create_dir(&target).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+            let link = root.path().join("runtime-link");
+            symlink(&target, &link).unwrap();
+            let link_error = claim_in("test", directory.path(), &link, ready).unwrap_err();
+            assert!(link_error.contains("不是普通目录"), "{link_error}");
+            assert!(target.is_dir());
+
+            let broad = root.path().join("broad-runtime");
+            fs::create_dir(&broad).unwrap();
+            fs::set_permissions(&broad, fs::Permissions::from_mode(0o755)).unwrap();
+            let broad_primary = claim_in("test", directory.path(), &broad, ready).unwrap();
+            assert!(matches!(broad_primary, Claim::Primary(_)));
+            assert_eq!(
+                fs::metadata(&broad).unwrap().permissions().mode() & 0o077,
+                0,
+                "existing ordinary runtime directory must be tightened before use"
+            );
+            drop(broad_primary);
+
+            let inaccessible = root.path().join("inaccessible-runtime");
+            fs::create_dir(&inaccessible).unwrap();
+            fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o000)).unwrap();
+            let inaccessible_error =
+                claim_in("test", directory.path(), &inaccessible, ready).unwrap_err();
+            assert!(
+                inaccessible_error.contains("权限不安全"),
+                "{inaccessible_error}"
+            );
+            fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn activation_retries_injected_failures_until_reachable_and_reports_bounded_failure() {
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let primary = claim_in("test", directory.path(), runtime.path(), move || {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            match attempt {
+                1 => Err("主线程队列失败".to_string()),
+                2 => Err("主窗口尚未就绪".to_string()),
+                3 => Err("窗口显示失败".to_string()),
+                _ => Ok(ActivationReport { focused: false }),
+            }
+        })
+        .unwrap();
+        assert!(matches!(primary, Claim::Primary(_)));
+        let secondary = claim_in_with(
+            "test",
+            directory.path(),
+            runtime.path(),
+            ClaimTiming {
+                total: Duration::from_secs(2),
+                attempt: Duration::from_millis(300),
+                socket: Duration::from_millis(120),
+            },
+            ready,
+        )
+        .unwrap();
+        assert!(matches!(secondary, Claim::Secondary { activated: true }));
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 4,
+            "secondary must confirm only after main-thread recovery succeeds"
+        );
+        drop(primary);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let primary = claim_in("test", directory.path(), runtime.path(), move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err("窗口显示失败".to_string())
+        })
+        .unwrap();
+        let started = Instant::now();
+        let secondary = claim_in_with(
+            "test",
+            directory.path(),
+            runtime.path(),
+            ClaimTiming {
+                total: Duration::from_millis(180),
+                attempt: Duration::from_millis(60),
+                socket: Duration::from_millis(40),
+            },
+            ready,
+        )
+        .unwrap();
+        assert!(matches!(secondary, Claim::Secondary { activated: false }));
+        assert!(started.elapsed() < Duration::from_millis(1200));
+        assert!(attempts.load(Ordering::SeqCst) >= 1);
+        drop(primary);
+    }
+
+    #[test]
+    fn partial_frame_timeout_and_slow_activation_do_not_block_later_activation() {
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let activations = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&activations);
+        let timing = ClaimTiming {
+            total: Duration::from_secs(2),
+            attempt: Duration::from_millis(250),
+            socket: Duration::from_millis(120),
+        };
+        let primary = claim_in_with(
+            "test",
+            directory.path(),
+            runtime.path(),
+            timing,
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ready()
+            },
+        )
+        .unwrap();
+        assert!(matches!(primary, Claim::Primary(_)));
+        let (_, info_path) = marker_paths("test", directory.path(), runtime.path());
+        let (_, port) = read_info(&info_path).expect("primary info");
+
+        // Send an incomplete frame and keep the socket open. The per-frame
+        // deadline must expire without blocking a fresh activation.
+        let mut slow_client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        slow_client.write_all(b"activate partial").unwrap();
+        slow_client.flush().unwrap();
+        thread::sleep(Duration::from_millis(170));
+        let started = Instant::now();
+        let normal =
+            claim_in_with("test", directory.path(), runtime.path(), timing, ready).unwrap();
+        assert!(matches!(normal, Claim::Secondary { activated: true }));
+        assert!(started.elapsed() < Duration::from_millis(600));
+        assert_eq!(activations.load(Ordering::SeqCst), 1);
+        drop(slow_client);
+        drop(primary);
+
+        // A callback that exceeds the activation attempt deadline must be
+        // reported as failure within the bounded claim window; a later
+        // activation still succeeds.
+        let slow = Arc::new(AtomicBool::new(true));
+        let slow_callback = Arc::clone(&slow);
+        let primary = claim_in_with(
+            "test",
+            directory.path(),
+            runtime.path(),
+            ClaimTiming {
+                total: Duration::from_secs(2),
+                attempt: Duration::from_millis(150),
+                socket: Duration::from_millis(90),
+            },
+            move || {
+                if slow_callback.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(400));
+                    Err("慢回调失败".to_string())
+                } else {
+                    Ok(ActivationReport { focused: false })
+                }
+            },
+        )
+        .unwrap();
+        let started = Instant::now();
+        let failed = claim_in_with(
+            "test",
+            directory.path(),
+            runtime.path(),
+            ClaimTiming {
+                total: Duration::from_millis(220),
+                attempt: Duration::from_millis(70),
+                socket: Duration::from_millis(50),
+            },
+            ready,
+        )
+        .unwrap();
+        assert!(matches!(failed, Claim::Secondary { activated: false }));
+        assert!(started.elapsed() < Duration::from_millis(1200));
+        slow.store(false, Ordering::SeqCst);
+        let recovered = claim_in_with(
+            "test",
+            directory.path(),
+            runtime.path(),
+            ClaimTiming {
+                total: Duration::from_secs(1),
+                attempt: Duration::from_millis(500),
+                socket: Duration::from_millis(250),
+            },
+            ready,
+        )
+        .unwrap();
+        assert!(matches!(recovered, Claim::Secondary { activated: true }));
+        drop(primary);
+    }
+
+    #[test]
+    fn preview_overlap_rejects_runtime_writes_and_selects_safe_candidate() {
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let preview = root.path().join("preview");
+        fs::create_dir_all(&preview).unwrap();
+        let runtime_inside = preview.join("runtime");
+        let safe_runtime = root.path().join("safe-runtime");
+        let directory = tempfile::tempdir().unwrap();
+        let error = claim_in_with_preview(
+            "readonly",
+            directory.path(),
+            &runtime_inside,
+            Some(&preview),
+            TEST_TIMING,
+            ready,
+        )
+        .unwrap_err();
+        assert!(error.contains("预览范围"), "{error}");
+        assert!(
+            !runtime_inside.exists(),
+            "rejected preview runtime directory must not be created"
+        );
+        assert_eq!(
+            select_runtime_dir_from(
+                &[runtime_inside.clone(), safe_runtime.clone()],
+                Some(&preview)
+            )
+            .unwrap(),
+            safe_runtime
+        );
+        assert!(
+            select_runtime_dir_from(&[runtime_inside, preview.clone()], Some(&preview)).is_err(),
+            "all candidates inside the preview scope must fail safely"
+        );
+    }
+
+    #[test]
+    fn exit_during_inflight_activation_hands_off_lock_and_cleans_markers() {
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let primary = claim_in_with(
+            "test",
+            directory.path(),
+            runtime.path(),
+            ClaimTiming {
+                total: Duration::from_secs(2),
+                attempt: Duration::from_millis(200),
+                socket: Duration::from_millis(400),
+            },
+            move || {
+                let _ = entered_tx.send(());
+                if let Some(receiver) = release_rx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    let _ = receiver.recv_timeout(Duration::from_secs(1));
+                }
+                Err("主实例正在退出".to_string())
+            },
+        )
+        .unwrap();
+        assert!(matches!(primary, Claim::Primary(_)));
+
+        let path = directory.path().to_path_buf();
+        let runtime_path = runtime.path().to_path_buf();
+        let secondary = thread::spawn(move || {
+            claim_in_with(
+                "test",
+                &path,
+                &runtime_path,
+                ClaimTiming {
+                    total: Duration::from_secs(3),
+                    attempt: Duration::from_millis(150),
+                    socket: Duration::from_millis(100),
+                },
+                ready,
+            )
+            .unwrap()
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("secondary reached primary activation callback");
+        let drop_thread = thread::spawn(move || drop(primary));
+        thread::sleep(Duration::from_millis(60));
+        let _ = release_tx.send(());
+        drop_thread.join().unwrap();
+        let claim = secondary.join().unwrap();
+        match claim {
+            Claim::Primary(new_primary) => {
+                let (lock_path, info_path) = marker_paths("test", directory.path(), runtime.path());
+                assert!(read_info(&info_path).is_some());
+                drop(new_primary);
+                assert!(
+                    !info_path.exists(),
+                    "new primary must remove its instance info marker on exit"
+                );
+                let lock_check = open_private_rw(&lock_path).unwrap();
+                assert!(FileExt::try_lock(&lock_check).is_ok());
+            }
+            Claim::Secondary { activated: true } => {
+                panic!("primary exited during activation; secondary must take the released lock");
+            }
+            Claim::Secondary { activated: false } => {
+                panic!("secondary must either confirm recovery or become the new primary");
+            }
+        }
     }
 }

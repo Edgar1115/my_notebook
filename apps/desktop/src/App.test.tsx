@@ -5260,3 +5260,223 @@ describe("stage 2.6 acceptance regressions", () => {
     );
   });
 });
+
+describe("stage 2.6 review regressions: settings events and cross-field appearance", () => {
+  const desktopView = (
+    patch: Partial<DesktopSettingsView> = {},
+  ): DesktopSettingsView => ({
+    frame: null,
+    pinned: false,
+    fontScale: 1,
+    appearance: "paper",
+    trayAvailable: true,
+    revision: 0,
+    settingsError: null,
+    ...patch,
+  });
+
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  it("keeps the pending font preview when the theme changes before the font response", async () => {
+    const bridge = makeBridge();
+    const fontRequest = deferred<DesktopSettingsView>();
+    const themeRequest = deferred<DesktopSettingsView>();
+    bridge.updateAppearance
+      .mockReturnValueOnce(fontRequest.promise)
+      .mockReturnValueOnce(themeRequest.promise);
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.getDesktopSettings).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    fireEvent.change(within(dialog).getByRole("slider", { name: "字体大小" }), {
+      target: { value: "125" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
+      target: { value: "dark" },
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.25");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+
+    // Theme response arrives first with the older font value; the still
+    // pending font preview must remain visible.
+    await act(async () => {
+      themeRequest.resolve(
+        desktopView({ revision: 1, fontScale: 1, appearance: "dark" }),
+      );
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.25");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+
+    await act(async () => {
+      fontRequest.resolve(
+        desktopView({ revision: 2, fontScale: 1.25, appearance: "dark" }),
+      );
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.25");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+  });
+
+  it("keeps the pending theme preview when font changes before the theme response", async () => {
+    const bridge = makeBridge();
+    const themeRequest = deferred<DesktopSettingsView>();
+    const fontRequest = deferred<DesktopSettingsView>();
+    bridge.updateAppearance
+      .mockReturnValueOnce(themeRequest.promise)
+      .mockReturnValueOnce(fontRequest.promise);
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.getDesktopSettings).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
+      target: { value: "system" },
+    });
+    fireEvent.change(within(dialog).getByRole("slider", { name: "字体大小" }), {
+      target: { value: "150" },
+    });
+    expect(document.documentElement.dataset.appearance).toBe("system");
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.5");
+
+    await act(async () => {
+      fontRequest.resolve(
+        desktopView({ revision: 1, fontScale: 1.5, appearance: "paper" }),
+      );
+    });
+    expect(document.documentElement.dataset.appearance).toBe("system");
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.5");
+
+    await act(async () => {
+      themeRequest.resolve(
+        desktopView({ revision: 2, fontScale: 1.5, appearance: "system" }),
+      );
+    });
+    expect(document.documentElement.dataset.appearance).toBe("system");
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.5");
+  });
+
+  it("rolls back only the failed field while the other pending preview stays visible", async () => {
+    const bridge = makeBridge();
+    const fontRequest = deferred<DesktopSettingsView>();
+    const themeRequest = deferred<DesktopSettingsView>();
+    bridge.updateAppearance
+      .mockReturnValueOnce(fontRequest.promise)
+      .mockReturnValueOnce(themeRequest.promise);
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.getDesktopSettings).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    fireEvent.change(within(dialog).getByRole("slider", { name: "字体大小" }), {
+      target: { value: "125" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
+      target: { value: "dark" },
+    });
+
+    await act(async () => {
+      fontRequest.reject(new Error("字体保存失败"));
+    });
+    await waitFor(() =>
+      expect(screen.getByText("外观设置保存失败：字体保存失败")).toBeTruthy(),
+    );
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+
+    await act(async () => {
+      themeRequest.reject(new Error("主题保存失败"));
+    });
+    await waitFor(() =>
+      expect(screen.getByText("外观设置保存失败：主题保存失败")).toBeTruthy(),
+    );
+    expect(document.documentElement.dataset.appearance).toBe("paper");
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1");
+  });
+
+  it("keeps the newest rapid theme change when same-field responses arrive out of order", async () => {
+    const bridge = makeBridge();
+    const first = deferred<DesktopSettingsView>();
+    const second = deferred<DesktopSettingsView>();
+    bridge.updateAppearance
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.getDesktopSettings).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
+      target: { value: "system" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
+      target: { value: "dark" },
+    });
+    await act(async () => {
+      second.resolve(desktopView({ revision: 2, appearance: "dark" }));
+    });
+    await act(async () => {
+      first.resolve(desktopView({ revision: 1, appearance: "system" }));
+    });
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+  });
+
+  it("shows and clears the persistence banner from background geometry failure/recovery events without touching the journal", async () => {
+    const bridge = makeBridge();
+    const handlers: DesktopEventHandlers = {};
+    bridge.subscribeDesktopEvents.mockImplementation((next) => {
+      Object.assign(handlers, next);
+      return () => {};
+    });
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.subscribeDesktopEvents).toHaveBeenCalled());
+
+    act(() => {
+      handlers.onSettingsChanged?.(
+        desktopView({
+          revision: 2,
+          frame: {
+            x: 100,
+            y: 120,
+            width: 500,
+            height: 700,
+            scaleFactor: 2,
+          },
+          settingsError: "无法写入设置：Permission denied",
+        }),
+      );
+    });
+    const banner = await screen.findByRole("alert", { name: "设置尚未持久化提示" });
+    expect(banner.textContent).toContain("无法写入设置：Permission denied");
+    expect(banner.textContent).toContain("journal.json");
+    expect(bridge.reloadJournal).not.toHaveBeenCalled();
+
+    act(() => {
+      handlers.onSettingsChanged?.(
+        desktopView({
+          revision: 3,
+          frame: {
+            x: 100,
+            y: 120,
+            width: 500,
+            height: 700,
+            scaleFactor: 2,
+          },
+          settingsError: null,
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("alert", { name: "设置尚未持久化提示" })).toBeNull(),
+    );
+    expect(bridge.reloadJournal).not.toHaveBeenCalled();
+    expect(bridge.loadSnapshot).toHaveBeenCalledTimes(1);
+  });
+});

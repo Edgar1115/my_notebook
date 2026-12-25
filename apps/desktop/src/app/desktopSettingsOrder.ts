@@ -30,15 +30,18 @@ export interface DesktopSettingsResolution {
  * - Snapshots carry the settings store's monotonic `revision`; a snapshot older
  *   than the one already accepted is ignored so a slow response cannot roll
  *   back a newer menu/tray action or a newer command response.
- * - Optimistic appearance and pin edits are tracked separately by request
- *   token. They stay visible until the matching request settles; a failed
- *   latest request drops only its override so the last confirmed state shows.
+ * - Optimistic font and appearance edits are tracked independently by
+ *   request token. Each field stays visible until its own matching request
+ *   settles; a failed latest request drops only that field's override so the
+ *   last confirmed state shows while the other pending preview is preserved.
  * - Overrides from older requests never hide newer ones, and responses for
  *   superseded tokens never clear a newer pending edit.
  */
 export class DesktopSettingsArbiter {
   private authoritative: DesktopSettingsView | null = null;
-  private appearance: DesktopAppearanceRequest | null = null;
+  private pendingFontScale: { token: number; value: number } | null = null;
+  private pendingAppearance: { token: number; value: AppearanceMode } | null =
+    null;
   private pin: DesktopPinRequest | null = null;
   private nextToken = 0;
 
@@ -53,19 +56,32 @@ export class DesktopSettingsArbiter {
 
   beginAppearance(patch: DesktopAppearancePatch): DesktopAppearanceRequest {
     this.nextToken += 1;
-    const request = { token: this.nextToken, patch };
-    this.appearance = request;
-    return request;
+    const token = this.nextToken;
+    if (patch.fontScale !== undefined) {
+      this.pendingFontScale = { token, value: patch.fontScale };
+    }
+    if (patch.appearance !== undefined) {
+      this.pendingAppearance = { token, value: patch.appearance };
+    }
+    return { token, patch };
   }
 
   /**
-   * Clears the appearance override only when `token` is the newest request.
-   * Returns true when this request is still the latest one the UI shows.
+   * Clears each field override only when `token` is that field's newest
+   * request. Returns true when this request still owns at least one field
+   * the UI was showing.
    */
   settleAppearance(token: number): boolean {
-    if (this.appearance?.token !== token) return false;
-    this.appearance = null;
-    return true;
+    let latest = false;
+    if (this.pendingFontScale?.token === token) {
+      this.pendingFontScale = null;
+      latest = true;
+    }
+    if (this.pendingAppearance?.token === token) {
+      this.pendingAppearance = null;
+      latest = true;
+    }
+    return latest;
   }
 
   beginPinToggle(): DesktopPinRequest {
@@ -97,20 +113,19 @@ export class DesktopSettingsArbiter {
   resolve(): DesktopSettingsResolution | null {
     if (!this.authoritative) return null;
     const view: DesktopSettingsView = { ...this.authoritative };
-    if (this.appearance) {
-      if (this.appearance.patch.fontScale !== undefined) {
-        view.fontScale = this.appearance.patch.fontScale;
-      }
-      if (this.appearance.patch.appearance !== undefined) {
-        view.appearance = this.appearance.patch.appearance;
-      }
+    if (this.pendingFontScale) {
+      view.fontScale = this.pendingFontScale.value;
+    }
+    if (this.pendingAppearance) {
+      view.appearance = this.pendingAppearance.value;
     }
     if (this.pin) {
       view.pinned = this.pin.pinned;
     }
     return {
       view,
-      appearancePending: this.appearance !== null,
+      appearancePending:
+        this.pendingFontScale !== null || this.pendingAppearance !== null,
       pinPending: this.pin !== null,
     };
   }

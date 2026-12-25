@@ -101,43 +101,85 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("私有目录路径不是普通目录：{}", path.display()),
-                ));
-            }
-            tighten_dir(path, &metadata)
-        }
+        Ok(metadata) => validate_private_dir(path, &metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::fs::DirBuilder;
-                use std::os::unix::fs::DirBuilderExt;
-                DirBuilder::new().mode(0o700).create(path)?;
+            match create_private_dir(path) {
+                Ok(()) => Ok(()),
+                // Multiple processes may race to create the same first-run
+                // runtime directory. `AlreadyExists` is only acceptable after
+                // re-checking that the winning entry is a real directory with
+                // the expected private permissions; ordinary files, symlinks,
+                // inaccessible directories and wrong permissions keep an
+                // explicit error.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(path)?;
+                    validate_private_dir(path, &metadata)
+                }
+                Err(error) => Err(error),
             }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir(path)?;
-            }
-            Ok(())
         }
         Err(error) => Err(error),
     }
 }
 
+fn validate_private_dir(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("私有目录路径不是普通目录：{}", path.display()),
+        ));
+    }
+    validate_dir_permissions(path, metadata)
+}
+
 #[cfg(unix)]
-fn tighten_dir(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::DirBuilderExt;
+    DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)
+}
+
+#[cfg(unix)]
+fn validate_dir_permissions(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "私有目录权限不安全（所有者需要可访问权限，实际 {mode:04o}）：{}",
+                path.display()
+            ),
+        ));
+    }
+    if mode != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("无法收紧私有目录权限：{}：{error}", path.display()),
+            )
+        })?;
+        let tightened = fs::symlink_metadata(path)?.permissions().mode() & 0o7777;
+        if tightened != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "私有目录权限不安全（需要 0700，实际 {tightened:04o}）：{}",
+                    path.display()
+                ),
+            ));
+        }
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn tighten_dir(_path: &Path, _metadata: &fs::Metadata) -> io::Result<()> {
+fn validate_dir_permissions(_path: &Path, _metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 

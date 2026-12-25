@@ -13,7 +13,10 @@ use desktodo_core::LocalTimeZone;
 use desktodo_storage_json::{has_legacy_files, DataMode, JournalSession};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::Manager;
+
+const MAIN_THREAD_ACTIVATION_TIMEOUT: Duration = Duration::from_millis(320);
 
 pub struct AppState {
     pub session: Arc<JournalSession>,
@@ -74,16 +77,29 @@ pub fn run() {
             let plan = adapters::paths::DataPlan::from_environment(app_data_dir)
                 .map_err(adapters::paths::io_error)?;
             let settings_path = plan.settings_path.clone();
+            let preview_scope = plan.preview_scope();
             let mode_key = plan.mode_key();
             let data_directory = plan.directory.clone();
             let activation_handle = app.handle().clone();
-            let claim = single_instance::claim(mode_key, &data_directory, move || {
-                let handle = activation_handle.clone();
-                let callback_handle = handle.clone();
-                let _ = handle.run_on_main_thread(move || {
-                    desktop::show_main_window(&callback_handle);
-                });
-            })
+            let claim = single_instance::claim(
+                mode_key,
+                &data_directory,
+                preview_scope.as_deref(),
+                move || {
+                    let handle = activation_handle.clone();
+                    let callback_handle = handle.clone();
+                    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+                    handle
+                        .run_on_main_thread(move || {
+                            let result = desktop::activate_main_window(&callback_handle);
+                            let _ = result_tx.send(result);
+                        })
+                        .map_err(|error| format!("无法将窗口激活排入主线程：{error}"))?;
+                    result_rx
+                        .recv_timeout(MAIN_THREAD_ACTIVATION_TIMEOUT)
+                        .map_err(|_| "主线程未在时限内回传窗口激活结果".to_string())?
+                },
+            )
             .map_err(adapters::paths::io_error)?;
             let guard = match claim {
                 single_instance::Claim::Primary(guard) => Some(guard),
@@ -93,7 +109,7 @@ pub fn run() {
                     // activation could not be confirmed, surface a non-zero
                     // status instead of pretending the window was shown.
                     if !activated {
-                        eprintln!("DeskTodo 已有实例正在运行，但未能发送激活请求");
+                        eprintln!("DeskTodo 已有实例正在运行，但未能确认主窗口已恢复");
                         std::process::exit(1);
                     }
                     std::process::exit(0);
@@ -101,7 +117,8 @@ pub fn run() {
             };
             let state = bootstrap(plan).map_err(adapters::paths::io_error)?;
             app.manage(state);
-            desktop::initialize(app, settings_path, guard).map_err(adapters::paths::io_error)?;
+            desktop::initialize(app, settings_path, preview_scope, guard)
+                .map_err(adapters::paths::io_error)?;
             Ok(())
         })
         .on_window_event(desktop::handle_window_event)

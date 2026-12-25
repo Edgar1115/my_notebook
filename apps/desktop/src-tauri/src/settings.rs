@@ -159,6 +159,7 @@ struct Inner {
 /// active and are surfaced through `last_error` rather than failing the UI.
 pub struct SettingsStore {
     path: Option<PathBuf>,
+    preview_scope: Option<PathBuf>,
     inner: Mutex<Inner>,
 }
 
@@ -166,6 +167,20 @@ impl SettingsStore {
     /// Loads settings from disk. `None` creates a memory-only store for
     /// read-only preview directories that overlap every persistent location.
     pub fn load(path: Option<PathBuf>) -> Self {
+        Self::load_scoped(path, None)
+    }
+
+    /// Loads settings and keeps the read-only preview root that must never be
+    /// written. If the selected settings path cannot be proven to live outside
+    /// that preview scope (including symlinked entries or aliases), the store
+    /// degrades to memory-only for the session.
+    pub fn load_scoped(path: Option<PathBuf>, preview_scope: Option<PathBuf>) -> Self {
+        let path = path.filter(|path| match preview_scope.as_deref() {
+            Some(preview) => {
+                crate::adapters::paths::settings_path_is_outside_preview(path, preview)
+            }
+            None => true,
+        });
         let settings = path
             .as_ref()
             .and_then(|path| fs::read(path).ok())
@@ -173,6 +188,7 @@ impl SettingsStore {
             .unwrap_or_default();
         Self {
             path,
+            preview_scope,
             inner: Mutex::new(Inner {
                 settings,
                 last_error: None,
@@ -222,7 +238,8 @@ impl SettingsStore {
         // are persisted once that condition clears.
         if (changed || before_error.is_some()) && self.path.is_some() {
             if let Some(path) = self.path.as_deref() {
-                next_error = write_atomic(path, &inner.settings).err();
+                next_error =
+                    write_atomic(path, &inner.settings, self.preview_scope.as_deref()).err();
             }
         }
         if changed || next_error != before_error {
@@ -237,25 +254,82 @@ impl SettingsStore {
     }
 }
 
-fn write_atomic(path: &Path, settings: &AppSettings) -> Result<(), String> {
+fn write_atomic(
+    path: &Path,
+    settings: &AppSettings,
+    preview_scope: Option<&Path>,
+) -> Result<(), String> {
+    use crate::adapters::paths::{is_same_or_inside, path_key, settings_path_is_outside_preview};
+
     let bytes = settings.to_json_bytes()?;
+    let final_name = path
+        .file_name()
+        .ok_or_else(|| format!("设置文件路径没有文件名：{}", path.display()))?
+        .to_os_string();
+    if final_name == std::ffi::OsStr::new(".") || final_name == std::ffi::OsStr::new("..") {
+        return Err(format!("设置文件路径无效：{}", path.display()));
+    }
+    // Refuse a symlink at the settings path before creating or replacing any
+    // directory entry. A symlink (and its target) must stay untouched.
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!("拒绝覆盖符号链接设置文件：{}", path.display()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    if let Some(preview) = preview_scope {
+        if !settings_path_is_outside_preview(path, preview) {
+            return Err(format!(
+                "设置路径位于只读预览范围或无法确认安全：{}",
+                path.display()
+            ));
+        }
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(Path::to_path_buf);
     if let Some(parent) = &parent {
-        if parent.starts_with(crate::secure_fs::user_private_root()) {
+        if parent.starts_with(crate::secure_fs::user_private_root())
+            || parent.starts_with(crate::secure_fs::user_private_temp_root())
+        {
             crate::secure_fs::ensure_private_dir(parent).map_err(|error| error.to_string())?;
         } else {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
     }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("settings.json");
     let directory = parent.unwrap_or_else(|| PathBuf::from("."));
-    let temp_path = directory.join(format!(
+    let actual_directory = fs::canonicalize(&directory).map_err(|error| error.to_string())?;
+    if !actual_directory.is_dir() {
+        return Err(format!(
+            "设置目录不是普通目录：{}",
+            actual_directory.display()
+        ));
+    }
+    if let Some(preview) = preview_scope {
+        if is_same_or_inside(&path_key(&actual_directory), &path_key(preview)) {
+            return Err(format!(
+                "设置保存目录位于只读预览范围：{}",
+                actual_directory.display()
+            ));
+        }
+    }
+    let final_path = actual_directory.join(&final_name);
+    match fs::symlink_metadata(&final_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "拒绝覆盖符号链接设置文件：{}",
+                final_path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let file_name = final_name.to_string_lossy();
+    let temp_path = actual_directory.join(format!(
         ".{file_name}.tmp-{}-{}",
         std::process::id(),
         Uuid::new_v4().simple()
@@ -265,9 +339,38 @@ fn write_atomic(path: &Path, settings: &AppSettings) -> Result<(), String> {
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp_path, path)?;
+        // Re-check the actual directory and final directory entry right before
+        // replacement so an aliased/swapped directory or injected symlink is
+        // never written through, and never replaced.
+        let reopened_directory = fs::canonicalize(&directory)?;
+        if reopened_directory != actual_directory {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "设置目录在保存期间发生变化",
+            ));
+        }
+        if let Some(preview) = preview_scope {
+            if is_same_or_inside(&path_key(&reopened_directory), &path_key(preview)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "设置目录在保存期间进入只读预览范围",
+                ));
+            }
+        }
+        match fs::symlink_metadata(&final_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "设置文件在保存期间变成符号链接",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(&temp_path, &final_path)?;
         #[cfg(unix)]
-        if let Ok(directory_handle) = File::open(&directory) {
+        if let Ok(directory_handle) = File::open(&actual_directory) {
             // Best effort: make the rename durable on Unix filesystems.
             let _ = directory_handle.sync_all();
         }
@@ -495,5 +598,149 @@ mod tests {
         store.update(|settings| settings.font_scale = 2.0);
         assert_eq!(fs::read(&path).unwrap(), first);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    }
+
+    #[test]
+    fn scoped_store_persists_safe_path_after_restart_and_stays_memory_only_inside_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let preview = root.path().join("preview");
+        fs::create_dir_all(&preview).unwrap();
+        let safe_path = root.path().join("outside-app").join("settings.json");
+        let store = SettingsStore::load_scoped(Some(safe_path.clone()), Some(preview.clone()));
+        assert_eq!(store.path(), Some(safe_path.as_path()));
+        store.update(|settings| {
+            settings.font_scale = 1.5;
+            settings.appearance = AppearanceMode::Dark;
+        });
+        assert_eq!(store.last_error(), None);
+        assert!(safe_path.exists());
+        assert_eq!(fs::read_dir(&preview).unwrap().count(), 0);
+        let reloaded = SettingsStore::load_scoped(Some(safe_path.clone()), Some(preview.clone()));
+        assert_eq!(reloaded.get().font_scale, 1.5);
+        assert_eq!(reloaded.get().appearance, AppearanceMode::Dark);
+
+        let inside = preview.join("settings.json");
+        let memory = SettingsStore::load_scoped(Some(inside.clone()), Some(preview.clone()));
+        assert!(
+            memory.path().is_none(),
+            "unprovable or preview-contained settings path must become memory-only"
+        );
+        let updated = memory.update(|settings| {
+            settings.font_scale = 1.75;
+            settings.appearance = AppearanceMode::System;
+            settings.pinned = true;
+        });
+        assert_eq!(updated.font_scale, 1.75);
+        assert_eq!(memory.get().appearance, AppearanceMode::System);
+        assert!(memory.last_error().is_none());
+        assert!(!inside.exists());
+        let view = memory.view(true);
+        assert_eq!(view.font_scale, 1.75);
+        assert!(view.settings_error.is_none());
+        assert!(view.revision > 0);
+        assert_eq!(fs::read_dir(&preview).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_symlink_path_is_preserved_for_scoped_and_unscoped_stores() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let preview = root.path().join("preview");
+        fs::create_dir_all(&preview).unwrap();
+        let target = root.path().join("outside-target.json");
+        fs::write(&target, b"target-original").unwrap();
+        let link = preview.join("settings.json");
+        symlink(&target, &link).unwrap();
+
+        let scoped = SettingsStore::load_scoped(Some(link.clone()), Some(preview.clone()));
+        assert!(
+            scoped.path().is_none(),
+            "a symlinked settings entry cannot be proven safe for preview writes"
+        );
+        scoped.update(|settings| {
+            settings.font_scale = 1.5;
+            settings.appearance = AppearanceMode::Dark;
+        });
+        assert_eq!(scoped.get().font_scale, 1.5);
+        assert!(scoped.last_error().is_none());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"target-original");
+        let names: Vec<_> = fs::read_dir(&preview)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
+
+        let unscoped = SettingsStore::load(Some(link.clone()));
+        assert_eq!(unscoped.path(), Some(link.as_path()));
+        let updated = unscoped.update(|settings| settings.font_scale = 1.25);
+        assert_eq!(updated.font_scale, 1.25);
+        assert!(
+            unscoped.last_error().is_some(),
+            "write_atomic must reject replacing a symlink settings entry"
+        );
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"target-original");
+        assert_eq!(fs::read_dir(&preview).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_write_checks_actual_temp_directory_and_final_entry_not_preview() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let preview = root.path().join("preview");
+        let safe_parent = root.path().join("safe-parent");
+        fs::create_dir_all(&preview).unwrap();
+        fs::create_dir_all(&safe_parent).unwrap();
+        let path = safe_parent.join("settings.json");
+        let store = SettingsStore::load_scoped(Some(path.clone()), Some(preview.clone()));
+        assert_eq!(store.path(), Some(path.as_path()));
+
+        // After selection, swap the parent directory for a symlink into the
+        // preview. The write-time check of the actual temp directory must
+        // refuse without creating anything in the preview.
+        fs::remove_dir(&safe_parent).unwrap();
+        symlink(&preview, &safe_parent).unwrap();
+        let updated = store.update(|settings| settings.font_scale = 1.5);
+        assert_eq!(updated.font_scale, 1.5);
+        assert!(store.last_error().is_some());
+        assert_eq!(
+            fs::read_dir(&preview).unwrap().count(),
+            0,
+            "preview directory must stay untouched after directory alias swap"
+        );
+
+        // A symlink injected at the final settings entry after load is also
+        // rejected without touching the link or its target.
+        let real_parent = root.path().join("real-parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        let safe_path = real_parent.join("settings.json");
+        let outside_target = root.path().join("outside-target.json");
+        fs::write(&outside_target, b"keep-target").unwrap();
+        let second = SettingsStore::load_scoped(Some(safe_path.clone()), Some(preview.clone()));
+        symlink(&outside_target, &safe_path).unwrap();
+        let updated = second.update(|settings| settings.font_scale = 1.25);
+        assert_eq!(updated.font_scale, 1.25);
+        assert!(second.last_error().is_some());
+        assert!(fs::symlink_metadata(&safe_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&outside_target).unwrap(), b"keep-target");
+        let names: Vec<_> = fs::read_dir(&real_parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
     }
 }
