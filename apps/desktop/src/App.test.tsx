@@ -5216,3 +5216,47 @@ describe("stage 2.5 desktop interaction: appearance, pin, tray commands and shor
     expect(bridge.quitApp).not.toHaveBeenCalled();
   });
 });
+
+describe("stage 2.6 acceptance regressions", () => {
+  it("keeps a long Chinese rapid draft across secondary navigation and guards inline edit IME composition", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    const longDraft =
+      "长中文草稿：" +
+      "切换月日志和日记后，输入框中的未提交内容必须完整保留，不能因为页面重绘而丢失。".repeat(5);
+    const rapidInput = screen.getByRole("textbox", { name: "快速记录内容" });
+    fireEvent.change(rapidInput, { target: { value: longDraft } });
+
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    expect(screen.getByRole("heading", { name: "月日志", level: 2 })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "日记" }));
+    expect(await screen.findByRole("textbox", { name: "快速记录内容" })).toHaveProperty(
+      "value",
+      longDraft,
+    );
+
+    fireEvent.click(screen.getByText("写周报"));
+    const editInput = screen.getByLabelText("编辑条目内容");
+    expect(document.activeElement).toBe(editInput);
+    const longTitle =
+      "行内编辑长中文标题：" +
+      "在中文输入法组合态按回车不能提前提交，组合结束后按回车才保存并保持焦点与布局稳定。".repeat(5);
+    fireEvent.change(editInput, { target: { value: longTitle } });
+    fireEvent.compositionStart(editInput);
+    fireEvent.keyDown(editInput, { key: "Enter", keyCode: 229, isComposing: true });
+    expect(bridge.updateEntry).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("编辑条目内容")).toHaveProperty("value", longTitle);
+
+    fireEvent.compositionEnd(editInput);
+    fireEvent.keyDown(editInput, { key: "Enter" });
+    await waitFor(() =>
+      expect(bridge.updateEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          entryId: "task-open",
+          text: longTitle,
+          originalText: "写周报",
+        }),
+      ),
+    );
+  });
+});

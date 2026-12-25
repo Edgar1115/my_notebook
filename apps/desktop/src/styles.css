@@ -80,7 +80,11 @@ button:disabled {
   height: 100dvh;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  /* Vertical fallback matters only at the smallest window / 200% font when
+     fixed chrome, notices and the settings error banner exceed the viewport:
+     let the shell scroll instead of clipping the retry action out of reach. */
+  overflow-x: hidden;
+  overflow-y: auto;
   background-color: var(--paper);
   background-image: radial-gradient(circle, rgba(23, 31, 49, 0.055) 0.7px, transparent 0.8px);
   background-size: 12px 12px;
@@ -352,7 +356,7 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 0.15rem;
-  max-height: 8.5rem;
+  max-height: min(8.5rem, 30vh);
   overflow-y: auto;
 }
 
@@ -655,8 +659,9 @@ button:disabled {
 
 .rapid-input-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.4rem 0.5rem;
   padding: 0.3rem 0.3rem 0.3rem 0.75rem;
   border: 1px solid var(--hairline);
   border-radius: 0.75rem;
@@ -670,7 +675,7 @@ button:disabled {
 }
 
 .rapid-input {
-  flex: 1 1 auto;
+  flex: 1 1 7rem;
   min-width: 0;
   width: 100%;
   padding: 0.15rem 0;
@@ -697,6 +702,7 @@ button:disabled {
 
 .submit-button {
   flex: none;
+  margin-left: auto;
   min-width: 2.75rem;
   min-height: 1.875rem;
 }
@@ -1137,6 +1143,21 @@ button:disabled {
     font-size: 3.25rem;
   }
 
+  .month-calendar {
+    padding-left: 0.25rem;
+    padding-right: 0.25rem;
+  }
+
+  .calendar-weekdays,
+  .calendar-grid {
+    column-gap: 0;
+  }
+
+  .calendar-day {
+    padding-left: 0;
+    padding-right: 0;
+  }
+
   .scroll-area {
     padding-left: 0.75rem;
     padding-right: 0.75rem;
@@ -1468,8 +1489,9 @@ button:disabled {
 
 .rapid-picker {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   min-width: 0;
   flex: 1 1 180px;
 }
@@ -1482,7 +1504,7 @@ button:disabled {
 
 .rapid-select {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 8rem;
 }
 
 .inline-collection-creator {

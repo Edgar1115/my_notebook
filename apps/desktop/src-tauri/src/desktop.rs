@@ -1089,6 +1089,10 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
                 let next = !state.settings.get().pinned;
                 if let Err(error) = set_pinned(app, &state, next) {
                     eprintln!("{error}");
+                    // The native check item toggled itself before dispatch;
+                    // put it and the UI back on the confirmed setting.
+                    sync_tray_pin_indicator(&state, state.settings.get().pinned);
+                    emit_settings_changed(app, &state.settings_view());
                 }
             }
         }

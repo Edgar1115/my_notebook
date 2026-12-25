@@ -4,7 +4,7 @@
 
 从日记的快速记录出发，用月日志、未来日志、合集、反思与自动索引把零散记录串成可回顾的笔记系统。旧版待办与周计划数据会在首次启动时无损迁入，并保留原文件和备份。
 
-> 阶段 1 已在 `codex/cross-platform-core` 建立 Rust + Tauri 2 + React + TypeScript 工程骨架与只读预览；阶段 2.0 已在独立分支 `codex/cross-platform-ui` 完成业务写入安全基础（单实例 `JournalSession`、事务与修订号、进程间锁、写保护、数据模式隔离、只读预览、契约与时区兼容测试）；阶段 2.1 已完成紧凑主窗口、导航、日记快速记录与条目操作，并完成统一界面状态、同锁快照、启动迁移检查与反馈、跨午夜日期刷新和路径校验收尾；阶段 2.2 已完成月日志（月历、月度待办、批量迁移）与未来日志（六个月份卡片、范围管理），以及日记/月日志/未来日志共用的行内迁移、计划、移动、完成/取消/重开状态流转。阶段 2.2 审查收尾已独立提交 `a1cc4dc`，补齐迁移历史记录只读限制、部分迁移失败后的可写重试、异步快照顺序与午夜失败重试、异步页面滚动恢复及真实 Tauri WebView 冒烟；阶段 2.3 已完成合集管理与索引迁移（合集创建/重命名/归档/恢复/删除与确认、合集详情快速记录与行内编辑、日志条目引用合集与内联原子批量编辑、移出引用保留原记录、索引自动汇总与关键词搜索及同窗口多目标跳转），其审查收尾已独立提交 `e2cdf30`，补齐编辑基准版本/原始字段冲突检测、迁移链类型保护、删除迁移目标后的历史状态与双向关联修复、合集详情引用面板及列表/详情独立滚动位置。阶段 2.4 已完成日反思与月度反思编辑（按日期/月份保留草稿、保存失败保留草稿重试、放弃草稿、未修改提示、旧版月度复盘保留、保存后同步刷新月历与索引），其审查收尾已独立提交，修复月度反思首次编辑只基于单个字段初始化导致另一字段丢失、为日/月反思增加基准修订号与原始字段冲突保护、清空带 `legacyDetail` 的历史迁移月度反思时保留原始资料，并放行合法迁移目标与普通未来计划任务的事件归属/合集引用而继续限制迁移历史来源；阶段 2.4 还完成日记/月日志/未来日志/合集详情统一的完整行内条目编辑（确认/取消/Enter/Esc/失焦保存/中文输入法组合态保护与失败重试）、快速记录的合集与事件选择器（任务专属归属事件、合集选择器内联创建新合集）以及已存在任务的归属事件行内面板（改归属、取消归属、删除事件自动解除且保留关联任务，分组即时更新）；全部业务校验与关联修改由 Rust 完成。阶段 2.5 已完成跨平台桌面系统交互，并作为独立提交保留：窗口自由拖动与水平/垂直独立缩放、多显示器/DPI/可用工作区恢复、默认窗口大小与位置恢复、75%–200% 全局字体缩放（5% 步进、即时预览、默认恢复）、始终置顶、Tauri 2 系统托盘与后台运行、关闭窗口与退出的区分、单实例激活、macOS Cmd / Windows·Linux Ctrl 快捷键，以及与 `journal.json` 分离的原子设置持久化；不替换、不删除现有 Swift 应用，也不触碰真实 Swift 用户数据目录。阶段 2.6 全量验收、阶段 3 安装包与移动端尚未开始；详见下方「跨平台阶段 2.2」至「跨平台阶段 2.5」及 [docs/cross-platform-architecture.md](docs/cross-platform-architecture.md)。
+> 阶段 1 已在 `codex/cross-platform-core` 建立 Rust + Tauri 2 + React + TypeScript 工程骨架与只读预览；阶段 2.0 已在独立分支 `codex/cross-platform-ui` 完成业务写入安全基础（单实例 `JournalSession`、事务与修订号、进程间锁、写保护、数据模式隔离、只读预览、契约与时区兼容测试）；阶段 2.1 已完成紧凑主窗口、导航、日记快速记录与条目操作，并完成统一界面状态、同锁快照、启动迁移检查与反馈、跨午夜日期刷新和路径校验收尾；阶段 2.2 已完成月日志（月历、月度待办、批量迁移）与未来日志（六个月份卡片、范围管理），以及日记/月日志/未来日志共用的行内迁移、计划、移动、完成/取消/重开状态流转。阶段 2.2 审查收尾已独立提交 `a1cc4dc`，补齐迁移历史记录只读限制、部分迁移失败后的可写重试、异步快照顺序与午夜失败重试、异步页面滚动恢复及真实 Tauri WebView 冒烟；阶段 2.3 已完成合集管理与索引迁移（合集创建/重命名/归档/恢复/删除与确认、合集详情快速记录与行内编辑、日志条目引用合集与内联原子批量编辑、移出引用保留原记录、索引自动汇总与关键词搜索及同窗口多目标跳转），其审查收尾已独立提交 `e2cdf30`，补齐编辑基准版本/原始字段冲突检测、迁移链类型保护、删除迁移目标后的历史状态与双向关联修复、合集详情引用面板及列表/详情独立滚动位置。阶段 2.4 已完成日反思与月度反思编辑（按日期/月份保留草稿、保存失败保留草稿重试、放弃草稿、未修改提示、旧版月度复盘保留、保存后同步刷新月历与索引），其审查收尾已独立提交，修复月度反思首次编辑只基于单个字段初始化导致另一字段丢失、为日/月反思增加基准修订号与原始字段冲突保护、清空带 `legacyDetail` 的历史迁移月度反思时保留原始资料，并放行合法迁移目标与普通未来计划任务的事件归属/合集引用而继续限制迁移历史来源；阶段 2.4 还完成日记/月日志/未来日志/合集详情统一的完整行内条目编辑（确认/取消/Enter/Esc/失焦保存/中文输入法组合态保护与失败重试）、快速记录的合集与事件选择器（任务专属归属事件、合集选择器内联创建新合集）以及已存在任务的归属事件行内面板（改归属、取消归属、删除事件自动解除且保留关联任务，分组即时更新）；全部业务校验与关联修改由 Rust 完成。阶段 2.5 已完成跨平台桌面系统交互，并作为独立提交保留：窗口自由拖动与水平/垂直独立缩放、多显示器/DPI/可用工作区恢复、默认窗口大小与位置恢复、75%–200% 全局字体缩放（5% 步进、即时预览、默认恢复）、始终置顶、Tauri 2 系统托盘与后台运行、关闭窗口与退出的区分、单实例激活、macOS Cmd / Windows·Linux Ctrl 快捷键，以及与 `journal.json` 分离的原子设置持久化；不替换、不删除现有 Swift 应用，也不触碰真实 Swift 用户数据目录。阶段 2.5 审查收尾已独立提交 `d32b09a`；阶段 2.6 已完成全量对照验收并作为独立提交保留（详见下方「跨平台阶段 2.6」）；阶段 3 安装包与移动端尚未开始。详见下方「跨平台阶段 2.2」至「跨平台阶段 2.6」及 [docs/cross-platform-architecture.md](docs/cross-platform-architecture.md)。
 
 ![Desk Todo 日记](docs/journal-daily.png)
 
@@ -112,7 +112,7 @@ pnpm --filter desktop-sticky-note build
 pnpm --filter desktop-sticky-note tauri:build:debug
 ```
 
-阶段 2.1 已完成，其收尾修复已作为独立提交；阶段 2.2–2.5 已完成并分别独立提交，阶段 2.6 尚未开始，不提前开发。
+阶段 2.1 已完成，其收尾修复已作为独立提交；阶段 2.2–2.6 已完成并分别独立提交（阶段 2.5 审查收尾为 `d32b09a`，阶段 2.6 为全量对照验收），阶段 3 尚未开始，不提前开发。
 
 ## 跨平台阶段 2.2（月日志与未来日志）
 
@@ -201,16 +201,88 @@ pnpm --filter desktop-sticky-note tauri:build:debug
 ### 阶段 2.5 验证摘要（本地 macOS 已实际执行）
 
 - Rust（含审查收尾）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过，共 **137** 项（`desktodo-contracts` 9、`desktodo-core` 17、`desktodo-storage-json` 38、`desktodo-desktop` 73）；本阶段新增设置规范化/损坏回退/原子写与写失败重试（含仅内存模式、error 清除与 revision）、窗口布局/多显示器/DPI/离屏恢复与重置、几何实际读回/应用失败降级、Linux 托盘降级策略、只读预览设置哈希路径/父子与别名隔离、单实例激活/模式与目录隔离/token 校验/定长帧部分读取与超长拒绝/陈旧标记/并发启动/激活失败与退出竞态、字体步进与外观更新不改几何等回归测试。
-- 前端（含审查收尾）：`tsc --noEmit` 通过，Vitest **77** 项全部通过，Vite 生产构建通过；新增覆盖设置加载恢复、滑块即时预览/持久化/恢复默认/外观模式、快速连续拖动与乱序响应、连续置顶与旧失败忽略、菜单事件/响应乱序与旧 revision 忽略、保存失败保留内存值/面板和主窗口提示/重试清除错误、快捷键与输入法组合态保护、字体单次 5% 步进、Tauri 运行时禁用 WebView 重复快捷键而保留回退与 Escape、Cmd/Ctrl+N 聚焦快速记录、关闭与退出区分、图钉与托盘/命令同步及失败回滚、外观设置面板入口以及写保护下窗口/外观控件仍可用。
+- 前端（含审查收尾；阶段 2.6 新增 1 项长中文草稿/IME 回归后共 **78** 项）：`tsc --noEmit` 通过，Vitest **77** 项全部通过，Vite 生产构建通过；新增覆盖设置加载恢复、滑块即时预览/持久化/恢复默认/外观模式、快速连续拖动与乱序响应、连续置顶与旧失败忽略、菜单事件/响应乱序与旧 revision 忽略、保存失败保留内存值/面板和主窗口提示/重试清除错误、快捷键与输入法组合态保护、字体单次 5% 步进、Tauri 运行时禁用 WebView 重复快捷键而保留回退与 Escape、Cmd/Ctrl+N 聚焦快速记录、关闭与退出区分、图钉与托盘/命令同步及失败回滚、外观设置面板入口以及写保护下窗口/外观控件仍可用。
 - Swift：原 Swift 实现未改动，`swift test` **49** 项与 `.build/debug/DeskTodo --self-test` **351** 项继续通过。
 - Tauri 构建：`pnpm tauri:build:debug` 通过（非打包 debug 构建）。
 - 真实窗口验证（独立 `/tmp/desktodo-25-smoke` 数据目录、`DESKTODO_TAURI_MODE=test`、真实 Tauri WebView 与真实 `journal.json`/`settings.json`）：
   - 字体 75%/100%/150%/200% × 默认 `376×620`、最小 `320×380`、宽 `760×508`、高 `400×768` 四种窗口：无横向溢出、无按钮裁切/重叠、无控件越界；顶部区域与外观设置面板、主滚动区按需滚动；同时检查四档字体真实窗口截图。
   - 保存 frame 精确恢复；恢复默认位置回到主屏右上角，恢复默认大小回到 `376×620`；离屏保存位置自动回到主屏默认位置；1x 保存 frame 在 2x 显示器重算为 `800×1300`；第二显示器保存位置恢复并在该显示器上执行恢复位置/大小。
-  - 关闭按钮与 `⌘W` 隐藏窗口后，通过应用包 LaunchServices 重新打开两次均显示并聚焦（进程数保持 1），保留原位置、大小、置顶与外观；重复启动第二个进程 0.25 秒内退出且激活隐藏的主窗口，主窗口保持同一窗口 frame 与置顶状态。
+  - 当前阶段（阶段 2.2–2.5 当时验收）关闭按钮与 `⌘W` 隐藏窗口后，通过应用包 LaunchServices 重新打开两次均显示并聚焦（进程数保持 1），保留原位置、大小、置顶与外观；阶段 2.6 当前代码改为关闭按钮两次隐藏后 LaunchServices 重新打开均显示并聚焦，原位置/大小/置顶/外观保留，重复启动第二个进程约 0.25 秒退出并激活隐藏窗口且 frame 不再漂移；原生菜单 `⌘W` 物理按键因辅助功能授权限制待人工验收。
   - 损坏设置文件启动后回退默认值且 `journal.json` SHA-256 不变；通过滑块与真实命令验证字体/外观/图钉/重置在日志写保护下仍可用，`journal.json` 哈希不变；恢复写权限后新值可写入并在重启后恢复（150%、深色、置顶、位置尺寸保持）。
   - 审查收尾真实窗口冒烟（`review25` 阶段，同一独立测试目录）：Tauri 运行时内派发 `, = - 0 n w q 1 2 3` DOM `keydown` 后无对话框、无切页、无隐藏/退出、设置 revision 不变；打开外观面板拖动到 150% 并令数据目录只读后，界面即时显示 150% 且面板/主窗口先后显示「设置尚未持久化」与重试按钮，`desktop` 视图 `revision=1`、`settingsError` 含 `Permission denied`，磁盘 `settings.json` 保持旧值 125%，`journal.json` SHA-256 不变；恢复目录权限后点击「重试保存设置」，错误清除、`settings.json` 写入 150%，`journal.json` 哈希仍不变；快速双击置顶两次后状态回到原值且窗口层级一致；重启后从 `settings.json` 恢复 150%、深色、置顶。
   - 限制与待验收：本机辅助功能授权未开启，无法自动点击菜单栏托盘菜单项（已确认 `trayAvailable=true`、托盘构建成功；托盘菜单项处理与界面/置顶同步由命令、事件及单元/前端测试覆盖，真实鼠标点击仍待人工验收）；无法物理断开外接显示器，改以离屏 frame 恢复、跨 DPI 帧恢复与布局单元测试验证；Windows/Linux 真实桌面交互与 Apple Silicon 运行器待 CI/人工验收，未预先标记通过。
+
+## 跨平台阶段 2.6（全量对照验收）
+
+阶段 2.6 不新增业务范围：保持 JSON v1 业务格式不变、保留 Swift 原实现、不修改 `main`、不接触真实 Swift 用户数据、不发布安装包、不开发移动端、不引入 SQLite/云同步/账户系统、不恢复番茄钟等新业务功能、不引入新依赖。所有测试仅使用 `fixtures/` 或独立临时目录（`/tmp/desktodo-25-smoke/data`、`/tmp/desktodo-26-fixture` 与 Rust 测试内 `tempfile` 临时目录）。阶段 2.6 真实窗口验收工作目录为独立临时 harness `/tmp/desktodo-25-smoke`（不纳入仓库）；自动化测试运行地址为本地仓库根目录与 GitHub Actions `https://github.com/Edgar1115/my_notebook/actions/workflows/ci.yml`。
+
+### 发现并修复的问题
+
+- **最小窗口 200% 字体月历裁切**：`320×380` 窗口 200% 字体时 7 列月历日期按钮两位数字宽度超出 2px；在 `max-width: 360px` 下压缩月历内边距、取消列间距并移除日期按钮左右内边距后，所有圆角/滚动条组合下日期完整显示。
+- **最小窗口高字体快速记录不可用**：175%–200% 字体下未来日志卡片输入框被“添加到本月”按钮压到 11px，合集/归属事件选择器选中文本溢出；`.rapid-input-bar` 允许换行、输入框使用可换行 flex 基准并让提交按钮右对齐，`.rapid-picker` 允许换行且 `.rapid-select` 使用 `8rem` 基准，窄宽度时选择器落到下一行并完整显示。
+- **极端高度下设置错误横幅不可达**：最小窗口 200% 字体同时存在迁移提示和设置错误时，`.app-shell { overflow: hidden }` 会把设置错误横幅及“重试保存设置”按钮裁出视口；改为 `overflow-x: hidden; overflow-y: auto`，`.notice` 高度上限改为 `min(8.5rem, 30vh)`，外层可滚动到完整横幅与重试按钮。
+- **托盘置顶失败回滚**：托盘“始终置顶”调用真实窗口失败时重新同步托盘勾选为当前设置并广播设置事件，避免原生勾选与真实状态不一致。
+- **回归测试补充**：新增前端测试覆盖长中文快速记录草稿跨月日志/日记切换保留、行内编辑自动聚焦与中文输入法组合态回车保护；Vitest 由 77 增至 **78** 项。
+
+### 功能对照矩阵（原 Swift 基准 → Tauri 实现）
+
+| 功能 | Tauri 实现与验证（自动化 + 真实 WebView） | 状态 |
+| --- | --- | --- |
+| 快速记录 | Rust `rapid_log` 前缀解析、类型/记录日期/合集/事件归属；前端 `RapidLogPanel` 与真实 `ui26` 长中文提交、IME 组合态回车不误提交、草稿跨页面保留 | 已验证 |
+| 日记 | 日期切换（Rust `shift_local_date`）、按事件分组、行内操作、滚动 140→140 恢复、真实 `ui26` 同一主窗口 | 已验证 |
+| 月日志与月历 | 月历活动日期/圆点/今日描边、跳转当天、月份切换与草稿、月志新增；真实 4 尺寸 × 6 字体布局审计 | 已验证 |
+| 未来日志 | 6 个月份卡片、范围导航、卡片快速记录、移到与状态标记；真实布局审计（含最小窗口 200% 折行） | 已验证 |
+| 任务状态 | 完成/取消/重开/恢复/迁移/计划/移到全部经 Rust 命令与修订号校验；真实 `ui26` 完成→重开状态一致 | 已验证 |
+| 双向迁移链 | `migratedFromId`/`migratedToId` 双向关联、迁移历史不再激活/类型限制、目标删除保护；Core 与前端回归 | 已验证 |
+| 批量迁移 | 月日志未完成日记任务「全部迁移到下月」单次事务批处理、过期修订号拒绝、整体回滚 | 已验证 |
+| 合集 | 创建/重命名/归档/恢复/删除确认、详情快速记录、引用编辑、移出合集保留原记录、独立滚动；真实布局与搜索导航 | 已验证 |
+| 索引 | 自动汇总日志/合集/反思、关键词搜索、同窗口多目标跳转、草稿/查询/滚动保持；真实 `ui26` 搜索“跨平台”得到 5 条结果 | 已验证 |
+| 事件归属 | 任务归属/改归属/取消归属、按事件分组、删除事件解除归属且保留任务；真实 `ui26` 归属持久化 | 已验证 |
+| 日反思 | 按日期草稿保留、保存/未改动/失败重试/放弃、基准修订号与冲突重载；真实 4 尺寸 × 6 字体布局 | 已验证 |
+| 月反思 | 月度回顾 + 下月重点完整字段、按月份草稿、旧版 `legacyDetail` 保留、冲突/清空保护；布局与回归 | 已验证 |
+| 行内编辑 | 标题行内编辑、✓/×、Enter/Esc/失焦保存、IME 组合态保护、外部编辑冲突重试；真实 `ui26` 自动聚焦/取消恢复/长中文保存 | 已验证 |
+
+### 数据安全回归矩阵
+
+| 项目 | 覆盖测试与结果 | 状态 |
+| --- | --- | --- |
+| 旧版迁移 | `legacy_fixtures_migrate_losslessly_and_idempotently`、Swift `testLegacyMigrationIsLosslessAndIdempotent`、共享 manifest | 已验证 |
+| 部分迁移重试 | `pending_migration_fixture_resumes_only_failed_source`、`partial_migration_merges_monthly_reflection_and_retry_is_idempotent`、`first_migration_failure_blocks_writes_and_retry_unlocks` | 已验证 |
+| 未知字段/枚举/未来版本/结构不兼容 | `unsupported_unknown_and_incompatible_files_keep_original_bytes`、`structurally_invalid_values_are_not_treated_as_syntax_corruption`、跨语言 manifest 9 个失败/恢复样本 | 已验证 |
+| 损坏文件备份 | `corrupt_fixture_uses_unique_backup_without_deleting_older_backup`、`corrupt_recovery_blocks_when_external_modification_precedes_backup` | 已验证 |
+| 外部修改 | `external_modification_blocks_stale_store_saves_and_keeps_new_bytes`、`external_creation_or_deletion_blocks_stale_missing_and_loaded_stores`、前端冲突重载/重试 | 已验证 |
+| 过期修订号 | `revisions_reject_stale_submissions_and_advance_on_load_and_commit`、批处理过期拒绝、前端过期修订号刷新重试 | 已验证 |
+| 写保护 | `write_protected_loaded_journal_rejects_session_writes`、首次迁移失败写保护、前端写保护禁用与只读预览、真实 `review25` 目录只读设置写失败不碰日志 | 已验证 |
+| 原子保存 | 同目录独占临时文件 + `sync_all` + 原子重命名 + 目录同步、`updates_persist_atomically_and_reload_after_restart`、设置与日志分离持久化 | 已验证 |
+| 失败回滚 | `failed_save_rolls_back_memory_state`、`batch_commits_multiple_changes_once_and_rolls_back_whole_batch`、`failed_save_reports_command_error_and_rolls_back_memory_and_revision`、设置错误保留内存值 | 已验证 |
+| 旧版 `legacyDetail` | `v1_full_fixture_round_trip_preserves_semantics`、`clearing_legacy_reflection_keeps_detail_across_reload_and_remigration`、Swift 共享 fixture 测试 | 已验证 |
+| 数据模式与路径隔离 | `production_uses_dedicated_directory_without_sample_import`、`demo_uses_separate_directory_and_seeds_sample_once`、`test_mode_requires_explicit_directory_and_does_not_seed`、`readonly_preview_never_creates_or_modifies_files`、`test_mode_rejects_symlink_with_parent_traversal_aliasing_protected_directory`、单实例模式/目录别名隔离、只读预览设置重合/父子/别名隔离 | 已验证 |
+| 真实数据隔离 | 所有测试仅用 fixtures/临时目录；未读写 `~/Library/Application Support/DeskTodo*` | 已验证 |
+
+### 界面验收（真实 Tauri WebView，本地 macOS Apple Silicon）
+
+- **功能与交互流（`ui26`，独立临时数据目录，报告 `report26-ui26-final.json`）**：同一主窗口内完成一级/二级导航与操作；OS 层仅 1 个主窗口；快速记录填入长中文草稿后中文组合态回车被忽略、提交后输入框清空且完整文本持久化并渲染；草稿在月日志/日记与合集/日志切换后均保留；行内编辑自动聚焦、Esc 取消恢复原文、Enter 保存长中文标题并持久化；滚动位置 140→140 恢复；归属事件行内面板改归属后持久化 `eventId`；任务完成→重开状态回到 `open`；索引搜索“跨平台”得到 5 条结果且仍在同一窗口。
+- **布局矩阵（`ui26layout:<size>`，报告 `report26-ui26layout-{min,default,wide,tall}.json`）**：4 种窗口尺寸（默认 `376×620`、最小 `320×380`、宽 `760×508`、高 `400×768` 逻辑像素）× 6 档字体（75%/100%/125%/150%/175%/200%）× 13 个界面状态（日记、日迁移面板、月日志、月归属面板、未来日志、未来移到面板、合集列表、合集详情、合集迁移面板、索引、外观设置、设置错误对话框、主窗口设置错误横幅）= **312 次审计，0 项问题**。检查项：文档/主滚动区横向溢出、外层纵向裁切、按钮裁切/重叠/越界、控件过小或越界、文本裁切/横向溢出、对话框溢出。`min`/`tall` 的 200% 字体下 8 个关键状态保存真实窗口截图（`/tmp/desktodo-25-smoke/shots/ui26-*`）；极端情况下通过换行与纵向滚动保证完整可操作，无横向溢出。
+- **设置错误状态**：最小窗口 200% 字体同时存在迁移提示时，设置错误横幅位于可滚动外层（`scrollHeight 772 > clientHeight 348`，`overflow-y: auto`），重试按钮可通过外层滚动到达；`review25` 最终复跑确认只读目录下 150% 内存生效、磁盘保持旧值、`journal.json` 哈希不变、重试后清除错误并写入 150% 且重启恢复。
+- **其他真实窗口回归**（同一独立目录，报告 `report26-*.json`）：`review25` 最终复跑通过（Tauri 运行时 DOM 快捷键不触发；设置写失败/重试/日志哈希不变；快速双击置顶回原值且层一致）；`geometry`（重置位置/大小、三次置顶状态同步）、`offscreen`（离屏 frame 回主屏默认）、`dpi_restore`（1x 保存 frame 在 2x 重算为 `752×1240` 并持久化实际读回）、`multimonitor`（第二显示器恢复与重置）、`duplicate_primary`（第二个进程 0.25s 退出、隐藏主窗口显示且 frame 保持 `3032,116`）、`bundle_hide_reopen`（最新代码捆绑应用关闭按钮隐藏两次、LaunchServices 重新打开均显示并聚焦、位置/大小/置顶保留）、`corrupt`/`after_corrupt`（损坏设置回退默认、日志哈希不变、写新值后重启恢复）。
+- **自动化结果**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets` 通过，Rust **137** 项（`desktodo-contracts` 9、`desktodo-core` 17、`desktodo-storage-json` 38、`desktodo-desktop` 73）；前端 `tsc --noEmit`、Vitest **78** 项、Vite 生产构建、`pnpm --filter desktop-sticky-note tauri:build:debug` 通过；Swift 原实现未改动，`swift test` **49** 项与 `.build/debug/DeskTodo --self-test` **351** 项通过。
+
+### 平台验收矩阵
+
+| 平台 | 自动化测试与构建 | 真实窗口自动验收（本机 Tauri WebView） | 真实桌面人工项 | 状态 |
+| --- | --- | --- | --- | --- |
+| macOS Apple Silicon | 本机 Apple M4（arm64，macOS 26.7.2）：Swift 49 / self-test 351、Rust 137、Vitest 78、Tauri debug 构建均通过 | 已验证：几何/离屏/跨 DPI 帧恢复/真实双显示器/重复启动/LaunchServices 隐藏重新打开/损坏设置/`review25`/`ui26`/312 项布局审计 | 托盘菜单鼠标点击、原生菜单物理键盘加速、物理拔插显示器与跨物理 DPI 显示器拖拽、真实鼠标点击关闭/最小化 → **待人工验收**（本机 `AXIsProcessTrusted=false`，无法自动点击托盘/系统菜单） | 部分通过，人工项待验收 |
+| macOS Intel | CI `macos-15-intel` 运行 Swift build/test/self-test、Rust workspace 测试、前端测试/构建与 Tauri debug 构建；结果以本次推送后 GitHub Actions 记录为准 | 未在 Intel 真机执行（本地仅 Apple Silicon）→ **待人工验收** | 同上 + 真实托盘/快捷键/窗口交互 → **待人工验收** | 待 CI 核实与人工验收 |
+| Windows | CI `windows-latest` 运行 Rust workspace 测试、前端测试/构建与 Tauri debug 构建；结果以本次推送后 GitHub Actions 记录为准 | 未执行（无 Windows 真机）→ **待人工验收** | 托盘鼠标点击、置顶、关闭隐藏/重新激活、重复启动、退出、缩放、多显示器、跨 DPI、热插拔、Windows 原子替换/权限语义 → **待人工验收** | 待 CI 核实与人工验收 |
+| Linux | CI `ubuntu-latest` 运行 Rust workspace 测试、前端测试/构建与 Tauri debug 构建；`hide_strategy` 单元测试验证 Linux 始终最小化降级；结果以本次推送后 GitHub Actions 记录为准 | 未执行（无 Linux 桌面会话）→ **待人工验收** | 真实桌面（含无托盘环境最小化降级）、托盘鼠标点击、快捷键、隐藏/重新激活、重复启动、退出、缩放、多显示器、跨 DPI、热插拔 → **待人工验收** | 待 CI 核实与人工验收 |
+
+### 未解决问题与范围限制
+
+- 本机未授予辅助功能权限，无法自动点击菜单栏托盘、原生菜单与模拟物理键盘/鼠标；这些真实桌面交互已明确标记「待人工验收」，不以 CI 构建或单元测试替代。
+- 真实物理热插拔与跨不同 DPI 显示器的拖拽未在本机执行；已用离屏恢复、1x→2x 保存 frame 重算、真实双显示器放置/重置覆盖逻辑，剩余标记「待人工验收」。
+- Windows/Linux 的真实桌面交互（含 Linux 无托盘降级）与 macOS Intel 真机交互未执行，标记「待人工验收」；Windows/Linux/macOS Intel 的自动测试与构建结果以推送后三平台 CI 实际记录为准。
+- Apple Silicon GitHub Actions 运行器在当前账户下不可用，CI 固定 macOS Intel 运行器；本地 Apple Silicon 真机验证不能替代 Intel 真机验收。
+- 移动端、安装包发布、SQLite/云同步/账户系统、番茄钟等业务功能按范围限制未开始。
 
 ## 怎么用
 

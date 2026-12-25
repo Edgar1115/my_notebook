@@ -1,4 +1,4 @@
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -113,6 +113,7 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             #[cfg(unix)]
             {
+                use std::fs::DirBuilder;
                 use std::os::unix::fs::DirBuilderExt;
                 DirBuilder::new().mode(0o700).create(path)?;
             }
