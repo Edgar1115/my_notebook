@@ -76,6 +76,7 @@ export function DailyLog({
   onReflectionClear,
   onSaveReflection,
   onReloadReflection,
+  rapidFocusSignal,
 }: {
   snapshot: JournalSnapshot;
   dateView: LocalDateView;
@@ -95,6 +96,7 @@ export function DailyLog({
   onReflectionClear: () => void;
   onSaveReflection: (text: string) => Promise<ReflectionSaveResult>;
   onReloadReflection: () => Promise<boolean>;
+  rapidFocusSignal?: number;
 }) {
   const { palette, togglePalette, closePalette, retryPalette } =
     useInlinePalette(actions.loadTaskActionOptions);
@@ -234,6 +236,7 @@ export function DailyLog({
         collections={snapshot.collections}
         eventOptions={eventOptions}
         onCreateCollection={actions.createCollectionForRapid}
+        focusSignal={rapidFocusSignal}
       />
 
       {feedback ? (

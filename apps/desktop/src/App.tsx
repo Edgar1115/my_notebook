@@ -5,7 +5,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { DESKTOP_COMMANDS } from "@desktodo/contracts";
 import type {
+  DesktopSettingsView,
   EntryDestination,
   IndexTargetView,
   JournalMonth,
@@ -15,7 +17,13 @@ import type {
   TaskActionOptionsRequest,
   TaskActionOptionsView,
 } from "@desktodo/contracts";
-import { useAppearanceSettings } from "./app/appearance";
+import { AppearanceSettingsDialog } from "./app/AppearanceSettingsDialog";
+import {
+  FONT_SCALE,
+  clampFontScale,
+  useAppearanceSettings,
+  type AppearanceMode,
+} from "./app/appearance";
 import {
   BACKGROUND_REFRESH_RETRY_MS,
   millisecondsUntilNextLocalMidnight,
@@ -280,7 +288,19 @@ export function App({
 }: {
   bridge?: JournalBridge;
 }) {
-  const { settings: appearance } = useAppearanceSettings();
+  const { settings: appearance, update: updateAppearanceSettings } =
+    useAppearanceSettings();
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
+  const appearanceSeqRef = useRef(0);
+  const [pinned, setPinned] = useState(false);
+  const pinnedRef = useRef(pinned);
+  pinnedRef.current = pinned;
+  const [trayAvailable, setTrayAvailable] = useState(true);
+  const [appearanceDialogOpen, setAppearanceDialogOpen] = useState(false);
+  const appearanceDialogOpenRef = useRef(appearanceDialogOpen);
+  appearanceDialogOpenRef.current = appearanceDialogOpen;
+  const [rapidFocusSignal, setRapidFocusSignal] = useState(0);
   const [ui, dispatch] = useJournalUiState();
   const uiRef = useRef(ui);
   uiRef.current = ui;
@@ -303,6 +323,263 @@ export function App({
   const programmaticTopRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
   const appliedSeqRef = useRef(0);
+
+  const applyDesktopSettings = useCallback(
+    (view: DesktopSettingsView) => {
+      pinnedRef.current = Boolean(view.pinned);
+      setPinned(Boolean(view.pinned));
+      setTrayAvailable(Boolean(view.trayAvailable));
+      updateAppearanceSettings({
+        fontScale: view.fontScale,
+        mode: view.appearance,
+      });
+    },
+    [updateAppearanceSettings],
+  );
+
+  const persistAppearance = useCallback(
+    async (patch: { fontScale?: number; appearance?: AppearanceMode }) => {
+      if (typeof bridge.updateAppearance !== "function") return;
+      appearanceSeqRef.current += 1;
+      const seq = appearanceSeqRef.current;
+      try {
+        const view = await bridge.updateAppearance({
+          fontScale: patch.fontScale ?? null,
+          appearance: patch.appearance ?? null,
+        });
+        if (seq === appearanceSeqRef.current) applyDesktopSettings(view);
+      } catch (error: unknown) {
+        if (seq === appearanceSeqRef.current) {
+          setFeedback({
+            tone: "error",
+            text: `外观设置保存失败：${errorMessage(error)}`,
+          });
+        }
+      }
+    },
+    [bridge, applyDesktopSettings],
+  );
+
+  const changeFontScale = useCallback(
+    (next: number) => {
+      const normalized = clampFontScale(next);
+      updateAppearanceSettings({ fontScale: normalized });
+      void persistAppearance({ fontScale: normalized });
+    },
+    [updateAppearanceSettings, persistAppearance],
+  );
+
+  const changeFontScaleBy = useCallback(
+    (delta: number) => {
+      changeFontScale(appearanceRef.current.fontScale + delta);
+    },
+    [changeFontScale],
+  );
+
+  const resetFontScale = useCallback(() => {
+    changeFontScale(FONT_SCALE.defaultValue);
+  }, [changeFontScale]);
+
+  const changeAppearanceMode = useCallback(
+    (mode: AppearanceMode) => {
+      updateAppearanceSettings({ mode });
+      void persistAppearance({ appearance: mode });
+    },
+    [updateAppearanceSettings, persistAppearance],
+  );
+
+  const togglePin = useCallback(async () => {
+    const next = !pinnedRef.current;
+    pinnedRef.current = next;
+    setPinned(next);
+    if (typeof bridge.setAlwaysOnTop !== "function") return;
+    try {
+      const view = await bridge.setAlwaysOnTop({ pinned: next });
+      applyDesktopSettings(view);
+    } catch (error: unknown) {
+      pinnedRef.current = !next;
+      setPinned(!next);
+      setFeedback({ tone: "error", text: errorMessage(error) });
+    }
+  }, [bridge, applyDesktopSettings]);
+
+  const hideMainWindow = useCallback(() => {
+    if (typeof bridge.hideMainWindow !== "function") return;
+    void Promise.resolve(bridge.hideMainWindow()).catch(() => {
+      // Hiding keeps the process alive; a rejected invoke must not crash UI.
+    });
+  }, [bridge]);
+
+  const quitApplication = useCallback(() => {
+    if (typeof bridge.quitApp !== "function") return;
+    void Promise.resolve(bridge.quitApp()).catch((error: unknown) => {
+      setFeedback({ tone: "error", text: errorMessage(error) });
+    });
+  }, [bridge]);
+
+  const resetWindowSize = useCallback(async () => {
+    if (typeof bridge.resetWindowSize !== "function") return;
+    try {
+      const view = await bridge.resetWindowSize();
+      applyDesktopSettings(view);
+    } catch (error: unknown) {
+      setFeedback({
+        tone: "error",
+        text: `恢复默认窗口大小失败：${errorMessage(error)}`,
+      });
+    }
+  }, [bridge, applyDesktopSettings]);
+
+  const resetWindowPosition = useCallback(async () => {
+    if (typeof bridge.resetWindowPosition !== "function") return;
+    try {
+      const view = await bridge.resetWindowPosition();
+      applyDesktopSettings(view);
+    } catch (error: unknown) {
+      setFeedback({
+        tone: "error",
+        text: `恢复默认位置失败：${errorMessage(error)}`,
+      });
+    }
+  }, [bridge, applyDesktopSettings]);
+
+  const focusRapidLog = useCallback(() => {
+    const current = snapshotRef.current;
+    setFeedback(null);
+    dispatch({ type: "setPrimaryTab", tab: "journal" });
+    dispatch({ type: "setJournalMode", mode: "daily" });
+    if (current) {
+      dispatch({ type: "setDailyDate", date: current.today });
+      dispatch({ type: "setScrollPosition", key: "journal-daily", top: 0 });
+    }
+    setRapidFocusSignal((value) => value + 1);
+  }, [dispatch]);
+
+  const handleDesktopCommand = useCallback(
+    (command: string) => {
+      switch (command) {
+        case DESKTOP_COMMANDS.openAppearanceSettings:
+          setAppearanceDialogOpen(true);
+          break;
+        case DESKTOP_COMMANDS.focusRapidLog:
+          focusRapidLog();
+          break;
+        case DESKTOP_COMMANDS.switchJournal:
+          setFeedback(null);
+          dispatch({ type: "setPrimaryTab", tab: "journal" });
+          break;
+        case DESKTOP_COMMANDS.switchCollections:
+          setFeedback(null);
+          dispatch({ type: "setPrimaryTab", tab: "collections" });
+          break;
+        case DESKTOP_COMMANDS.switchIndex:
+          setFeedback(null);
+          dispatch({ type: "setPrimaryTab", tab: "index" });
+          break;
+      }
+    },
+    [dispatch, focusRapidLog],
+  );
+
+  useEffect(() => {
+    let active = true;
+    const seqAtLoad = appearanceSeqRef.current;
+    if (typeof bridge.getDesktopSettings === "function") {
+      void bridge
+        .getDesktopSettings()
+        .then((view) => {
+          if (!active) return;
+          pinnedRef.current = Boolean(view.pinned);
+          setPinned(Boolean(view.pinned));
+          setTrayAvailable(Boolean(view.trayAvailable));
+          if (appearanceSeqRef.current === seqAtLoad) {
+            updateAppearanceSettings({
+              fontScale: view.fontScale,
+              mode: view.appearance,
+            });
+          }
+        })
+        .catch(() => {
+          // Desktop settings are optional outside the Tauri runtime.
+        });
+    }
+    const unsubscribe =
+      typeof bridge.subscribeDesktopEvents === "function"
+        ? bridge.subscribeDesktopEvents({
+            onSettingsChanged: (view) => {
+              if (active) applyDesktopSettings(view);
+            },
+            onCommand: (command) => {
+              if (active) handleDesktopCommand(command);
+            },
+          })
+        : undefined;
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [bridge, applyDesktopSettings, handleDesktopCommand, updateAppearanceSettings]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && appearanceDialogOpenRef.current) {
+        event.preventDefault();
+        setAppearanceDialogOpen(false);
+        return;
+      }
+      const modifier = event.metaKey || event.ctrlKey;
+      if (!modifier || event.altKey) return;
+      const key = event.key;
+      const isPlus = key === "=" || key === "+";
+      const isMinus = key === "-" || key === "_";
+      if (event.shiftKey && !isPlus && !isMinus) return;
+      const lower = key.toLowerCase();
+      if (key === "1") {
+        event.preventDefault();
+        setFeedback(null);
+        dispatch({ type: "setPrimaryTab", tab: "journal" });
+      } else if (key === "2") {
+        event.preventDefault();
+        setFeedback(null);
+        dispatch({ type: "setPrimaryTab", tab: "collections" });
+      } else if (key === "3") {
+        event.preventDefault();
+        setFeedback(null);
+        dispatch({ type: "setPrimaryTab", tab: "index" });
+      } else if (lower === "n") {
+        event.preventDefault();
+        focusRapidLog();
+      } else if (lower === "w") {
+        event.preventDefault();
+        hideMainWindow();
+      } else if (lower === "q") {
+        event.preventDefault();
+        quitApplication();
+      } else if (key === ",") {
+        event.preventDefault();
+        setAppearanceDialogOpen(true);
+      } else if (isPlus) {
+        event.preventDefault();
+        changeFontScaleBy(FONT_SCALE.step);
+      } else if (isMinus) {
+        event.preventDefault();
+        changeFontScaleBy(-FONT_SCALE.step);
+      } else if (key === "0") {
+        event.preventDefault();
+        resetFontScale();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    changeFontScaleBy,
+    dispatch,
+    focusRapidLog,
+    hideMainWindow,
+    quitApplication,
+    resetFontScale,
+  ]);
 
   const activeTab = ui.primaryTab;
   const journalMode = ui.journalMode;
@@ -533,27 +810,6 @@ export function App({
     writeScrollTop(target);
     restoringRef.current = null;
   }, [scrollKey, contentReadyKey, writeScrollTop]);
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-      if (event.key === "1") {
-        event.preventDefault();
-        setFeedback(null);
-        dispatch({ type: "setPrimaryTab", tab: "journal" });
-      } else if (event.key === "2") {
-        event.preventDefault();
-        setFeedback(null);
-        dispatch({ type: "setPrimaryTab", tab: "collections" });
-      } else if (event.key === "3") {
-        event.preventDefault();
-        setFeedback(null);
-        dispatch({ type: "setPrimaryTab", tab: "index" });
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
 
   async function retryLoad() {
     setLoadError(null);
@@ -1528,6 +1784,36 @@ export function App({
       data-font-scale={Math.round(appearance.fontScale * 100)}
     >
       <header className="top-chrome">
+        <div className="window-actions" role="toolbar" aria-label="窗口控制">
+          <button
+            type="button"
+            className={`pill-button window-action-button pin-button${pinned ? " active" : ""}`}
+            aria-label={pinned ? "取消置顶" : "始终置顶"}
+            aria-pressed={pinned}
+            title={pinned ? "已置顶 · 点击取消始终置顶" : "普通窗口 · 点击始终置顶"}
+            onClick={() => void togglePin()}
+          >
+            {pinned ? "取消置顶" : "始终置顶"}
+          </button>
+          <button
+            type="button"
+            className="pill-button window-action-button"
+            aria-label="外观设置"
+            title="外观设置…"
+            onClick={() => setAppearanceDialogOpen(true)}
+          >
+            外观设置
+          </button>
+          <button
+            type="button"
+            className="pill-button window-action-button"
+            aria-label="关闭窗口"
+            title="关闭窗口（应用继续在后台运行）"
+            onClick={() => hideMainWindow()}
+          >
+            关闭窗口
+          </button>
+        </div>
         <div className="masthead">
           <span className="day-number" aria-hidden="true">
             {Number(todayDay)}
@@ -1655,6 +1941,7 @@ export function App({
                 onReloadReflection={() =>
                   actions.reloadDailyReflection(dailyDate.date)
                 }
+                rapidFocusSignal={rapidFocusSignal}
               />
             ) : journalMode === "monthly" ? (
               <MonthlyLog
@@ -1764,6 +2051,20 @@ export function App({
         <span className="footer-summary">{FOOTER_SUMMARY[activeTab]}</span>
         <span className="footer-hint">⌘1 日志 · ⌘2 合集 · ⌘3 索引</span>
       </footer>
+
+      {appearanceDialogOpen ? (
+        <AppearanceSettingsDialog
+          appearance={appearance}
+          trayAvailable={trayAvailable}
+          onFontScaleChange={changeFontScale}
+          onModeChange={changeAppearanceMode}
+          onResetFont={resetFontScale}
+          onResetWindowSize={() => void resetWindowSize()}
+          onResetWindowPosition={() => void resetWindowPosition()}
+          onQuit={quitApplication}
+          onClose={() => setAppearanceDialogOpen(false)}
+        />
+      ) : null}
     </main>
   );
 }

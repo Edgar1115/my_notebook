@@ -15,6 +15,7 @@ pub struct DataPlan {
     pub mode: DataMode,
     pub directory: PathBuf,
     pub journal_path: PathBuf,
+    pub settings_path: PathBuf,
     pub read_only: bool,
     pub seed_sample: bool,
     pub use_instance_lock: bool,
@@ -157,10 +158,12 @@ impl DataPlan {
         use_instance_lock: bool,
     ) -> Self {
         let journal_path = directory.join("journal.json");
+        let settings_path = directory.join("settings.json");
         Self {
             mode,
             directory,
             journal_path,
+            settings_path,
             read_only: mode.is_read_only(),
             seed_sample,
             use_instance_lock,
@@ -207,7 +210,13 @@ impl DataPlan {
                 let directory = explicit_dir.ok_or_else(|| {
                     "readonly 预览模式需要设置 DESKTODO_TAURI_DATA_DIR 指向只读日志目录".to_string()
                 })?;
-                Ok(Self::for_directory(mode, directory, false, false))
+                let mut plan = Self::for_directory(mode, directory, false, false);
+                // Preview windows may point at an arbitrary read-only folder, so
+                // window/appearance settings persist outside that folder in the
+                // app's own (non-Swift) data directory. The preview folder is
+                // never written to.
+                plan.settings_path = app_data_dir.join("readonly-preview-settings.json");
+                Ok(plan)
             }
         }
     }
@@ -238,6 +247,16 @@ impl DataPlan {
     /// Demo sample seeding is separate and must run only after the writable
     /// `JournalSession` has acquired its instance lock. Read-only preview
     /// never creates directories, files, locks or backups.
+    /// Stable mode name used to isolate single-instance keys per data mode.
+    pub fn mode_key(&self) -> &'static str {
+        match self.mode {
+            DataMode::Production => "production",
+            DataMode::Demo => "demo",
+            DataMode::Test => "test",
+            DataMode::ReadOnlyPreview => "readonly",
+        }
+    }
+
     pub fn prepare(&self) -> Result<(), String> {
         if self.read_only {
             return Ok(());
@@ -280,6 +299,8 @@ mod tests {
         assert_eq!(plan.mode, DataMode::Production);
         assert_eq!(plan.directory, app_dir);
         assert_eq!(plan.journal_path, app_dir.join("journal.json"));
+        assert_eq!(plan.settings_path, app_dir.join("settings.json"));
+        assert_ne!(plan.settings_path, plan.journal_path);
         assert!(!plan.read_only);
         assert!(!plan.seed_sample);
         assert!(plan.use_instance_lock);
@@ -370,6 +391,7 @@ mod tests {
         assert!(plan.use_instance_lock);
         plan.prepare().unwrap();
         assert!(!plan.journal_path.exists());
+        assert!(!plan.settings_path.exists());
         assert!(!app_dir.exists());
         fs::remove_dir_all(root).ok();
     }
@@ -527,6 +549,39 @@ mod tests {
             DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(parent_alias)).is_err(),
             "symlink followed by `..` must stay inside the protected tree"
         );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn settings_file_is_separate_from_journal_and_not_created_on_prepare() {
+        let root = temp_root("settings-separate");
+        let app_dir = root.join("com.desktodo.tauri");
+        let test_dir = root.join("isolated");
+        let plan =
+            DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(test_dir.clone())).unwrap();
+        assert_eq!(plan.journal_path, test_dir.join("journal.json"));
+        assert_eq!(plan.settings_path, test_dir.join("settings.json"));
+        plan.prepare().unwrap();
+        assert!(test_dir.is_dir());
+        assert!(!plan.journal_path.exists());
+        assert!(!plan.settings_path.exists());
+
+        let preview_dir = root.join("preview");
+        fs::create_dir_all(&preview_dir).unwrap();
+        let readonly = DataPlan::resolve(
+            app_dir.clone(),
+            DataMode::ReadOnlyPreview,
+            Some(preview_dir.clone()),
+        )
+        .unwrap();
+        readonly.prepare().unwrap();
+        assert!(!readonly.settings_path.exists());
+        assert!(!readonly.journal_path.exists());
+        assert!(
+            !readonly.settings_path.starts_with(&preview_dir),
+            "readonly preview settings must never write into the preview folder"
+        );
+        assert!(readonly.settings_path.starts_with(&app_dir));
         fs::remove_dir_all(root).ok();
     }
 }

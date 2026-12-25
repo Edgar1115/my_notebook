@@ -20,6 +20,18 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   mode: "paper",
 };
 
+/** Platform shortcut label: Cmd on macOS, Ctrl on Windows/Linux. */
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const platform = navigator.platform ?? "";
+  const userAgent = navigator.userAgent ?? "";
+  return /Mac|iPhone|iPad|iPod/i.test(`${platform} ${userAgent}`);
+}
+
+export function shortcutModifierLabel(): string {
+  return isMacPlatform() ? "⌘" : "Ctrl";
+}
+
 function roundTwo(value: number): number {
   return Math.round(value * 100) / 100;
 }
@@ -82,7 +94,12 @@ export function useAppearanceSettings(initial?: Partial<AppearanceSettings>) {
   }, []);
 
   const update = useCallback((next: Partial<AppearanceSettings>) => {
-    setSettings((current) => normalizeAppearanceSettings({ ...current, ...next }));
+    setSettings((current) => {
+      const normalized = normalizeAppearanceSettings({ ...current, ...next });
+      return current.fontScale === normalized.fontScale && current.mode === normalized.mode
+        ? current
+        : normalized;
+    });
   }, []);
 
   return { settings, setFontScale, setMode, update };

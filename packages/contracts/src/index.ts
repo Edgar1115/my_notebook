@@ -256,6 +256,28 @@ export interface SetTaskEventRequest {
   entryId: string;
   eventId: string | null;
 }
+export type AppearanceMode = "paper" | "system" | "dark";
+export interface WindowFrameState {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+}
+export interface DesktopSettingsView {
+  frame: WindowFrameState | null;
+  pinned: boolean;
+  fontScale: number;
+  appearance: AppearanceMode;
+  trayAvailable: boolean;
+}
+export interface UpdateAppearanceRequest {
+  fontScale: number | null;
+  appearance: AppearanceMode | null;
+}
+export interface SetAlwaysOnTopRequest {
+  pinned: boolean;
+}
 export interface SaveDailyReflectionRequest {
   expectedRevision: number;
   baseRevision: number;
@@ -372,4 +394,22 @@ export const COMMANDS = {
   saveDailyReflection: "save_daily_reflection",
   saveMonthlyReflection: "save_monthly_reflection",
   setTaskEvent: "set_task_event",
+  getDesktopSettings: "get_desktop_settings",
+  updateAppearance: "update_appearance",
+  setAlwaysOnTop: "set_always_on_top",
+  resetWindowSize: "reset_window_size",
+  resetWindowPosition: "reset_window_position",
+  hideMainWindow: "hide_main_window",
+  quitApp: "quit_app",
+} as const;
+export const DESKTOP_EVENTS = {
+  settingsChanged: "desktop-settings-changed",
+  command: "desktop-command",
+} as const;
+export const DESKTOP_COMMANDS = {
+  openAppearanceSettings: "open-appearance-settings",
+  focusRapidLog: "focus-rapid-log",
+  switchJournal: "switch-journal",
+  switchCollections: "switch-collections",
+  switchIndex: "switch-index",
 } as const;

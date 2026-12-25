@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useRef,
   useState,
@@ -51,6 +52,7 @@ export function RapidLogPanel({
   eventOptions = [],
   excludeCollectionId = null,
   onCreateCollection,
+  focusSignal,
 }: {
   pageDate: string;
   draft: RapidDraft;
@@ -69,8 +71,10 @@ export function RapidLogPanel({
   onCreateCollection?: (
     name: string,
   ) => Promise<{ collectionId?: string; error?: string }>;
+  focusSignal?: number;
 }) {
   const compositionRef = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
   const collectionSelectId = useId();
   const eventSelectId = useId();
   const [creatingCollection, setCreatingCollection] = useState(false);
@@ -94,6 +98,14 @@ export function RapidLogPanel({
     eventOptions.some((option) => option.id === draft.eventId)
       ? draft.eventId
       : null;
+
+  useEffect(() => {
+    if (focusSignal === undefined || focusSignal <= 0) return;
+    const input = inputRef.current;
+    if (!input || input.disabled) return;
+    input.focus();
+    input.scrollIntoView?.({ block: "nearest" });
+  }, [focusSignal]);
 
   async function submitDraft() {
     if (controlsDisabled) return;
@@ -299,6 +311,7 @@ export function RapidLogPanel({
       <form className="rapid-form" onSubmit={handleFormSubmit} noValidate>
         <div className="rapid-input-bar">
           <input
+            ref={inputRef}
             className="rapid-input"
             type="text"
             aria-label={inputLabel}

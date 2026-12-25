@@ -1,5 +1,9 @@
 pub mod adapters;
 pub mod commands;
+pub mod desktop;
+pub mod settings;
+pub mod single_instance;
+pub mod window_layout;
 
 use adapters::paths::DataPlan;
 use chrono::Utc;
@@ -63,15 +67,41 @@ pub(crate) fn bootstrap(plan: DataPlan) -> Result<AppState, String> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             let plan = adapters::paths::DataPlan::from_environment(app_data_dir)
                 .map_err(adapters::paths::io_error)?;
+            let settings_path = plan.settings_path.clone();
+            let mode_key = plan.mode_key();
+            let data_directory = plan.directory.clone();
+            let activation_handle = app.handle().clone();
+            let claim = single_instance::claim(mode_key, &data_directory, move || {
+                let handle = activation_handle.clone();
+                let callback_handle = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    desktop::show_main_window(&callback_handle);
+                });
+            })
+            .map_err(adapters::paths::io_error)?;
+            let guard = match claim {
+                single_instance::Claim::Primary(guard) => Some(guard),
+                single_instance::Claim::Secondary { activated } => {
+                    if !activated {
+                        eprintln!("DeskTodo 已有实例正在运行，但未能发送激活请求");
+                    }
+                    // Exit before opening the journal session so a duplicate
+                    // launch can never become a second writable instance.
+                    std::process::exit(0);
+                }
+            };
             let state = bootstrap(plan).map_err(adapters::paths::io_error)?;
             app.manage(state);
+            desktop::initialize(app, settings_path, guard).map_err(adapters::paths::io_error)?;
             Ok(())
         })
+        .on_window_event(desktop::handle_window_event)
+        .on_menu_event(|app, event| desktop::handle_menu_event(app, event.id().as_ref()))
         .invoke_handler(tauri::generate_handler![
             commands::journal::get_journal_snapshot,
             commands::journal::reload_journal,
@@ -102,10 +132,18 @@ pub fn run() {
             commands::collections::update_entry,
             commands::collections::update_entry_collections,
             commands::collections::remove_entry_from_collection,
-            commands::collections::get_index
+            commands::collections::get_index,
+            commands::desktop::get_desktop_settings,
+            commands::desktop::update_appearance,
+            commands::desktop::set_always_on_top,
+            commands::desktop::reset_window_size,
+            commands::desktop::reset_window_position,
+            commands::desktop::hide_main_window,
+            commands::desktop::quit_app
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DeskTodo Tauri preview");
+        .build(tauri::generate_context!())
+        .expect("error while building DeskTodo Tauri app");
+    app.run(|app_handle, event| desktop::handle_run_event(app_handle, &event));
 }
 
 #[cfg(test)]

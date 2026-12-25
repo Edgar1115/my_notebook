@@ -12,7 +12,9 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "Desk Todo",
+        "visible": false,
         "width": 376,
         "height": 620,
         "minWidth": 320,

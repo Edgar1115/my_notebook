@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   COMMANDS,
+  DESKTOP_EVENTS,
+  type DesktopSettingsView,
+  type SetAlwaysOnTopRequest,
+  type UpdateAppearanceRequest,
   type AddCollectionEntryRequest,
   type AddFutureEntryRequest,
   type AddMonthlyEntryRequest,
@@ -39,6 +44,11 @@ import {
 } from "@desktodo/contracts";
 
 export type SnapshotLoader = () => Promise<JournalSnapshot>;
+
+export interface DesktopEventHandlers {
+  onSettingsChanged?: (settings: DesktopSettingsView) => void;
+  onCommand?: (command: string) => void;
+}
 
 /**
  * The sole bridge from React into the Rust runtime. React never reads or
@@ -90,6 +100,19 @@ export interface JournalBridge {
     request: SaveMonthlyReflectionRequest,
   ) => Promise<ReflectionSaveView>;
   getIndex: (request: IndexRequest) => Promise<IndexView>;
+  getDesktopSettings: () => Promise<DesktopSettingsView>;
+  updateAppearance: (
+    request: UpdateAppearanceRequest,
+  ) => Promise<DesktopSettingsView>;
+  setAlwaysOnTop: (
+    request: SetAlwaysOnTopRequest,
+  ) => Promise<DesktopSettingsView>;
+  resetWindowSize: () => Promise<DesktopSettingsView>;
+  resetWindowPosition: () => Promise<DesktopSettingsView>;
+  hideMainWindow: () => Promise<void>;
+  quitApp: () => Promise<void>;
+  /** Subscribes to native menu/tray events; returns an unsubscribe cleanup. */
+  subscribeDesktopEvents: (handlers: DesktopEventHandlers) => () => void;
 }
 
 export const tauriJournalBridge: JournalBridge = {
@@ -150,4 +173,62 @@ export const tauriJournalBridge: JournalBridge = {
   saveMonthlyReflection: (request) =>
     invoke<ReflectionSaveView>(COMMANDS.saveMonthlyReflection, { request }),
   getIndex: (request) => invoke<IndexView>(COMMANDS.getIndex, { request }),
+  getDesktopSettings: () =>
+    invoke<DesktopSettingsView>(COMMANDS.getDesktopSettings),
+  updateAppearance: (request) =>
+    invoke<DesktopSettingsView>(COMMANDS.updateAppearance, { request }),
+  setAlwaysOnTop: (request) =>
+    invoke<DesktopSettingsView>(COMMANDS.setAlwaysOnTop, { request }),
+  resetWindowSize: () =>
+    invoke<DesktopSettingsView>(COMMANDS.resetWindowSize),
+  resetWindowPosition: () =>
+    invoke<DesktopSettingsView>(COMMANDS.resetWindowPosition),
+  hideMainWindow: () => invoke<void>(COMMANDS.hideMainWindow),
+  quitApp: () => invoke<void>(COMMANDS.quitApp),
+  subscribeDesktopEvents: (handlers) => {
+    let disposed = false;
+    let unlistenSettings: (() => void) | undefined;
+    let unlistenCommand: (() => void) | undefined;
+    const cleanup = () => {
+      disposed = true;
+      unlistenSettings?.();
+      unlistenCommand?.();
+      unlistenSettings = undefined;
+      unlistenCommand = undefined;
+    };
+    void (async () => {
+      try {
+        const unlisten = await listen<DesktopSettingsView>(
+          DESKTOP_EVENTS.settingsChanged,
+          (event) => {
+            if (!disposed) {
+              handlers.onSettingsChanged?.(
+                event.payload as DesktopSettingsView,
+              );
+            }
+          },
+        );
+        if (disposed) {
+          unlisten();
+          return;
+        }
+        unlistenSettings = unlisten;
+        const commandUnlisten = await listen<string>(
+          DESKTOP_EVENTS.command,
+          (event) => {
+            if (!disposed) handlers.onCommand?.(event.payload);
+          },
+        );
+        if (disposed) {
+          commandUnlisten();
+          return;
+        }
+        unlistenCommand = commandUnlisten;
+      } catch {
+        // Browser/jsdom preview or restricted environments have no Tauri
+        // event bridge; the in-app keyboard fallback still works.
+      }
+    })();
+    return cleanup;
+  },
 };

@@ -39,6 +39,20 @@ pub const COMMAND_GET_INDEX: &str = "get_index";
 pub const COMMAND_SAVE_DAILY_REFLECTION: &str = "save_daily_reflection";
 pub const COMMAND_SAVE_MONTHLY_REFLECTION: &str = "save_monthly_reflection";
 pub const COMMAND_SET_TASK_EVENT: &str = "set_task_event";
+pub const COMMAND_GET_DESKTOP_SETTINGS: &str = "get_desktop_settings";
+pub const COMMAND_UPDATE_APPEARANCE: &str = "update_appearance";
+pub const COMMAND_SET_ALWAYS_ON_TOP: &str = "set_always_on_top";
+pub const COMMAND_RESET_WINDOW_SIZE: &str = "reset_window_size";
+pub const COMMAND_RESET_WINDOW_POSITION: &str = "reset_window_position";
+pub const COMMAND_HIDE_MAIN_WINDOW: &str = "hide_main_window";
+pub const COMMAND_QUIT_APP: &str = "quit_app";
+pub const EVENT_DESKTOP_SETTINGS_CHANGED: &str = "desktop-settings-changed";
+pub const EVENT_DESKTOP_COMMAND: &str = "desktop-command";
+pub const DESKTOP_COMMAND_OPEN_APPEARANCE_SETTINGS: &str = "open-appearance-settings";
+pub const DESKTOP_COMMAND_FOCUS_RAPID_LOG: &str = "focus-rapid-log";
+pub const DESKTOP_COMMAND_SWITCH_JOURNAL: &str = "switch-journal";
+pub const DESKTOP_COMMAND_SWITCH_COLLECTIONS: &str = "switch-collections";
+pub const DESKTOP_COMMAND_SWITCH_INDEX: &str = "switch-index";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -475,6 +489,67 @@ pub struct SetTaskEventRequest {
     pub expected_revision: u64,
     pub entry_id: String,
     pub event_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearanceMode {
+    #[default]
+    Paper,
+    System,
+    Dark,
+}
+
+impl AppearanceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::System => "system",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "paper" => Some(Self::Paper),
+            "system" => Some(Self::System),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowFrameState {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale_factor: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSettingsView {
+    pub frame: Option<WindowFrameState>,
+    pub pinned: bool,
+    pub font_scale: f64,
+    pub appearance: AppearanceMode,
+    pub tray_available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAppearanceRequest {
+    pub font_scale: Option<f64>,
+    pub appearance: Option<AppearanceMode>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAlwaysOnTopRequest {
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1006,6 +1081,28 @@ pub fn generate_typescript_contract() -> String {
         "  entryId: string;",
         "  eventId: string | null;",
         "}",
+        "export type AppearanceMode = \"paper\" | \"system\" | \"dark\";",
+        "export interface WindowFrameState {",
+        "  x: number;",
+        "  y: number;",
+        "  width: number;",
+        "  height: number;",
+        "  scaleFactor: number;",
+        "}",
+        "export interface DesktopSettingsView {",
+        "  frame: WindowFrameState | null;",
+        "  pinned: boolean;",
+        "  fontScale: number;",
+        "  appearance: AppearanceMode;",
+        "  trayAvailable: boolean;",
+        "}",
+        "export interface UpdateAppearanceRequest {",
+        "  fontScale: number | null;",
+        "  appearance: AppearanceMode | null;",
+        "}",
+        "export interface SetAlwaysOnTopRequest {",
+        "  pinned: boolean;",
+        "}",
         "export interface SaveDailyReflectionRequest {",
         "  expectedRevision: number;",
         "  baseRevision: number;",
@@ -1122,6 +1219,24 @@ pub fn generate_typescript_contract() -> String {
         "  saveDailyReflection: \"save_daily_reflection\",",
         "  saveMonthlyReflection: \"save_monthly_reflection\",",
         "  setTaskEvent: \"set_task_event\",",
+        "  getDesktopSettings: \"get_desktop_settings\",",
+        "  updateAppearance: \"update_appearance\",",
+        "  setAlwaysOnTop: \"set_always_on_top\",",
+        "  resetWindowSize: \"reset_window_size\",",
+        "  resetWindowPosition: \"reset_window_position\",",
+        "  hideMainWindow: \"hide_main_window\",",
+        "  quitApp: \"quit_app\",",
+        "} as const;",
+        "export const DESKTOP_EVENTS = {",
+        "  settingsChanged: \"desktop-settings-changed\",",
+        "  command: \"desktop-command\",",
+        "} as const;",
+        "export const DESKTOP_COMMANDS = {",
+        "  openAppearanceSettings: \"open-appearance-settings\",",
+        "  focusRapidLog: \"focus-rapid-log\",",
+        "  switchJournal: \"switch-journal\",",
+        "  switchCollections: \"switch-collections\",",
+        "  switchIndex: \"switch-index\",",
         "} as const;",
         "",
     ]
@@ -1897,5 +2012,121 @@ mod tests {
         assert_eq!(COMMAND_SAVE_DAILY_REFLECTION, "save_daily_reflection");
         assert_eq!(COMMAND_SAVE_MONTHLY_REFLECTION, "save_monthly_reflection");
         assert_eq!(COMMAND_SET_TASK_EVENT, "set_task_event");
+    }
+    #[test]
+    fn stage25_desktop_settings_and_appearance_contracts_serialize() {
+        let view = DesktopSettingsView {
+            frame: Some(WindowFrameState {
+                x: 10.5,
+                y: 20.25,
+                width: 752.0,
+                height: 1240.0,
+                scale_factor: 2.0,
+            }),
+            pinned: true,
+            font_scale: 1.5,
+            appearance: AppearanceMode::Dark,
+            tray_available: true,
+        };
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            object_keys(&value),
+            strings(&[
+                "appearance",
+                "fontScale",
+                "frame",
+                "pinned",
+                "trayAvailable"
+            ])
+        );
+        assert_eq!(value["appearance"], "dark");
+        assert_eq!(value["pinned"], true);
+        assert_eq!(value["trayAvailable"], true);
+        assert_eq!(
+            object_keys(&value["frame"]),
+            strings(&["height", "scaleFactor", "width", "x", "y"])
+        );
+        assert_eq!(value["frame"]["scaleFactor"], 2.0);
+
+        let empty = serde_json::to_value(DesktopSettingsView {
+            frame: None,
+            pinned: false,
+            font_scale: 1.0,
+            appearance: AppearanceMode::Paper,
+            tray_available: false,
+        })
+        .unwrap();
+        assert!(empty["frame"].is_null());
+
+        let appearance = serde_json::to_value(UpdateAppearanceRequest {
+            font_scale: Some(1.25),
+            appearance: None,
+        })
+        .unwrap();
+        assert_eq!(
+            object_keys(&appearance),
+            strings(&["appearance", "fontScale"])
+        );
+        assert_eq!(appearance["fontScale"], 1.25);
+        assert!(appearance["appearance"].is_null());
+
+        let pin = serde_json::to_value(SetAlwaysOnTopRequest { pinned: true }).unwrap();
+        assert_eq!(object_keys(&pin), strings(&["pinned"]));
+
+        for mode in [
+            AppearanceMode::Paper,
+            AppearanceMode::System,
+            AppearanceMode::Dark,
+        ] {
+            assert_eq!(AppearanceMode::parse(mode.as_str()), Some(mode));
+            assert_eq!(serde_json::to_value(mode).unwrap(), mode.as_str());
+        }
+
+        let ts = generate_typescript_contract();
+        for expected in [
+            "export type AppearanceMode = \"paper\" | \"system\" | \"dark\";",
+            "export interface WindowFrameState {",
+            "export interface DesktopSettingsView {",
+            "export interface UpdateAppearanceRequest {",
+            "export interface SetAlwaysOnTopRequest {",
+            "  getDesktopSettings: \"get_desktop_settings\",",
+            "  updateAppearance: \"update_appearance\",",
+            "  setAlwaysOnTop: \"set_always_on_top\",",
+            "  resetWindowSize: \"reset_window_size\",",
+            "  resetWindowPosition: \"reset_window_position\",",
+            "  hideMainWindow: \"hide_main_window\",",
+            "  quitApp: \"quit_app\",",
+            "export const DESKTOP_EVENTS = {",
+            "  settingsChanged: \"desktop-settings-changed\",",
+            "  command: \"desktop-command\",",
+            "export const DESKTOP_COMMANDS = {",
+            "  openAppearanceSettings: \"open-appearance-settings\",",
+            "  focusRapidLog: \"focus-rapid-log\",",
+            "  switchJournal: \"switch-journal\",",
+            "  switchCollections: \"switch-collections\",",
+            "  switchIndex: \"switch-index\",",
+        ] {
+            assert!(
+                ts.contains(expected),
+                "missing TypeScript contract text: {expected}"
+            );
+        }
+        assert_eq!(COMMAND_GET_DESKTOP_SETTINGS, "get_desktop_settings");
+        assert_eq!(COMMAND_UPDATE_APPEARANCE, "update_appearance");
+        assert_eq!(COMMAND_SET_ALWAYS_ON_TOP, "set_always_on_top");
+        assert_eq!(COMMAND_RESET_WINDOW_SIZE, "reset_window_size");
+        assert_eq!(COMMAND_RESET_WINDOW_POSITION, "reset_window_position");
+        assert_eq!(COMMAND_HIDE_MAIN_WINDOW, "hide_main_window");
+        assert_eq!(COMMAND_QUIT_APP, "quit_app");
+        assert_eq!(EVENT_DESKTOP_SETTINGS_CHANGED, "desktop-settings-changed");
+        assert_eq!(EVENT_DESKTOP_COMMAND, "desktop-command");
+        assert_eq!(
+            DESKTOP_COMMAND_OPEN_APPEARANCE_SETTINGS,
+            "open-appearance-settings"
+        );
+        assert_eq!(DESKTOP_COMMAND_FOCUS_RAPID_LOG, "focus-rapid-log");
+        assert_eq!(DESKTOP_COMMAND_SWITCH_JOURNAL, "switch-journal");
+        assert_eq!(DESKTOP_COMMAND_SWITCH_COLLECTIONS, "switch-collections");
+        assert_eq!(DESKTOP_COMMAND_SWITCH_INDEX, "switch-index");
     }
 }

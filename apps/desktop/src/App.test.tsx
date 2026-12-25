@@ -9,6 +9,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  DesktopSettingsView,
+  SetAlwaysOnTopRequest,
+  UpdateAppearanceRequest,
   AddFutureEntryRequest,
   AddMonthlyEntryRequest,
   AddRapidEntryRequest,
@@ -50,7 +53,7 @@ import type {
   UpdateEntryRequest,
 } from "@desktodo/contracts";
 import { App } from "./App";
-import type { JournalBridge } from "./bridge/journal";
+import type { DesktopEventHandlers, JournalBridge } from "./bridge/journal";
 import {
   applyAppearanceSettings,
   clampFontScale,
@@ -362,6 +365,13 @@ function makeIndexView(snapshot: JournalSnapshot, query = ""): IndexView {
 }
 
 function makeBridge(initial: JournalSnapshot = baseSnapshot) {
+  let desktopSettings: DesktopSettingsView = {
+    frame: null,
+    pinned: false,
+    fontScale: 1,
+    appearance: "paper",
+    trayAvailable: true,
+  };
   return {
     loadSnapshot: vi.fn(async () => initial),
     reloadJournal: vi.fn(async () => initial),
@@ -426,6 +436,28 @@ function makeBridge(initial: JournalSnapshot = baseSnapshot) {
     getIndex: vi.fn(async (request: IndexRequest) =>
       makeIndexView(initial, request.query),
     ),
+    getDesktopSettings: vi.fn(async () => desktopSettings),
+    updateAppearance: vi.fn(async (request: UpdateAppearanceRequest) => {
+      desktopSettings = {
+        ...desktopSettings,
+        fontScale:
+          request.fontScale !== null ? request.fontScale : desktopSettings.fontScale,
+        appearance:
+          request.appearance !== null
+            ? request.appearance
+            : desktopSettings.appearance,
+      };
+      return desktopSettings;
+    }),
+    setAlwaysOnTop: vi.fn(async (request: SetAlwaysOnTopRequest) => {
+      desktopSettings = { ...desktopSettings, pinned: request.pinned };
+      return desktopSettings;
+    }),
+    resetWindowSize: vi.fn(async () => desktopSettings),
+    resetWindowPosition: vi.fn(async () => desktopSettings),
+    hideMainWindow: vi.fn(async () => {}),
+    quitApp: vi.fn(async () => {}),
+    subscribeDesktopEvents: vi.fn((_handlers: DesktopEventHandlers) => () => {}),
   } satisfies JournalBridge;
 }
 
@@ -4518,5 +4550,283 @@ describe("stage 2.4 review fixes: reflection baselines, conflicts and draft rete
       baseRevision: 5,
     });
     expect(state.monthlyReflectionDrafts["2026-12"]).toBeUndefined();
+  });
+});
+
+
+describe("stage 2.5 desktop interaction: appearance, pin, tray commands and shortcuts", () => {
+  const desktopView = (
+    patch: Partial<DesktopSettingsView> = {},
+  ): DesktopSettingsView => ({
+    frame: null,
+    pinned: false,
+    fontScale: 1,
+    appearance: "paper",
+    trayAvailable: true,
+    ...patch,
+  });
+
+  it("restores persisted font scale, appearance mode and pin state on startup", async () => {
+    const bridge = makeBridge();
+    bridge.getDesktopSettings.mockResolvedValue(
+      desktopView({ pinned: true, fontScale: 1.5, appearance: "dark" }),
+    );
+    await renderApp(bridge);
+
+    await waitFor(() => {
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.5");
+      expect(document.documentElement.dataset.appearance).toBe("dark");
+    });
+    expect(
+      document.querySelector(".app-shell")?.getAttribute("data-font-scale"),
+    ).toBe("150");
+    const pinButton = screen.getByRole("button", { name: "取消置顶" });
+    expect(pinButton.getAttribute("aria-pressed")).toBe("true");
+    expect(pinButton.getAttribute("title")).toBe("已置顶 · 点击取消始终置顶");
+  });
+
+  it("previews and persists 75%-200% font steps live from the appearance dialog and resets", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    const slider = within(dialog).getByRole("slider", { name: "字体大小" });
+    expect(slider.getAttribute("min")).toBe("75");
+    expect(slider.getAttribute("max")).toBe("200");
+    expect(slider.getAttribute("step")).toBe("5");
+    expect(within(dialog).getByText("当前字体大小：")).toBeTruthy();
+    expect(within(dialog).getByText("100%")).toBeTruthy();
+
+    fireEvent.change(slider, { target: { value: "150" } });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.5");
+    expect(
+      document.querySelector(".app-shell")?.getAttribute("data-font-scale"),
+    ).toBe("150");
+    expect(within(dialog).getByText("150%")).toBeTruthy();
+    expect(bridge.updateAppearance).toHaveBeenLastCalledWith({
+      fontScale: 1.5,
+      appearance: null,
+    });
+    expect(within(dialog).getByText(/预览：/)).toBeTruthy();
+
+    fireEvent.change(slider, { target: { value: "75" } });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("0.75");
+    fireEvent.change(slider, { target: { value: "200" } });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("2");
+    expect(bridge.updateAppearance).toHaveBeenLastCalledWith({
+      fontScale: 2,
+      appearance: null,
+    });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "恢复默认字体（100%）" }));
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1");
+    expect(bridge.updateAppearance).toHaveBeenLastCalledWith({
+      fontScale: 1,
+      appearance: null,
+    });
+
+    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
+      target: { value: "system" },
+    });
+    expect(document.documentElement.dataset.appearance).toBe("system");
+    expect(bridge.updateAppearance).toHaveBeenLastCalledWith({
+      fontScale: null,
+      appearance: "system",
+    });
+    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
+      target: { value: "dark" },
+    });
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+  });
+
+  it("supports Cmd/Ctrl font shortcuts, rapid focus shortcut and IME composition guard", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+
+    fireEvent.keyDown(window, { key: "=", metaKey: true });
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.05"),
+    );
+    expect(bridge.updateAppearance).toHaveBeenLastCalledWith({
+      fontScale: 1.05,
+      appearance: null,
+    });
+    fireEvent.keyDown(window, { key: "+", metaKey: true, shiftKey: true });
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.1"),
+    );
+    fireEvent.keyDown(window, { key: "-", ctrlKey: true });
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.05"),
+    );
+    fireEvent.keyDown(window, { key: "0", metaKey: true });
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1"),
+    );
+
+    // IME composition events never trigger desktop shortcuts.
+    fireEvent.keyDown(window, { key: ",", metaKey: true, isComposing: true });
+    fireEvent.keyDown(window, { key: ",", metaKey: true, keyCode: 229 });
+    fireEvent.keyDown(window, { key: "=", metaKey: true, keyCode: 229 });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1");
+    expect(bridge.hideMainWindow).not.toHaveBeenCalled();
+    expect(bridge.quitApp).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    expect(screen.getByRole("dialog", { name: "外观设置" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "后一天 ›" }));
+    await waitFor(() =>
+      expect(screen.getByText("2026年12月24日 · 星期四")).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "月日志" }));
+    expect(screen.getByRole("heading", { name: "月日志", level: 2 })).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    const rapidInput = await screen.findByRole("textbox", { name: "快速记录内容" });
+    expect(screen.getByRole("heading", { name: "日记", level: 2 })).toBeTruthy();
+    expect(screen.getByText("2026年12月23日 · 星期三")).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(rapidInput));
+
+    // Cmd/Ctrl+W is close-to-background, not quit.
+    fireEvent.keyDown(window, { key: "w", metaKey: true });
+    expect(bridge.hideMainWindow).toHaveBeenCalledTimes(1);
+    expect(bridge.quitApp).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "q", ctrlKey: true });
+    expect(bridge.quitApp).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps pin state consistent across the main button, bridge and native settings events", async () => {
+    const bridge = makeBridge();
+    const handlers: DesktopEventHandlers = {};
+    bridge.subscribeDesktopEvents.mockImplementation((next) => {
+      Object.assign(handlers, next);
+      return () => {};
+    });
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.subscribeDesktopEvents).toHaveBeenCalled());
+
+    const pinButton = screen.getByRole("button", { name: "始终置顶" });
+    expect(pinButton.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(pinButton);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "取消置顶" }).getAttribute("aria-pressed")).toBe(
+        "true",
+      ),
+    );
+    expect(bridge.setAlwaysOnTop).toHaveBeenLastCalledWith({ pinned: true });
+
+    // A change made from the tray/menu arrives as settings-changed.
+    act(() => {
+      handlers.onSettingsChanged?.(desktopView({ pinned: false, fontScale: 1.25 }));
+    });
+    expect(screen.getByRole("button", { name: "始终置顶" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.25");
+
+    bridge.setAlwaysOnTop.mockRejectedValueOnce("无法切换始终置顶：unsupported");
+    fireEvent.click(screen.getByRole("button", { name: "始终置顶" }));
+    await waitFor(() =>
+      expect(screen.getByText("无法切换始终置顶：unsupported")).toBeTruthy(),
+    );
+    expect(screen.getByRole("button", { name: "始终置顶" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+  });
+
+  it("routes tray/menu commands to dialog, tabs and rapid log focus", async () => {
+    const bridge = makeBridge();
+    const handlers: DesktopEventHandlers = {};
+    bridge.subscribeDesktopEvents.mockImplementation((next) => {
+      Object.assign(handlers, next);
+      return () => {};
+    });
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.subscribeDesktopEvents).toHaveBeenCalled());
+
+    act(() => handlers.onCommand?.("open-appearance-settings"));
+    const opened = screen.getByRole("dialog", { name: "外观设置" });
+    expect(opened).toBeTruthy();
+    fireEvent.click(within(opened).getByRole("button", { name: "完成" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    act(() => handlers.onCommand?.("switch-collections"));
+    expect(screen.getByRole("heading", { name: "合集", level: 2 })).toBeTruthy();
+    act(() => handlers.onCommand?.("switch-index"));
+    expect(await screen.findByRole("heading", { name: "索引", level: 2 })).toBeTruthy();
+    act(() => handlers.onCommand?.("switch-journal"));
+    expect(screen.getByRole("heading", { name: "日记", level: 2 })).toBeTruthy();
+
+    act(() => handlers.onCommand?.("focus-rapid-log"));
+    const input = screen.getByRole("textbox", { name: "快速记录内容" });
+    await waitFor(() => expect(document.activeElement).toBe(input));
+
+    const cleanup = bridge.subscribeDesktopEvents.mock.results[0]?.value as (() => void) | undefined;
+    expect(typeof cleanup).toBe("function");
+  });
+
+  it("offers reset window size/position, close-to-background and quit from the dialog", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "恢复默认窗口大小" }));
+    await waitFor(() => expect(bridge.resetWindowSize).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(dialog).getByRole("button", { name: "恢复默认位置" }));
+    await waitFor(() => expect(bridge.resetWindowPosition).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(dialog).getByRole("button", { name: "退出 Desk Todo" }));
+    await waitFor(() => expect(bridge.quitApp).toHaveBeenCalledTimes(1));
+    expect(bridge.hideMainWindow).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "完成" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭窗口" }));
+    expect(bridge.hideMainWindow).toHaveBeenCalledTimes(1);
+    expect(bridge.quitApp).toHaveBeenCalledTimes(1);
+
+    // Backdrop click also closes the appearance dialog.
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    fireEvent.mouseDown(document.querySelector(".appearance-backdrop") as Element);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps window controls and appearance usable under journal write protection", async () => {
+    const protectedSnapshot: JournalSnapshot = {
+      ...baseSnapshot,
+      writable: false,
+      writeProtection: {
+        kind: "externalModification",
+        title: "数据写保护中",
+        message: "日志目录当前不可写，业务写入已暂停",
+        canRetryMigration: false,
+      },
+    };
+    const bridge = makeBridge(protectedSnapshot);
+    await renderApp(bridge);
+    expect(screen.getByRole("alert", { name: "数据写保护提示" })).toBeTruthy();
+    const pinButton = screen.getByRole("button", { name: "始终置顶" });
+    expect(pinButton.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(pinButton);
+    await waitFor(() =>
+      expect(bridge.setAlwaysOnTop).toHaveBeenCalledWith({ pinned: true }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    const slider = within(dialog).getByRole("slider", { name: "字体大小" });
+    expect(slider.hasAttribute("disabled")).toBe(false);
+    fireEvent.change(slider, { target: { value: "125" } });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.25");
+    expect(bridge.updateAppearance).toHaveBeenLastCalledWith({
+      fontScale: 1.25,
+      appearance: null,
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "恢复默认窗口大小" }));
+    await waitFor(() => expect(bridge.resetWindowSize).toHaveBeenCalled());
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "关闭窗口" }));
+    expect(bridge.hideMainWindow).toHaveBeenCalled();
   });
 });
