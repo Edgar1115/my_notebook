@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod commands;
 pub mod desktop;
+mod secure_fs;
 pub mod settings;
 pub mod single_instance;
 pub mod window_layout;
@@ -87,11 +88,14 @@ pub fn run() {
             let guard = match claim {
                 single_instance::Claim::Primary(guard) => Some(guard),
                 single_instance::Claim::Secondary { activated } => {
+                    // Exit before opening the journal session so a duplicate
+                    // launch can never become a second writable instance. If
+                    // activation could not be confirmed, surface a non-zero
+                    // status instead of pretending the window was shown.
                     if !activated {
                         eprintln!("DeskTodo 已有实例正在运行，但未能发送激活请求");
+                        std::process::exit(1);
                     }
-                    // Exit before opening the journal session so a duplicate
-                    // launch can never become a second writable instance.
                     std::process::exit(0);
                 }
             };
@@ -138,6 +142,7 @@ pub fn run() {
             commands::desktop::set_always_on_top,
             commands::desktop::reset_window_size,
             commands::desktop::reset_window_position,
+            commands::desktop::retry_settings_save,
             commands::desktop::hide_main_window,
             commands::desktop::quit_app
         ])

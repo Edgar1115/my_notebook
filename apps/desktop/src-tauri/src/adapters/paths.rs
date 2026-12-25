@@ -15,7 +15,7 @@ pub struct DataPlan {
     pub mode: DataMode,
     pub directory: PathBuf,
     pub journal_path: PathBuf,
-    pub settings_path: PathBuf,
+    pub settings_path: Option<PathBuf>,
     pub read_only: bool,
     pub seed_sample: bool,
     pub use_instance_lock: bool,
@@ -150,6 +150,35 @@ fn demo_directory(app_data_dir: &Path) -> PathBuf {
     }
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Chooses a per-preview settings filename outside the preview directory.
+/// The hash of the canonical preview path keeps different read-only preview
+/// instances from overwriting each other, including when directory aliases
+/// point at the same target. Returns `None` when the preview directory covers
+/// every candidate root, in which case settings stay memory-only.
+fn choose_readonly_settings_path(
+    app_data_dir: &Path,
+    preview_dir: &Path,
+    fallback_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let preview_key = path_key(preview_dir);
+    let hash = fnv1a64(preview_key.as_bytes());
+    let file_name = format!("readonly-preview-settings-{hash:016x}.json");
+    let mut candidates = vec![app_data_dir.join(&file_name)];
+    candidates.extend(fallback_roots.iter().map(|root| root.join(&file_name)));
+    candidates
+        .into_iter()
+        .find(|candidate| !is_same_or_inside(&path_key(candidate), &preview_key))
+}
+
 impl DataPlan {
     fn for_directory(
         mode: DataMode,
@@ -158,7 +187,7 @@ impl DataPlan {
         use_instance_lock: bool,
     ) -> Self {
         let journal_path = directory.join("journal.json");
-        let settings_path = directory.join("settings.json");
+        let settings_path = Some(directory.join("settings.json"));
         Self {
             mode,
             directory,
@@ -210,12 +239,19 @@ impl DataPlan {
                 let directory = explicit_dir.ok_or_else(|| {
                     "readonly 预览模式需要设置 DESKTODO_TAURI_DATA_DIR 指向只读日志目录".to_string()
                 })?;
-                let mut plan = Self::for_directory(mode, directory, false, false);
-                // Preview windows may point at an arbitrary read-only folder, so
-                // window/appearance settings persist outside that folder in the
-                // app's own (non-Swift) data directory. The preview folder is
-                // never written to.
-                plan.settings_path = app_data_dir.join("readonly-preview-settings.json");
+                let mut plan = Self::for_directory(mode, directory.clone(), false, false);
+                // Preview windows may point at an arbitrary read-only folder,
+                // including a path that aliases or contains the app data
+                // directory. Pick a per-preview file outside that folder (or
+                // become memory-only if every candidate is covered).
+                plan.settings_path = choose_readonly_settings_path(
+                    &app_data_dir,
+                    &directory,
+                    &[
+                        crate::secure_fs::user_private_readonly_settings_dir(),
+                        crate::secure_fs::user_private_temp_root().join("readonly-settings"),
+                    ],
+                );
                 Ok(plan)
             }
         }
@@ -299,8 +335,14 @@ mod tests {
         assert_eq!(plan.mode, DataMode::Production);
         assert_eq!(plan.directory, app_dir);
         assert_eq!(plan.journal_path, app_dir.join("journal.json"));
-        assert_eq!(plan.settings_path, app_dir.join("settings.json"));
-        assert_ne!(plan.settings_path, plan.journal_path);
+        assert_eq!(
+            plan.settings_path.as_deref(),
+            Some(app_dir.join("settings.json").as_path())
+        );
+        assert_ne!(
+            plan.settings_path.as_deref(),
+            Some(plan.journal_path.as_path())
+        );
         assert!(!plan.read_only);
         assert!(!plan.seed_sample);
         assert!(plan.use_instance_lock);
@@ -391,7 +433,10 @@ mod tests {
         assert!(plan.use_instance_lock);
         plan.prepare().unwrap();
         assert!(!plan.journal_path.exists());
-        assert!(!plan.settings_path.exists());
+        assert!(!plan
+            .settings_path
+            .as_ref()
+            .is_some_and(|path| path.exists()));
         assert!(!app_dir.exists());
         fs::remove_dir_all(root).ok();
     }
@@ -560,11 +605,17 @@ mod tests {
         let plan =
             DataPlan::resolve(app_dir.clone(), DataMode::Test, Some(test_dir.clone())).unwrap();
         assert_eq!(plan.journal_path, test_dir.join("journal.json"));
-        assert_eq!(plan.settings_path, test_dir.join("settings.json"));
+        assert_eq!(
+            plan.settings_path.as_deref(),
+            Some(test_dir.join("settings.json").as_path())
+        );
         plan.prepare().unwrap();
         assert!(test_dir.is_dir());
         assert!(!plan.journal_path.exists());
-        assert!(!plan.settings_path.exists());
+        assert!(!plan
+            .settings_path
+            .as_ref()
+            .is_some_and(|path| path.exists()));
 
         let preview_dir = root.join("preview");
         fs::create_dir_all(&preview_dir).unwrap();
@@ -575,13 +626,100 @@ mod tests {
         )
         .unwrap();
         readonly.prepare().unwrap();
-        assert!(!readonly.settings_path.exists());
+        let settings_path = readonly.settings_path.expect("safe readonly settings path");
+        assert!(!settings_path.exists());
         assert!(!readonly.journal_path.exists());
         assert!(
-            !readonly.settings_path.starts_with(&preview_dir),
+            !settings_path.starts_with(&preview_dir),
             "readonly preview settings must never write into the preview folder"
         );
-        assert!(readonly.settings_path.starts_with(&app_dir));
+        assert!(settings_path.starts_with(&app_dir));
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn readonly_settings_avoid_overlapping_aliased_and_ancestor_preview_paths() {
+        let root = temp_root("readonly-overlap");
+        let app_dir = root.join("com.desktodo.tauri");
+        fs::create_dir_all(&app_dir).unwrap();
+        let fallback = root.join("fallback-outside");
+
+        // Preview directory is exactly the app data directory.
+        let same = DataPlan::resolve(
+            app_dir.clone(),
+            DataMode::ReadOnlyPreview,
+            Some(app_dir.clone()),
+        )
+        .unwrap();
+        let same_path = same.settings_path.expect("fallback settings path");
+        assert!(!is_same_or_inside(
+            &path_key(&same_path),
+            &path_key(&app_dir)
+        ));
+
+        // App data directory is a child of the preview directory.
+        let parent_preview = root.clone();
+        let inside = DataPlan::resolve(
+            app_dir.clone(),
+            DataMode::ReadOnlyPreview,
+            Some(parent_preview.clone()),
+        )
+        .unwrap();
+        let inside_path = inside.settings_path.expect("fallback settings path");
+        assert!(!is_same_or_inside(
+            &path_key(&inside_path),
+            &path_key(&parent_preview)
+        ));
+
+        // Preview directory is a child of the app data directory: settings
+        // must stay outside that child folder but can use app data root.
+        let child_preview = app_dir.join("preview");
+        fs::create_dir_all(&child_preview).unwrap();
+        let child = DataPlan::resolve(
+            app_dir.clone(),
+            DataMode::ReadOnlyPreview,
+            Some(child_preview.clone()),
+        )
+        .unwrap();
+        let child_path = child.settings_path.clone().expect("app data settings path");
+        assert!(!is_same_or_inside(
+            &path_key(&child_path),
+            &path_key(&child_preview)
+        ));
+        assert!(child_path.starts_with(&app_dir));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let alias = root.join("preview-alias");
+            symlink(&child_preview, &alias).unwrap();
+            let aliased =
+                DataPlan::resolve(app_dir.clone(), DataMode::ReadOnlyPreview, Some(alias)).unwrap();
+            assert_eq!(
+                aliased.settings_path, child.settings_path,
+                "aliases of one preview directory must share one canonical settings path"
+            );
+            let other_dir = root.join("preview-other");
+            fs::create_dir_all(&other_dir).unwrap();
+            let other =
+                DataPlan::resolve(app_dir.clone(), DataMode::ReadOnlyPreview, Some(other_dir))
+                    .unwrap();
+            assert_ne!(
+                other.settings_path, child.settings_path,
+                "different readonly previews must not overwrite one another's settings"
+            );
+        }
+
+        // Pure candidate selection falls back in order and degrades to
+        // memory-only when the preview directory covers every location.
+        let candidate =
+            choose_readonly_settings_path(&app_dir, &app_dir, std::slice::from_ref(&fallback))
+                .unwrap();
+        assert!(candidate.starts_with(&fallback));
+        assert_eq!(
+            choose_readonly_settings_path(&app_dir, &root, std::slice::from_ref(&fallback)),
+            None
+        );
         fs::remove_dir_all(root).ok();
     }
 }

@@ -71,7 +71,7 @@ pub fn update_appearance_with(
     request: UpdateAppearanceRequest,
     tray_available: bool,
 ) -> DesktopSettingsView {
-    let updated = store.update(|settings| {
+    let _ = store.update(|settings| {
         if let Some(font_scale) = request.font_scale {
             settings.font_scale = normalize_font_scale(font_scale);
         }
@@ -79,7 +79,7 @@ pub fn update_appearance_with(
             settings.appearance = appearance;
         }
     });
-    updated.view(tray_available)
+    store.view(tray_available)
 }
 
 enum GeometryMessage {
@@ -219,7 +219,7 @@ pub struct DesktopState {
 }
 
 impl DesktopState {
-    pub fn new(settings_path: PathBuf, guard: Option<InstanceGuard>) -> Arc<Self> {
+    pub fn new(settings_path: Option<PathBuf>, guard: Option<InstanceGuard>) -> Arc<Self> {
         let settings = Arc::new(SettingsStore::load(settings_path));
         let geometry = GeometrySaver::new(Arc::clone(&settings));
         Arc::new(Self {
@@ -307,13 +307,135 @@ fn frame_for_rect(rect: PixelRect, scale_factor: f64) -> WindowFrameState {
     }
 }
 
-fn apply_rect(window: &WebviewWindow, rect: &PixelRect) {
+fn apply_rect_with<S, P>(rect: &PixelRect, set_size: S, set_position: P) -> Result<(), String>
+where
+    S: FnOnce(PhysicalSize<u32>) -> Result<(), String>,
+    P: FnOnce(PhysicalPosition<i32>) -> Result<(), String>,
+{
     let width = rect.width.round().max(1.0) as u32;
     let height = rect.height.round().max(1.0) as u32;
     let x = rect.x.round() as i32;
     let y = rect.y.round() as i32;
-    let _ = window.set_size(PhysicalSize::new(width, height));
-    let _ = window.set_position(PhysicalPosition::new(x, y));
+    let mut errors = Vec::new();
+    if let Err(error) = set_size(PhysicalSize::new(width, height)) {
+        errors.push(format!("调整窗口大小失败：{error}"));
+    }
+    if let Err(error) = set_position(PhysicalPosition::new(x, y)) {
+        errors.push(format!("调整窗口位置失败：{error}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
+fn apply_rect(window: &WebviewWindow, rect: &PixelRect) -> Result<(), String> {
+    apply_rect_with(
+        rect,
+        |size| window.set_size(size).map_err(|error| error.to_string()),
+        |position| {
+            window
+                .set_position(position)
+                .map_err(|error| error.to_string())
+        },
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct GeometryOutcome {
+    frame: Option<WindowFrameState>,
+    error: Option<String>,
+}
+
+fn frame_matches_desired(desired: &PixelRect, frame: &WindowFrameState) -> bool {
+    let tolerance = 2.0;
+    (desired.x.round() - frame.x).abs() <= tolerance
+        && (desired.y.round() - frame.y).abs() <= tolerance
+        && (desired.width.round().max(1.0) - frame.width).abs() <= tolerance
+        && (desired.height.round().max(1.0) - frame.height).abs() <= tolerance
+}
+
+/// The only frame eligible for persistence is the one read back from the real
+/// window. A failed or ignored geometry request keeps that actual frame (and
+/// therefore never records the unconfirmed target) while surfacing an explicit
+/// error for command feedback / logging.
+fn geometry_outcome(
+    desired: &PixelRect,
+    apply: Result<(), String>,
+    actual: Option<(PixelRect, f64)>,
+) -> GeometryOutcome {
+    let frame = actual.map(|(rect, scale)| frame_for_rect(rect, scale));
+    let mut errors = Vec::new();
+    if let Err(error) = apply {
+        errors.push(error);
+    }
+    match &frame {
+        None => errors.push("无法读取窗口实际几何".to_string()),
+        Some(frame) if errors.is_empty() && !frame_matches_desired(desired, frame) => {
+            errors.push(format!(
+                "窗口管理器未应用目标窗口几何（当前 {}×{} @ {},{}）",
+                frame.width as i64, frame.height as i64, frame.x as i64, frame.y as i64
+            ));
+        }
+        Some(_) => {}
+    }
+    GeometryOutcome {
+        frame,
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("；"))
+        },
+    }
+}
+
+fn persist_geometry_outcome(state: &Arc<DesktopState>, outcome: &GeometryOutcome) {
+    if let Some(frame) = outcome.frame.clone() {
+        state.geometry.flush_frame(frame);
+    }
+}
+
+fn apply_and_persist_rect(
+    window: &WebviewWindow,
+    state: &Arc<DesktopState>,
+    desired: &PixelRect,
+) -> Result<(), String> {
+    let apply = apply_rect(window, desired);
+    let outcome = geometry_outcome(desired, apply, current_rect(window));
+    persist_geometry_outcome(state, &outcome);
+    outcome.error.map_or(Ok(()), Err)
+}
+
+fn persist_actual_window_frame(
+    window: &WebviewWindow,
+    state: &Arc<DesktopState>,
+) -> Option<WindowFrameState> {
+    let (rect, scale) = current_rect(window)?;
+    let frame = frame_for_rect(rect, scale);
+    state.geometry.flush_frame(frame.clone());
+    Some(frame)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HideStrategy {
+    HideToTray,
+    Minimize,
+}
+
+/// Building a tray icon is not proof that the desktop shell will display it
+/// (Linux appindicator support varies by environment). Conservatively keep
+/// Linux' close/hide path on minimize so the window stays reachable from the
+/// taskbar even when an icon was constructed but is not visible; relaunching
+/// the app also re-activates any hidden/minimized primary via single-instance.
+fn hide_strategy(target_os: &str, tray_available: bool) -> HideStrategy {
+    if target_os == "linux" {
+        HideStrategy::Minimize
+    } else if tray_available {
+        HideStrategy::HideToTray
+    } else {
+        HideStrategy::Minimize
+    }
 }
 
 fn queue_window_frame(window: &WebviewWindow, state: &Arc<DesktopState>) {
@@ -401,8 +523,11 @@ fn restore_window(
     )));
     // Some window managers (including macOS AppKit) override the frame of a
     // still-hidden window when it is first shown, so the same target is
-    // applied again immediately after showing in `initialize`.
-    apply_rect(window, &rect);
+    // applied again immediately after showing in `initialize`. Failures here
+    // are non-fatal: initialize re-reads and persists the real window frame.
+    if let Err(error) = apply_rect(window, &rect) {
+        eprintln!("无法预应用窗口几何：{error}");
+    }
     match window.set_always_on_top(settings.pinned) {
         Ok(()) => {}
         Err(error) => {
@@ -663,10 +788,9 @@ fn ensure_window_visible(window: &WebviewWindow, state: &Arc<DesktopState>) {
         return;
     }
     if let Some(refitted) = refit_frame(rect, scale_factor, &monitors, primary) {
-        apply_rect(window, &refitted);
-        state
-            .geometry
-            .flush_frame(frame_for_rect(refitted, scale_factor));
+        if let Err(error) = apply_and_persist_rect(window, state, &refitted) {
+            eprintln!("无法将窗口恢复到可见工作区：{error}");
+        }
     }
 }
 
@@ -675,7 +799,7 @@ fn ensure_window_visible(window: &WebviewWindow, state: &Arc<DesktopState>) {
 /// the single-instance claim and journal bootstrap succeed.
 pub fn initialize(
     app: &mut tauri::App,
-    settings_path: PathBuf,
+    settings_path: Option<PathBuf>,
     guard: Option<InstanceGuard>,
 ) -> Result<Arc<DesktopState>, String> {
     let state = DesktopState::new(settings_path, guard);
@@ -690,14 +814,21 @@ pub fn initialize(
         let _ = app.show();
     }
     let _ = window.show();
-    apply_rect(&window, &target_rect);
-    let scale_factor = window.scale_factor().unwrap_or(1.0);
+    if current_rect(&window).map_or(true, |(actual, _)| actual != target_rect) {
+        if let Err(error) = apply_rect(&window, &target_rect) {
+            eprintln!("无法恢复窗口几何，将保留系统实际位置：{error}");
+        }
+    }
     let persisted = state.settings.get();
-    let _ = window.set_always_on_top(persisted.pinned);
+    if let Err(error) = window.set_always_on_top(persisted.pinned) {
+        eprintln!("无法恢复始终置顶状态：{error}");
+        let updated = state.settings.update(|settings| settings.pinned = false);
+        sync_tray_pin_indicator(&state, updated.pinned);
+    }
     let _ = window.set_focus();
-    state
-        .geometry
-        .flush_frame(frame_for_rect(target_rect, scale_factor));
+    // Persist only the frame read back from the real window, never the
+    // unconfirmed target computed above.
+    persist_actual_window_frame(&window, &state);
     state.geometry_ready.store(true, Ordering::SeqCst);
     start_display_watch(app.handle().clone(), Arc::clone(&state));
     Ok(state)
@@ -715,13 +846,16 @@ fn refit_window(window: &WebviewWindow, state: &Arc<DesktopState>, persist: bool
         return;
     };
     if let Some(rect) = refit_frame(current, scale_factor, &monitors, primary) {
-        if rect != current {
-            apply_rect(window, &rect);
-            if persist {
-                state
-                    .geometry
-                    .flush_frame(frame_for_rect(rect, scale_factor));
+        let changed = (rect.x - current.x).abs() > 0.5
+            || (rect.y - current.y).abs() > 0.5
+            || (rect.width - current.width).abs() > 0.5
+            || (rect.height - current.height).abs() > 0.5;
+        if changed {
+            if let Err(error) = apply_and_persist_rect(window, state, &rect) {
+                eprintln!("无法适配窗口几何：{error}");
             }
+        } else if persist {
+            persist_actual_window_frame(window, state);
         }
     }
 }
@@ -769,16 +903,27 @@ pub fn show_main_window(app: &AppHandle) {
         let pinned = state.settings.get().pinned;
         if let Err(error) = window.set_always_on_top(pinned) {
             eprintln!("无法恢复始终置顶状态：{error}");
+            state.settings.update(|settings| settings.pinned = false);
         }
+        sync_tray_pin_indicator(state, state.settings.get().pinned);
+        let view = state.settings_view();
+        emit_settings_changed(app, &view);
     }
     let _ = window.set_focus();
     if let Some((intended_rect, intended_scale)) = intended {
-        if current_rect(&window).map_or(true, |(actual, _)| actual != intended_rect) {
-            apply_rect(&window, &intended_rect);
+        let after_show = current_rect(&window);
+        if after_show.map_or(true, |(actual, _)| actual != intended_rect) {
+            let apply = apply_rect(&window, &intended_rect);
+            let outcome = geometry_outcome(&intended_rect, apply, current_rect(&window));
             if let Some(state) = &state {
-                state
-                    .geometry
-                    .flush_frame(frame_for_rect(intended_rect, intended_scale));
+                persist_geometry_outcome(state, &outcome);
+            }
+            if let Some(error) = outcome.error {
+                eprintln!("重新显示窗口后未能恢复原几何：{error}");
+            }
+        } else if let (Some(state), Some((_, actual_scale))) = (&state, after_show) {
+            if (actual_scale - intended_scale).abs() > 1e-6 {
+                persist_actual_window_frame(&window, state);
             }
         }
     }
@@ -799,10 +944,14 @@ pub fn hide_main_window(app: &AppHandle) {
         .as_ref()
         .map(|state| state.tray_available())
         .unwrap_or(false);
-    if tray_available && window.hide().is_ok() {
+    if hide_strategy(std::env::consts::OS, tray_available) == HideStrategy::HideToTray
+        && window.hide().is_ok()
+    {
         return;
     }
-    let _ = window.minimize();
+    if let Err(error) = window.minimize() {
+        eprintln!("无法最小化窗口：{error}");
+    }
 }
 
 pub fn quit_app(app: &AppHandle, state: &Arc<DesktopState>) {
@@ -825,9 +974,9 @@ fn set_pinned(
     window
         .set_always_on_top(pinned)
         .map_err(|error| format!("无法切换始终置顶：{error}"))?;
-    let updated = state.settings.update(|settings| settings.pinned = pinned);
-    sync_tray_pin_indicator(state, updated.pinned);
-    let view = updated.view(state.tray_available());
+    state.settings.update(|settings| settings.pinned = pinned);
+    sync_tray_pin_indicator(state, state.settings.get().pinned);
+    let view = state.settings_view();
     emit_settings_changed(app, &view);
     Ok(view)
 }
@@ -860,6 +1009,15 @@ fn adjust_font_menu(app: &AppHandle, state: &Arc<DesktopState>, adjustment: Font
     emit_settings_changed(app, &view);
 }
 
+pub fn retry_settings_save(app: &AppHandle, state: &Arc<DesktopState>) -> DesktopSettingsView {
+    // An unchanged update with a pending last_error retries the atomic write
+    // and clears the error on success while keeping the in-memory value.
+    state.settings.update(|_| {});
+    let view = state.settings_view();
+    emit_settings_changed(app, &view);
+    view
+}
+
 pub fn reset_window_size(
     app: &AppHandle,
     state: &Arc<DesktopState>,
@@ -874,13 +1032,12 @@ pub fn reset_window_size(
         width: DEFAULT_WIDTH_LOGICAL * scale_factor,
         height: DEFAULT_HEIGHT_LOGICAL * scale_factor,
     });
-    apply_rect(&window, &target);
-    state
-        .geometry
-        .flush_frame(frame_for_rect(target, scale_factor));
+    let result = apply_and_persist_rect(&window, state, &target);
     let view = state.settings_view();
     emit_settings_changed(app, &view);
-    Ok(view)
+    result
+        .map(|()| view)
+        .map_err(|error| format!("无法恢复默认窗口大小：{error}"))
 }
 
 pub fn reset_window_position(
@@ -888,21 +1045,25 @@ pub fn reset_window_position(
     state: &Arc<DesktopState>,
 ) -> Result<DesktopSettingsView, String> {
     let window = main_webview(app).ok_or_else(|| "未找到主窗口".to_string())?;
-    let scale_factor = window.scale_factor().unwrap_or(1.0);
     let (current, _) = current_rect(&window).ok_or_else(|| "无法读取窗口位置".to_string())?;
     let (monitors, primary) = monitor_areas_with_primary(&window);
-    if let Some(target) = reset_position_frame(current, &monitors, primary) {
-        apply_rect(&window, &target);
-        state
-            .geometry
-            .flush_frame(frame_for_rect(target, scale_factor));
+    let result = if let Some(target) = reset_position_frame(current, &monitors, primary) {
+        apply_and_persist_rect(&window, state, &target)
     } else {
-        let _ = window.center();
-        persist_window_frame_sync(&window, state);
-    }
+        window
+            .center()
+            .map_err(|error| format!("居中窗口失败：{error}"))
+            .and_then(|()| {
+                persist_actual_window_frame(&window, state)
+                    .map(|_| ())
+                    .ok_or_else(|| "无法读取窗口实际位置".to_string())
+            })
+    };
     let view = state.settings_view();
     emit_settings_changed(app, &view);
-    Ok(view)
+    result
+        .map(|()| view)
+        .map_err(|error| format!("无法恢复默认位置：{error}"))
 }
 
 pub fn hide_main_window_command(app: &AppHandle) {
@@ -1044,8 +1205,119 @@ mod tests {
 
     fn temp_store() -> (tempfile::TempDir, Arc<SettingsStore>) {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(SettingsStore::load(directory.path().join("settings.json")));
+        let store = Arc::new(SettingsStore::load(Some(
+            directory.path().join("settings.json"),
+        )));
         (directory, store)
+    }
+
+    #[test]
+    fn geometry_apply_reports_failures_and_never_persists_unconfirmed_targets() {
+        let desired = PixelRect {
+            x: 100.0,
+            y: 120.0,
+            width: 752.0,
+            height: 1240.0,
+        };
+        let actual = PixelRect {
+            x: 260.0,
+            y: 180.0,
+            width: 640.0,
+            height: 900.0,
+        };
+
+        let applied = geometry_outcome(&desired, Ok(()), Some((desired, 2.0)));
+        assert_eq!(applied.error, None);
+        assert_eq!(
+            applied.frame,
+            Some(frame_for_rect(desired, 2.0)),
+            "matching readback keeps actual frame and scale factor"
+        );
+
+        let clamped = geometry_outcome(&desired, Ok(()), Some((actual, 2.0)));
+        assert_eq!(
+            clamped.frame,
+            Some(frame_for_rect(actual, 2.0)),
+            "window-manager override persists readback rather than target"
+        );
+        assert_ne!(clamped.frame, Some(frame_for_rect(desired, 2.0)));
+        assert!(clamped
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("未应用目标窗口几何")));
+
+        let failed = geometry_outcome(
+            &desired,
+            Err("调整窗口大小失败：unsupported".into()),
+            Some((actual, 2.0)),
+        );
+        assert_eq!(failed.frame, Some(frame_for_rect(actual, 2.0)));
+        assert!(failed
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("调整窗口大小失败：unsupported")));
+
+        let unreadable = geometry_outcome(&desired, Ok(()), None);
+        assert_eq!(unreadable.frame, None);
+        assert!(unreadable
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("无法读取窗口实际几何")));
+    }
+
+    #[test]
+    fn apply_rect_with_attempts_both_axes_and_collects_errors() {
+        let target = PixelRect {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 400.0,
+        };
+        let size_failed = apply_rect_with(
+            &target,
+            |size| {
+                assert_eq!(size, PhysicalSize::new(300, 400));
+                Err("size unsupported".to_string())
+            },
+            |position| {
+                assert_eq!(position, PhysicalPosition::new(10, 20));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(size_failed.contains("调整窗口大小失败：size unsupported"));
+        assert!(!size_failed.contains("调整窗口位置失败"));
+
+        let mut sized = false;
+        let mut positioned = false;
+        let both_failed = apply_rect_with(
+            &target,
+            |_| {
+                sized = true;
+                Err("no size".to_string())
+            },
+            |_| {
+                positioned = true;
+                Err("no position".to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            sized && positioned,
+            "both axes are attempted even if one fails"
+        );
+        assert!(both_failed.contains("no size"));
+        assert!(both_failed.contains("no position"));
+    }
+
+    #[test]
+    fn hide_strategy_does_not_trust_tray_build_success_on_linux() {
+        assert_eq!(hide_strategy("linux", true), HideStrategy::Minimize);
+        assert_eq!(hide_strategy("linux", false), HideStrategy::Minimize);
+        assert_eq!(hide_strategy("macos", true), HideStrategy::HideToTray);
+        assert_eq!(hide_strategy("macos", false), HideStrategy::Minimize);
+        assert_eq!(hide_strategy("windows", true), HideStrategy::HideToTray);
+        assert_eq!(hide_strategy("windows", false), HideStrategy::Minimize);
     }
 
     #[test]
@@ -1098,7 +1370,7 @@ mod tests {
         );
         assert_eq!(clamped.font_scale, 2.0);
         assert_eq!(clamped.appearance, AppearanceMode::System);
-        let reloaded = SettingsStore::load(store.path().to_path_buf());
+        let reloaded = SettingsStore::load(store.path().map(std::path::Path::to_path_buf));
         assert_eq!(reloaded.get().font_scale, 2.0);
         assert_eq!(reloaded.get().appearance, AppearanceMode::System);
         assert_eq!(reloaded.get().frame, view.frame);

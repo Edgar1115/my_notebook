@@ -19,6 +19,11 @@ import type {
 } from "@desktodo/contracts";
 import { AppearanceSettingsDialog } from "./app/AppearanceSettingsDialog";
 import {
+  DesktopSettingsArbiter,
+  type DesktopAppearancePatch,
+} from "./app/desktopSettingsOrder";
+import { isTauriRuntime } from "./app/desktopRuntime";
+import {
   FONT_SCALE,
   clampFontScale,
   useAppearanceSettings,
@@ -292,11 +297,14 @@ export function App({
     useAppearanceSettings();
   const appearanceRef = useRef(appearance);
   appearanceRef.current = appearance;
-  const appearanceSeqRef = useRef(0);
+  const desktopArbiterRef = useRef<DesktopSettingsArbiter | null>(null);
+  if (!desktopArbiterRef.current) {
+    desktopArbiterRef.current = new DesktopSettingsArbiter();
+  }
+  const desktopArbiter = desktopArbiterRef.current;
   const [pinned, setPinned] = useState(false);
-  const pinnedRef = useRef(pinned);
-  pinnedRef.current = pinned;
   const [trayAvailable, setTrayAvailable] = useState(true);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [appearanceDialogOpen, setAppearanceDialogOpen] = useState(false);
   const appearanceDialogOpenRef = useRef(appearanceDialogOpen);
   appearanceDialogOpenRef.current = appearanceDialogOpen;
@@ -324,32 +332,57 @@ export function App({
   const requestSeqRef = useRef(0);
   const appliedSeqRef = useRef(0);
 
+  const syncResolvedDesktopSettings = useCallback(() => {
+    const resolved = desktopArbiter.resolve();
+    if (!resolved) return;
+    const { view } = resolved;
+    setPinned(Boolean(view.pinned));
+    setTrayAvailable(Boolean(view.trayAvailable));
+    setSettingsError(view.settingsError ?? null);
+    updateAppearanceSettings({
+      fontScale: view.fontScale,
+      mode: view.appearance,
+    });
+  }, [desktopArbiter, updateAppearanceSettings]);
+
   const applyDesktopSettings = useCallback(
     (view: DesktopSettingsView) => {
-      pinnedRef.current = Boolean(view.pinned);
-      setPinned(Boolean(view.pinned));
-      setTrayAvailable(Boolean(view.trayAvailable));
-      updateAppearanceSettings({
-        fontScale: view.fontScale,
-        mode: view.appearance,
-      });
+      desktopArbiter.accept(view);
+      syncResolvedDesktopSettings();
     },
-    [updateAppearanceSettings],
+    [desktopArbiter, syncResolvedDesktopSettings],
   );
 
   const persistAppearance = useCallback(
-    async (patch: { fontScale?: number; appearance?: AppearanceMode }) => {
-      if (typeof bridge.updateAppearance !== "function") return;
-      appearanceSeqRef.current += 1;
-      const seq = appearanceSeqRef.current;
+    async (patch: DesktopAppearancePatch) => {
+      if (typeof bridge.updateAppearance !== "function") {
+        updateAppearanceSettings({
+          fontScale: patch.fontScale,
+          mode: patch.appearance,
+        });
+        return;
+      }
+      const request = desktopArbiter.beginAppearance(patch);
+      if (desktopArbiter.resolve()) {
+        syncResolvedDesktopSettings();
+      } else {
+        updateAppearanceSettings({
+          fontScale: patch.fontScale,
+          mode: patch.appearance,
+        });
+      }
       try {
         const view = await bridge.updateAppearance({
           fontScale: patch.fontScale ?? null,
           appearance: patch.appearance ?? null,
         });
-        if (seq === appearanceSeqRef.current) applyDesktopSettings(view);
+        desktopArbiter.accept(view);
+        desktopArbiter.settleAppearance(request.token);
+        syncResolvedDesktopSettings();
       } catch (error: unknown) {
-        if (seq === appearanceSeqRef.current) {
+        const latest = desktopArbiter.settleAppearance(request.token);
+        syncResolvedDesktopSettings();
+        if (latest) {
           setFeedback({
             tone: "error",
             text: `外观设置保存失败：${errorMessage(error)}`,
@@ -357,23 +390,29 @@ export function App({
         }
       }
     },
-    [bridge, applyDesktopSettings],
+    [
+      bridge,
+      desktopArbiter,
+      syncResolvedDesktopSettings,
+      updateAppearanceSettings,
+    ],
   );
 
   const changeFontScale = useCallback(
     (next: number) => {
       const normalized = clampFontScale(next);
-      updateAppearanceSettings({ fontScale: normalized });
       void persistAppearance({ fontScale: normalized });
     },
-    [updateAppearanceSettings, persistAppearance],
+    [persistAppearance],
   );
 
   const changeFontScaleBy = useCallback(
     (delta: number) => {
-      changeFontScale(appearanceRef.current.fontScale + delta);
+      const current =
+        desktopArbiter.resolve()?.view.fontScale ?? appearanceRef.current.fontScale;
+      changeFontScale(current + delta);
     },
-    [changeFontScale],
+    [changeFontScale, desktopArbiter],
   );
 
   const resetFontScale = useCallback(() => {
@@ -382,26 +421,35 @@ export function App({
 
   const changeAppearanceMode = useCallback(
     (mode: AppearanceMode) => {
-      updateAppearanceSettings({ mode });
       void persistAppearance({ appearance: mode });
     },
-    [updateAppearanceSettings, persistAppearance],
+    [persistAppearance],
   );
 
   const togglePin = useCallback(async () => {
-    const next = !pinnedRef.current;
-    pinnedRef.current = next;
-    setPinned(next);
-    if (typeof bridge.setAlwaysOnTop !== "function") return;
-    try {
-      const view = await bridge.setAlwaysOnTop({ pinned: next });
-      applyDesktopSettings(view);
-    } catch (error: unknown) {
-      pinnedRef.current = !next;
-      setPinned(!next);
-      setFeedback({ tone: "error", text: errorMessage(error) });
+    if (typeof bridge.setAlwaysOnTop !== "function") {
+      setPinned((current) => !current);
+      return;
     }
-  }, [bridge, applyDesktopSettings]);
+    const request = desktopArbiter.beginPinToggle();
+    if (desktopArbiter.resolve()) {
+      syncResolvedDesktopSettings();
+    } else {
+      setPinned(request.pinned);
+    }
+    try {
+      const view = await bridge.setAlwaysOnTop({ pinned: request.pinned });
+      desktopArbiter.accept(view);
+      desktopArbiter.settlePin(request.token);
+      syncResolvedDesktopSettings();
+    } catch (error: unknown) {
+      const latest = desktopArbiter.settlePin(request.token);
+      syncResolvedDesktopSettings();
+      if (latest) {
+        setFeedback({ tone: "error", text: errorMessage(error) });
+      }
+    }
+  }, [bridge, desktopArbiter, syncResolvedDesktopSettings]);
 
   const hideMainWindow = useCallback(() => {
     if (typeof bridge.hideMainWindow !== "function") return;
@@ -439,6 +487,19 @@ export function App({
       setFeedback({
         tone: "error",
         text: `恢复默认位置失败：${errorMessage(error)}`,
+      });
+    }
+  }, [bridge, applyDesktopSettings]);
+
+  const retrySettingsSave = useCallback(async () => {
+    if (typeof bridge.retrySettingsSave !== "function") return;
+    try {
+      const view = await bridge.retrySettingsSave();
+      applyDesktopSettings(view);
+    } catch (error: unknown) {
+      setFeedback({
+        tone: "error",
+        text: `重试保存设置失败：${errorMessage(error)}`,
       });
     }
   }, [bridge, applyDesktopSettings]);
@@ -483,21 +544,11 @@ export function App({
 
   useEffect(() => {
     let active = true;
-    const seqAtLoad = appearanceSeqRef.current;
     if (typeof bridge.getDesktopSettings === "function") {
       void bridge
         .getDesktopSettings()
         .then((view) => {
-          if (!active) return;
-          pinnedRef.current = Boolean(view.pinned);
-          setPinned(Boolean(view.pinned));
-          setTrayAvailable(Boolean(view.trayAvailable));
-          if (appearanceSeqRef.current === seqAtLoad) {
-            updateAppearanceSettings({
-              fontScale: view.fontScale,
-              mode: view.appearance,
-            });
-          }
+          if (active) applyDesktopSettings(view);
         })
         .catch(() => {
           // Desktop settings are optional outside the Tauri runtime.
@@ -518,7 +569,7 @@ export function App({
       active = false;
       unsubscribe?.();
     };
-  }, [bridge, applyDesktopSettings, handleDesktopCommand, updateAppearanceSettings]);
+  }, [bridge, applyDesktopSettings, handleDesktopCommand]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -528,6 +579,10 @@ export function App({
         setAppearanceDialogOpen(false);
         return;
       }
+      // In the Tauri shell the native menu accelerators own these shortcuts;
+      // only plain browser previews / jsdom use the keydown fallback so one
+      // key press never triggers the same action twice.
+      if (isTauriRuntime()) return;
       const modifier = event.metaKey || event.ctrlKey;
       if (!modifier || event.altKey) return;
       const key = event.key;
@@ -1874,6 +1929,25 @@ export function App({
         onRetryMigration={() => void retryMigrationAction()}
       />
 
+      {settingsError && !appearanceDialogOpen ? (
+        <section
+          className="settings-persistence-banner"
+          role="alert"
+          aria-label="设置尚未持久化提示"
+        >
+          <p className="settings-persistence-message">
+            设置尚未持久化：{settingsError}。当前更改仅在本次运行内生效，不会写入 journal.json。
+          </p>
+          <button
+            type="button"
+            className="pill-button prominent"
+            onClick={() => void retrySettingsSave()}
+          >
+            重试保存设置
+          </button>
+        </section>
+      ) : null}
+
       <div
         className="scroll-area"
         ref={scrollAreaRef}
@@ -2056,6 +2130,8 @@ export function App({
         <AppearanceSettingsDialog
           appearance={appearance}
           trayAvailable={trayAvailable}
+          settingsError={settingsError}
+          onRetrySettingsSave={() => void retrySettingsSave()}
           onFontScaleChange={changeFontScale}
           onModeChange={changeAppearanceMode}
           onResetFont={resetFontScale}

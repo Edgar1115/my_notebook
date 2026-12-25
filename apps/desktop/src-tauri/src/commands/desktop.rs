@@ -43,6 +43,14 @@ pub fn reset_window_position(
 }
 
 #[tauri::command]
+pub fn retry_settings_save(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+) -> DesktopSettingsView {
+    desktop::retry_settings_save(&app, &state)
+}
+
+#[tauri::command]
 pub fn hide_main_window(app: AppHandle) {
     desktop::hide_main_window_command(&app);
 }

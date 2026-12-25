@@ -294,6 +294,54 @@ button:disabled {
   min-width: 5.75rem;
 }
 
+/* Settings persistence failure banner (in-memory settings stay active) */
+
+.settings-persistence-banner {
+  flex: none;
+  margin: 0.25rem 1rem 0;
+  padding: 0.75rem;
+  border-radius: 0.625rem;
+  border: 1px solid rgba(210, 71, 59, 0.38);
+  background: rgba(210, 71, 59, 0.075);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
+
+.settings-persistence-message {
+  margin: 0;
+  align-self: stretch;
+  color: var(--danger);
+  font-size: 0.6875rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.appearance-settings-error {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 0.6rem;
+  border: 1px solid rgba(210, 71, 59, 0.38);
+  background: rgba(210, 71, 59, 0.075);
+  min-width: 0;
+}
+
+.appearance-settings-error p {
+  margin: 0;
+  color: var(--danger);
+  font-size: 0.75rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.appearance-settings-error button {
+  align-self: flex-start;
+}
+
 /* System notices (load issues and migration reports) */
 
 .notice {
@@ -1095,6 +1143,7 @@ button:disabled {
   }
 
   .protection-banner,
+  .settings-persistence-banner,
   .notice {
     margin-left: 0.75rem;
     margin-right: 0.75rem;

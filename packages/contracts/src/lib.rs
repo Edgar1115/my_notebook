@@ -46,6 +46,7 @@ pub const COMMAND_RESET_WINDOW_SIZE: &str = "reset_window_size";
 pub const COMMAND_RESET_WINDOW_POSITION: &str = "reset_window_position";
 pub const COMMAND_HIDE_MAIN_WINDOW: &str = "hide_main_window";
 pub const COMMAND_QUIT_APP: &str = "quit_app";
+pub const COMMAND_RETRY_SETTINGS_SAVE: &str = "retry_settings_save";
 pub const EVENT_DESKTOP_SETTINGS_CHANGED: &str = "desktop-settings-changed";
 pub const EVENT_DESKTOP_COMMAND: &str = "desktop-command";
 pub const DESKTOP_COMMAND_OPEN_APPEARANCE_SETTINGS: &str = "open-appearance-settings";
@@ -537,6 +538,12 @@ pub struct DesktopSettingsView {
     pub font_scale: f64,
     pub appearance: AppearanceMode,
     pub tray_available: bool,
+    /// Monotonic backend settings revision used to discard stale command
+    /// responses and events.
+    pub revision: u64,
+    /// Last persistence failure; the in-memory value remains active until a
+    /// retry or later update succeeds.
+    pub settings_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1095,6 +1102,8 @@ pub fn generate_typescript_contract() -> String {
         "  fontScale: number;",
         "  appearance: AppearanceMode;",
         "  trayAvailable: boolean;",
+        "  revision: number;",
+        "  settingsError: string | null;",
         "}",
         "export interface UpdateAppearanceRequest {",
         "  fontScale: number | null;",
@@ -1226,6 +1235,7 @@ pub fn generate_typescript_contract() -> String {
         "  resetWindowPosition: \"reset_window_position\",",
         "  hideMainWindow: \"hide_main_window\",",
         "  quitApp: \"quit_app\",",
+        "  retrySettingsSave: \"retry_settings_save\",",
         "} as const;",
         "export const DESKTOP_EVENTS = {",
         "  settingsChanged: \"desktop-settings-changed\",",
@@ -2027,6 +2037,8 @@ mod tests {
             font_scale: 1.5,
             appearance: AppearanceMode::Dark,
             tray_available: true,
+            revision: 4,
+            settings_error: Some("Permission denied".to_string()),
         };
         let value = serde_json::to_value(&view).unwrap();
         assert_eq!(
@@ -2036,12 +2048,16 @@ mod tests {
                 "fontScale",
                 "frame",
                 "pinned",
+                "revision",
+                "settingsError",
                 "trayAvailable"
             ])
         );
         assert_eq!(value["appearance"], "dark");
         assert_eq!(value["pinned"], true);
         assert_eq!(value["trayAvailable"], true);
+        assert_eq!(value["revision"], 4);
+        assert_eq!(value["settingsError"], "Permission denied");
         assert_eq!(
             object_keys(&value["frame"]),
             strings(&["height", "scaleFactor", "width", "x", "y"])
@@ -2054,9 +2070,12 @@ mod tests {
             font_scale: 1.0,
             appearance: AppearanceMode::Paper,
             tray_available: false,
+            revision: 0,
+            settings_error: None,
         })
         .unwrap();
         assert!(empty["frame"].is_null());
+        assert!(empty["settingsError"].is_null());
 
         let appearance = serde_json::to_value(UpdateAppearanceRequest {
             font_scale: Some(1.25),
@@ -2096,6 +2115,7 @@ mod tests {
             "  resetWindowPosition: \"reset_window_position\",",
             "  hideMainWindow: \"hide_main_window\",",
             "  quitApp: \"quit_app\",",
+            "  retrySettingsSave: \"retry_settings_save\",",
             "export const DESKTOP_EVENTS = {",
             "  settingsChanged: \"desktop-settings-changed\",",
             "  command: \"desktop-command\",",
@@ -2118,6 +2138,7 @@ mod tests {
         assert_eq!(COMMAND_RESET_WINDOW_POSITION, "reset_window_position");
         assert_eq!(COMMAND_HIDE_MAIN_WINDOW, "hide_main_window");
         assert_eq!(COMMAND_QUIT_APP, "quit_app");
+        assert_eq!(COMMAND_RETRY_SETTINGS_SAVE, "retry_settings_save");
         assert_eq!(EVENT_DESKTOP_SETTINGS_CHANGED, "desktop-settings-changed");
         assert_eq!(EVENT_DESKTOP_COMMAND, "desktop-command");
         assert_eq!(

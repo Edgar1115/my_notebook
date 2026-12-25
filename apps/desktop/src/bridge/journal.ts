@@ -109,6 +109,7 @@ export interface JournalBridge {
   ) => Promise<DesktopSettingsView>;
   resetWindowSize: () => Promise<DesktopSettingsView>;
   resetWindowPosition: () => Promise<DesktopSettingsView>;
+  retrySettingsSave: () => Promise<DesktopSettingsView>;
   hideMainWindow: () => Promise<void>;
   quitApp: () => Promise<void>;
   /** Subscribes to native menu/tray events; returns an unsubscribe cleanup. */
@@ -183,6 +184,8 @@ export const tauriJournalBridge: JournalBridge = {
     invoke<DesktopSettingsView>(COMMANDS.resetWindowSize),
   resetWindowPosition: () =>
     invoke<DesktopSettingsView>(COMMANDS.resetWindowPosition),
+  retrySettingsSave: () =>
+    invoke<DesktopSettingsView>(COMMANDS.retrySettingsSave),
   hideMainWindow: () => invoke<void>(COMMANDS.hideMainWindow),
   quitApp: () => invoke<void>(COMMANDS.quitApp),
   subscribeDesktopEvents: (handlers) => {

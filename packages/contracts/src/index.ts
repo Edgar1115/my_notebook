@@ -270,6 +270,8 @@ export interface DesktopSettingsView {
   fontScale: number;
   appearance: AppearanceMode;
   trayAvailable: boolean;
+  revision: number;
+  settingsError: string | null;
 }
 export interface UpdateAppearanceRequest {
   fontScale: number | null;
@@ -401,6 +403,7 @@ export const COMMANDS = {
   resetWindowPosition: "reset_window_position",
   hideMainWindow: "hide_main_window",
   quitApp: "quit_app",
+  retrySettingsSave: "retry_settings_save",
 } as const;
 export const DESKTOP_EVENTS = {
   settingsChanged: "desktop-settings-changed",

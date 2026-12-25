@@ -1,5 +1,5 @@
 use desktodo_contracts::{AppearanceMode, DesktopSettingsView, WindowFrameState};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -69,7 +69,12 @@ impl AppSettings {
         self.font_scale = normalize_font_scale(self.font_scale);
     }
 
-    pub fn view(&self, tray_available: bool) -> DesktopSettingsView {
+    pub fn view(
+        &self,
+        revision: u64,
+        settings_error: Option<String>,
+        tray_available: bool,
+    ) -> DesktopSettingsView {
         let mut normalized = self.clone();
         normalized.normalize();
         DesktopSettingsView {
@@ -78,6 +83,8 @@ impl AppSettings {
             font_scale: normalized.font_scale,
             appearance: normalized.appearance,
             tray_available,
+            revision,
+            settings_error,
         }
     }
 
@@ -143,6 +150,7 @@ fn parse_frame(value: &serde_json::Value) -> Option<WindowFrameState> {
 struct Inner {
     settings: AppSettings,
     last_error: Option<String>,
+    revision: u64,
 }
 
 /// Loads settings on startup (missing or invalid files recover to defaults
@@ -150,13 +158,17 @@ struct Inner {
 /// in the same directory. Persistence failures keep the new in-memory value
 /// active and are surfaced through `last_error` rather than failing the UI.
 pub struct SettingsStore {
-    path: PathBuf,
+    path: Option<PathBuf>,
     inner: Mutex<Inner>,
 }
 
 impl SettingsStore {
-    pub fn load(path: PathBuf) -> Self {
-        let settings = fs::read(&path)
+    /// Loads settings from disk. `None` creates a memory-only store for
+    /// read-only preview directories that overlap every persistent location.
+    pub fn load(path: Option<PathBuf>) -> Self {
+        let settings = path
+            .as_ref()
+            .and_then(|path| fs::read(path).ok())
             .map(|bytes| AppSettings::from_json_bytes(&bytes))
             .unwrap_or_default();
         Self {
@@ -164,12 +176,13 @@ impl SettingsStore {
             inner: Mutex::new(Inner {
                 settings,
                 last_error: None,
+                revision: 0,
             }),
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -183,7 +196,10 @@ impl SettingsStore {
     }
 
     pub fn view(&self, tray_available: bool) -> DesktopSettingsView {
-        self.lock().settings.view(tray_available)
+        let inner = self.lock();
+        inner
+            .settings
+            .view(inner.revision, inner.last_error.clone(), tray_available)
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -196,15 +212,23 @@ impl SettingsStore {
     {
         let mut inner = self.lock();
         let before = inner.settings.clone();
+        let before_error = inner.last_error.clone();
         change(&mut inner.settings);
         inner.settings.normalize();
+        let changed = inner.settings != before;
+        let mut next_error = before_error.clone();
         // Retry a previously failed write even when the value is unchanged so
         // controls changed while the settings file was temporarily unwritable
         // are persisted once that condition clears.
-        if inner.settings != before || inner.last_error.is_some() {
-            let result = write_atomic(&self.path, &inner.settings);
-            inner.last_error = result.err();
+        if (changed || before_error.is_some()) && self.path.is_some() {
+            if let Some(path) = self.path.as_deref() {
+                next_error = write_atomic(path, &inner.settings).err();
+            }
         }
+        if changed || next_error != before_error {
+            inner.revision = inner.revision.wrapping_add(1);
+        }
+        inner.last_error = next_error;
         inner.settings.clone()
     }
 
@@ -220,7 +244,11 @@ fn write_atomic(path: &Path, settings: &AppSettings) -> Result<(), String> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(Path::to_path_buf);
     if let Some(parent) = &parent {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        if parent.starts_with(crate::secure_fs::user_private_root()) {
+            crate::secure_fs::ensure_private_dir(parent).map_err(|error| error.to_string())?;
+        } else {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
     }
     let file_name = path
         .file_name()
@@ -233,10 +261,7 @@ fn write_atomic(path: &Path, settings: &AppSettings) -> Result<(), String> {
         Uuid::new_v4().simple()
     ));
     let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
+        let mut file = crate::secure_fs::create_private_new(&temp_path)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
@@ -301,7 +326,7 @@ mod tests {
     fn missing_settings_file_recovers_to_defaults_without_creating_it() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        let store = SettingsStore::load(path.clone());
+        let store = SettingsStore::load(Some(path.clone()));
         assert_eq!(store.get(), AppSettings::default());
         assert!(
             !path.exists(),
@@ -331,7 +356,7 @@ mod tests {
             b"{\"fontScale\":1e999}",
         ] {
             fs::write(&path, broken).unwrap();
-            let store = SettingsStore::load(path.clone());
+            let store = SettingsStore::load(Some(path.clone()));
             let settings = store.get();
             assert_eq!(settings.font_scale, 1.0);
             assert!(!settings.pinned);
@@ -350,7 +375,7 @@ mod tests {
             br#"{"frame":{"x":10,"y":20,"width":-5,"height":620,"scaleFactor":1},"pinned":true,"fontScale":9,"appearance":"dark"}"#,
         )
         .unwrap();
-        let store = SettingsStore::load(path);
+        let store = SettingsStore::load(Some(path));
         let settings = store.get();
         assert_eq!(settings.frame, None, "negative width is not a valid frame");
         assert!(settings.pinned);
@@ -362,7 +387,7 @@ mod tests {
     fn updates_persist_atomically_and_reload_after_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        let store = SettingsStore::load(path.clone());
+        let store = SettingsStore::load(Some(path.clone()));
         store.set_frame(Some(sample_frame()));
         store.update(|settings| {
             settings.pinned = true;
@@ -371,7 +396,7 @@ mod tests {
         });
         assert_eq!(store.last_error(), None);
 
-        let reloaded = SettingsStore::load(path.clone()).get();
+        let reloaded = SettingsStore::load(Some(path.clone())).get();
         assert_eq!(reloaded.frame, Some(sample_frame()));
         assert!(reloaded.pinned);
         assert_eq!(reloaded.font_scale, 1.5);
@@ -397,7 +422,7 @@ mod tests {
         let path = directory.path().join("settings.json");
         let journal = directory.path().join("journal.json");
         fs::write(&journal, b"journal-bytes").unwrap();
-        let store = SettingsStore::load(path.clone());
+        let store = SettingsStore::load(Some(path.clone()));
         store.set_frame(Some(sample_frame()));
         assert!(path.exists());
 
@@ -417,24 +442,52 @@ mod tests {
             assert_eq!(store.get().font_scale, 1.5);
             assert!(store.last_error().is_some());
             assert!(!path.exists());
+            let failed_view = store.view(true);
+            assert!(failed_view.settings_error.is_some());
+            assert!(failed_view.revision >= 2);
+            let failed_revision = failed_view.revision;
 
             // Once the directory becomes writable again, even an unchanged
             // update retries and persists the in-memory value.
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
             store.update(|_| {});
             assert_eq!(store.last_error(), None);
-            let reloaded = SettingsStore::load(path.clone()).get();
+            let recovered_view = store.view(true);
+            assert!(recovered_view.settings_error.is_none());
+            assert!(recovered_view.revision > failed_revision);
+            let reloaded = SettingsStore::load(Some(path.clone())).get();
             assert_eq!(reloaded.font_scale, 1.5);
             assert_eq!(reloaded.frame, Some(sample_frame()));
+            assert_eq!(fs::read(&journal).unwrap(), b"journal-bytes");
         }
         assert_eq!(fs::read(&journal).unwrap(), b"journal-bytes");
+    }
+
+    #[test]
+    fn memory_only_store_keeps_changes_in_memory_and_advances_revision() {
+        let store = SettingsStore::load(None);
+        assert_eq!(store.get(), AppSettings::default());
+        let view = store.view(true);
+        assert_eq!(view.revision, 0);
+        assert!(view.settings_error.is_none());
+        store.update(|settings| {
+            settings.font_scale = 1.5;
+            settings.pinned = true;
+        });
+        let updated = store.view(true);
+        assert_eq!(updated.font_scale, 1.5);
+        assert!(updated.pinned);
+        assert!(updated.settings_error.is_none());
+        assert!(updated.revision > view.revision);
+        store.set_frame(Some(sample_frame()));
+        assert_eq!(store.get().frame, Some(sample_frame()));
     }
 
     #[test]
     fn unchanged_update_does_not_rewrite_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        let store = SettingsStore::load(path.clone());
+        let store = SettingsStore::load(Some(path.clone()));
         store.update(|settings| settings.font_scale = 2.07);
         let first = fs::read(&path).unwrap();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();

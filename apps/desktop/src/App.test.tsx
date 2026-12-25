@@ -371,6 +371,8 @@ function makeBridge(initial: JournalSnapshot = baseSnapshot) {
     fontScale: 1,
     appearance: "paper",
     trayAvailable: true,
+    revision: 0,
+    settingsError: null,
   };
   return {
     loadSnapshot: vi.fn(async () => initial),
@@ -440,6 +442,7 @@ function makeBridge(initial: JournalSnapshot = baseSnapshot) {
     updateAppearance: vi.fn(async (request: UpdateAppearanceRequest) => {
       desktopSettings = {
         ...desktopSettings,
+        revision: desktopSettings.revision + 1,
         fontScale:
           request.fontScale !== null ? request.fontScale : desktopSettings.fontScale,
         appearance:
@@ -450,11 +453,16 @@ function makeBridge(initial: JournalSnapshot = baseSnapshot) {
       return desktopSettings;
     }),
     setAlwaysOnTop: vi.fn(async (request: SetAlwaysOnTopRequest) => {
-      desktopSettings = { ...desktopSettings, pinned: request.pinned };
+      desktopSettings = {
+        ...desktopSettings,
+        revision: desktopSettings.revision + 1,
+        pinned: request.pinned,
+      };
       return desktopSettings;
     }),
     resetWindowSize: vi.fn(async () => desktopSettings),
     resetWindowPosition: vi.fn(async () => desktopSettings),
+    retrySettingsSave: vi.fn(async () => desktopSettings),
     hideMainWindow: vi.fn(async () => {}),
     quitApp: vi.fn(async () => {}),
     subscribeDesktopEvents: vi.fn((_handlers: DesktopEventHandlers) => () => {}),
@@ -4563,8 +4571,20 @@ describe("stage 2.5 desktop interaction: appearance, pin, tray commands and shor
     fontScale: 1,
     appearance: "paper",
     trayAvailable: true,
+    revision: 0,
+    settingsError: null,
     ...patch,
   });
+
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
 
   it("restores persisted font scale, appearance mode and pin state on startup", async () => {
     const bridge = makeBridge();
@@ -4721,7 +4741,9 @@ describe("stage 2.5 desktop interaction: appearance, pin, tray commands and shor
 
     // A change made from the tray/menu arrives as settings-changed.
     act(() => {
-      handlers.onSettingsChanged?.(desktopView({ pinned: false, fontScale: 1.25 }));
+      handlers.onSettingsChanged?.(
+        desktopView({ pinned: false, fontScale: 1.25, revision: 2 }),
+      );
     });
     expect(screen.getByRole("button", { name: "始终置顶" }).getAttribute("aria-pressed")).toBe(
       "false",
@@ -4828,5 +4850,369 @@ describe("stage 2.5 desktop interaction: appearance, pin, tray commands and shor
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "关闭窗口" }));
     expect(bridge.hideMainWindow).toHaveBeenCalled();
+  });
+
+  it("keeps the newest rapid font slider value when responses arrive out of order", async () => {
+    const bridge = makeBridge();
+    const first = deferred<DesktopSettingsView>();
+    const second = deferred<DesktopSettingsView>();
+    const third = deferred<DesktopSettingsView>();
+    bridge.updateAppearance
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(third.promise);
+    await renderApp(bridge);
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const slider = screen.getByRole("slider", { name: "字体大小" });
+
+    fireEvent.change(slider, { target: { value: "125" } });
+    fireEvent.change(slider, { target: { value: "150" } });
+    fireEvent.change(slider, { target: { value: "175" } });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.75");
+    expect(bridge.updateAppearance).toHaveBeenCalledTimes(3);
+
+    // The newest request settles first; the two slower, older responses must
+    // not roll the live preview back.
+    await act(async () => {
+      third.resolve(desktopView({ revision: 3, fontScale: 1.75 }));
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.75");
+    await act(async () => {
+      second.resolve(desktopView({ revision: 2, fontScale: 1.5 }));
+      first.resolve(desktopView({ revision: 1, fontScale: 1.25 }));
+    });
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.75"),
+    );
+  });
+
+  it("does not let a slow appearance response overwrite a newer menu event", async () => {
+    const bridge = makeBridge();
+    const handlers: DesktopEventHandlers = {};
+    const pending = deferred<DesktopSettingsView>();
+    bridge.updateAppearance.mockReturnValueOnce(pending.promise);
+    bridge.subscribeDesktopEvents.mockImplementation((next) => {
+      Object.assign(handlers, next);
+      return () => {};
+    });
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.subscribeDesktopEvents).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    fireEvent.change(screen.getByRole("slider", { name: "字体大小" }), {
+      target: { value: "125" },
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.25");
+
+    act(() => {
+      handlers.onSettingsChanged?.(
+        desktopView({ revision: 2, fontScale: 1.4, appearance: "dark" }),
+      );
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.25");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+
+    // Request was processed by the store before the menu event (rev 1 < 2).
+    await act(async () => {
+      pending.resolve(desktopView({ revision: 1, fontScale: 1.25, appearance: "paper" }));
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.4");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+  });
+
+  it("ignores stale settings snapshots by revision regardless of arrival order", async () => {
+    const bridge = makeBridge();
+    const handlers: DesktopEventHandlers = {};
+    bridge.subscribeDesktopEvents.mockImplementation((next) => {
+      Object.assign(handlers, next);
+      return () => {};
+    });
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.subscribeDesktopEvents).toHaveBeenCalled());
+
+    act(() => {
+      handlers.onSettingsChanged?.(
+        desktopView({
+          revision: 5,
+          fontScale: 1.3,
+          appearance: "dark",
+          pinned: true,
+          trayAvailable: false,
+        }),
+      );
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.3");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+    expect(
+      screen.getByRole("button", { name: "取消置顶" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    act(() => {
+      handlers.onSettingsChanged?.(
+        desktopView({
+          revision: 4,
+          fontScale: 1.1,
+          appearance: "paper",
+          pinned: false,
+          trayAvailable: true,
+        }),
+      );
+    });
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.3");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+    expect(
+      screen.getByRole("button", { name: "取消置顶" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
+  it("serializes consecutive pin toggles and rolls back only a failed latest toggle", async () => {
+    const bridge = makeBridge();
+    const first = deferred<DesktopSettingsView>();
+    const second = deferred<DesktopSettingsView>();
+    const third = deferred<DesktopSettingsView>();
+    bridge.setAlwaysOnTop
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(third.promise);
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.getDesktopSettings).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "始终置顶" }));
+    expect(
+      screen.getByRole("button", { name: "取消置顶" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "取消置顶" }));
+    expect(
+      screen.getByRole("button", { name: "始终置顶" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "始终置顶" }));
+    expect(
+      screen.getByRole("button", { name: "取消置顶" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(bridge.setAlwaysOnTop.mock.calls).toEqual([
+      [{ pinned: true }],
+      [{ pinned: false }],
+      [{ pinned: true }],
+    ]);
+
+    await act(async () => {
+      third.resolve(desktopView({ revision: 3, pinned: true }));
+    });
+    await act(async () => {
+      second.resolve(desktopView({ revision: 2, pinned: false }));
+      first.resolve(desktopView({ revision: 1, pinned: true }));
+    });
+    expect(
+      screen.getByRole("button", { name: "取消置顶" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    const failing = deferred<DesktopSettingsView>();
+    bridge.setAlwaysOnTop.mockReturnValueOnce(failing.promise);
+    fireEvent.click(screen.getByRole("button", { name: "取消置顶" }));
+    expect(
+      screen.getByRole("button", { name: "始终置顶" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+    await act(async () => {
+      failing.reject(new Error("无法切换始终置顶：unsupported"));
+    });
+    await waitFor(() =>
+      expect(screen.getByText("无法切换始终置顶：unsupported")).toBeTruthy(),
+    );
+    expect(
+      screen.getByRole("button", { name: "取消置顶" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
+  it("ignores a superseded pin failure while a newer toggle is still pending", async () => {
+    const bridge = makeBridge();
+    const first = deferred<DesktopSettingsView>();
+    const second = deferred<DesktopSettingsView>();
+    bridge.setAlwaysOnTop
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    await renderApp(bridge);
+
+    fireEvent.click(screen.getByRole("button", { name: "始终置顶" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消置顶" }));
+    await act(async () => {
+      first.reject(new Error("stale pin failure"));
+    });
+    expect(screen.queryByText("stale pin failure")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "始终置顶" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+    await act(async () => {
+      second.resolve(desktopView({ revision: 2, pinned: false }));
+    });
+    expect(
+      screen.getByRole("button", { name: "始终置顶" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+  });
+
+  it("surfaces persistence failures, keeps in-memory settings and retries without touching journal", async () => {
+    const bridge = makeBridge();
+    bridge.getDesktopSettings.mockResolvedValueOnce(
+      desktopView({
+        revision: 1,
+        fontScale: 1.5,
+        appearance: "dark",
+        settingsError: "无法写入设置：Permission denied",
+      }),
+    );
+    await renderApp(bridge);
+
+    const banner = await screen.findByRole("alert", { name: "设置尚未持久化提示" });
+    expect(banner.textContent).toContain("无法写入设置：Permission denied");
+    expect(banner.textContent).toContain("journal.json");
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.5");
+    expect(document.documentElement.dataset.appearance).toBe("dark");
+
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    expect(screen.queryByRole("alert", { name: "设置尚未持久化提示" })).toBeTruthy();
+    const dialogAlert = within(dialog).getByRole("alert", {
+      name: "设置尚未持久化提示",
+    });
+    expect(dialogAlert.textContent).toContain("无法写入设置：Permission denied");
+
+    bridge.retrySettingsSave.mockResolvedValueOnce(
+      desktopView({ revision: 2, fontScale: 1.5, appearance: "dark", settingsError: null }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "重试保存设置" }));
+    await waitFor(() =>
+      expect(
+        within(dialog).queryByRole("alert", { name: "设置尚未持久化提示" }),
+      ).toBeNull(),
+    );
+    expect(bridge.retrySettingsSave).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(dialog).getByRole("button", { name: "完成" }));
+    expect(screen.queryByRole("alert", { name: "设置尚未持久化提示" })).toBeNull();
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.5");
+
+    // A new write failure keeps the in-memory value and shows the retry banner.
+    bridge.updateAppearance.mockResolvedValueOnce(
+      desktopView({
+        revision: 3,
+        fontScale: 1.75,
+        appearance: "dark",
+        settingsError: "无法写入设置：磁盘只读",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const reopened = screen.getByRole("dialog", { name: "外观设置" });
+    fireEvent.change(within(reopened).getByRole("slider", { name: "字体大小" }), {
+      target: { value: "175" },
+    });
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.75"),
+    );
+    await waitFor(() =>
+      expect(
+        within(reopened).getByRole("alert", { name: "设置尚未持久化提示" }).textContent,
+      ).toContain("磁盘只读"),
+    );
+    fireEvent.click(within(reopened).getByRole("button", { name: "完成" }));
+    const mainBanner = screen.getByRole("alert", { name: "设置尚未持久化提示" });
+    expect(mainBanner.textContent).toContain("磁盘只读");
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.75");
+
+    bridge.retrySettingsSave.mockResolvedValueOnce(
+      desktopView({ revision: 4, fontScale: 1.75, appearance: "dark", settingsError: null }),
+    );
+    fireEvent.click(within(mainBanner).getByRole("button", { name: "重试保存设置" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert", { name: "设置尚未持久化提示" })).toBeNull(),
+    );
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.75");
+    expect(bridge.retrySettingsSave).toHaveBeenCalledTimes(2);
+    expect(bridge.loadSnapshot).toHaveBeenCalledTimes(1);
+    expect(bridge.reloadJournal).not.toHaveBeenCalled();
+  });
+
+  it("uses native accelerators only in the Tauri runtime and keeps keydown fallback for plain web", async () => {
+    const internalsKey = "__TAURI_INTERNALS__";
+    const host = window as unknown as Record<string, unknown>;
+    const hadInternals = Object.prototype.hasOwnProperty.call(host, internalsKey);
+    const previousInternals = host[internalsKey];
+    host[internalsKey] = {};
+    try {
+      const bridge = makeBridge();
+      const handlers: DesktopEventHandlers = {};
+      bridge.subscribeDesktopEvents.mockImplementation((next) => {
+        Object.assign(handlers, next);
+        return () => {};
+      });
+      await renderApp(bridge);
+      await waitFor(() => expect(bridge.subscribeDesktopEvents).toHaveBeenCalled());
+
+      // In Tauri the native menu owns these shortcuts; DOM keydown is inert.
+      for (const key of [",", "=", "n", "w", "q"]) {
+        fireEvent.keyDown(window, { key, metaKey: true });
+      }
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(bridge.updateAppearance).not.toHaveBeenCalled();
+      expect(bridge.hideMainWindow).not.toHaveBeenCalled();
+      expect(bridge.quitApp).not.toHaveBeenCalled();
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1");
+
+      // One native menu font action arrives once as a settings event.
+      act(() => {
+        handlers.onSettingsChanged?.(desktopView({ fontScale: 1.05, revision: 1 }));
+      });
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.05");
+      fireEvent.keyDown(window, { key: "=", metaKey: true });
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.05");
+      expect(bridge.updateAppearance).not.toHaveBeenCalled();
+
+      // Escape still closes the dialog opened by the native menu command.
+      act(() => {
+        handlers.onCommand?.("open-appearance-settings");
+      });
+      expect(screen.getByRole("dialog", { name: "外观设置" })).toBeTruthy();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+
+      // Tab switching happens only from the native menu command, not twice.
+      fireEvent.keyDown(window, { key: "2", ctrlKey: true });
+      expect(screen.getByRole("heading", { name: "日记", level: 2 })).toBeTruthy();
+      act(() => {
+        handlers.onCommand?.("switch-collections");
+      });
+      expect(screen.getByRole("heading", { name: "合集", level: 2 })).toBeTruthy();
+    } finally {
+      if (hadInternals) host[internalsKey] = previousInternals;
+      else delete host[internalsKey];
+    }
+  });
+
+  it("steps font scale by exactly 5% once per key press and ignores IME composition keys", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    await waitFor(() => expect(bridge.getDesktopSettings).toHaveBeenCalled());
+
+    fireEvent.keyDown(window, { key: "=", metaKey: true });
+    await waitFor(() =>
+      expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.05"),
+    );
+    expect(bridge.updateAppearance).toHaveBeenCalledTimes(1);
+    expect(bridge.updateAppearance).toHaveBeenLastCalledWith({
+      fontScale: 1.05,
+      appearance: null,
+    });
+
+    for (const key of ["=", "-", "0", ",", "n", "w", "q", "1", "2", "3"]) {
+      fireEvent.keyDown(window, { key, metaKey: true, isComposing: true });
+      fireEvent.keyDown(window, { key, metaKey: true, keyCode: 229 });
+    }
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(bridge.updateAppearance).toHaveBeenCalledTimes(1);
+    expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.05");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(bridge.hideMainWindow).not.toHaveBeenCalled();
+    expect(bridge.quitApp).not.toHaveBeenCalled();
   });
 });

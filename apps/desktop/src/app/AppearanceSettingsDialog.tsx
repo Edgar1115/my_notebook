@@ -10,6 +10,8 @@ import {
 export interface AppearanceSettingsDialogProps {
   appearance: AppearanceSettings;
   trayAvailable: boolean;
+  settingsError: string | null;
+  onRetrySettingsSave: () => void;
   onFontScaleChange: (fontScale: number) => void;
   onModeChange: (mode: AppearanceMode) => void;
   onResetFont: () => void;
@@ -27,6 +29,8 @@ export interface AppearanceSettingsDialogProps {
 export function AppearanceSettingsDialog({
   appearance,
   trayAvailable,
+  settingsError,
+  onRetrySettingsSave,
   onFontScaleChange,
   onModeChange,
   onResetFont,
@@ -143,6 +147,25 @@ export function AppearanceSettingsDialog({
             恢复默认位置
           </button>
         </div>
+
+        {settingsError ? (
+          <section
+            className="appearance-settings-error"
+            role="alert"
+            aria-label="设置尚未持久化提示"
+          >
+            <p>
+              设置尚未持久化：{settingsError}。当前更改仅在本次运行内生效，不会写入 journal.json。
+            </p>
+            <button
+              type="button"
+              className="pill-button prominent"
+              onClick={onRetrySettingsSave}
+            >
+              重试保存设置
+            </button>
+          </section>
+        ) : null}
 
         <p className="hint appearance-background-hint">
           关闭窗口后应用继续在后台运行，可从系统托盘、Dock 或再次启动恢复窗口；退出应用请使用{" "}
