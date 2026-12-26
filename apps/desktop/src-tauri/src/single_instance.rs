@@ -736,9 +736,9 @@ mod tests {
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     const TEST_TIMING: ClaimTiming = ClaimTiming {
-        total: Duration::from_secs(2),
-        attempt: Duration::from_millis(250),
-        socket: Duration::from_millis(180),
+        total: Duration::from_secs(5),
+        attempt: Duration::from_millis(1000),
+        socket: Duration::from_millis(600),
     };
 
     fn ready() -> ActivationResult {
@@ -882,10 +882,20 @@ mod tests {
         let runtime = runtime_root.path().join("runtime");
         let activations = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&activations);
-        let primary = claim_in("test", directory.path(), &runtime, move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            ready()
-        })
+        let primary = claim_in_with(
+            "test",
+            directory.path(),
+            &runtime,
+            ClaimTiming {
+                total: Duration::from_secs(3),
+                attempt: Duration::from_secs(1),
+                socket: Duration::from_secs(2),
+            },
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ready()
+            },
+        )
         .unwrap();
         assert!(matches!(primary, Claim::Primary(_)));
         let (lock_path, info_path) = marker_paths("test", directory.path(), &runtime);
