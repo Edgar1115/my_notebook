@@ -44,7 +44,13 @@ struct ClaimTiming {
 #[derive(Debug)]
 pub enum Claim {
     Primary(InstanceGuard),
-    Secondary { activated: bool },
+    Secondary {
+        activated: bool,
+    },
+    /// A read-only preview whose preview scope covers every runtime candidate
+    /// proceeds without disk-backed single-instance registration so opening
+    /// the preview never writes inside that tree.
+    SkippedPreview,
 }
 
 /// Holds the per-(mode, data directory) primary marker. The lock file itself
@@ -53,23 +59,41 @@ pub enum Claim {
 #[derive(Debug)]
 pub struct InstanceGuard {
     stop: Arc<AtomicBool>,
-    activation_gate: Arc<Mutex<()>>,
+    response_gate: Arc<Mutex<()>>,
     listener_thread: Option<JoinHandle<()>>,
     info_path: PathBuf,
     _lock_file: File,
 }
 
 impl InstanceGuard {
-    fn release(&mut self) {
-        // Linearize exit with activation responses: once the gate is held no
-        // handler can confirm recovery, and any handler already inside the
-        // gate has finished sending its result (the old instance recovered)
-        // before the info marker is removed and the lock is released.
+    pub(crate) fn stop_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// Marks exit as requested under the short response gate that serializes
+    /// the exit state transition with the actual `ok` write. If exit wins the
+    /// gate, any activation result not yet sent observes the flag and is
+    /// denied so the secondary keeps waiting to take over; if an
+    /// acknowledgement already holds the gate, that write completes before
+    /// exit is recorded.
+    pub(crate) fn begin_exit(&self) -> bool {
         let _gate = self
-            .activation_gate
+            .response_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.stop.store(true, Ordering::SeqCst);
+        !self.stop.swap(true, Ordering::SeqCst)
+    }
+
+    fn release(&mut self) {
+        {
+            let _gate = self
+                .response_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.stop.store(true, Ordering::SeqCst);
+        }
+        // The stop flag prevents any later connection from sending `ok`;
+        // in-flight callbacks finish independently and observe it before ack.
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
         }
@@ -226,7 +250,7 @@ fn read_limited_line_until(
     })
 }
 
-fn runtime_dir_candidates() -> Vec<PathBuf> {
+pub(crate) fn runtime_dir_candidates() -> Vec<PathBuf> {
     vec![
         crate::secure_fs::user_private_runtime_dir(),
         crate::secure_fs::user_private_temp_root().join("runtime"),
@@ -236,22 +260,18 @@ fn runtime_dir_candidates() -> Vec<PathBuf> {
 fn select_runtime_dir_from(
     candidates: &[PathBuf],
     preview_scope: Option<&Path>,
-) -> Result<PathBuf, String> {
+) -> Result<Option<PathBuf>, String> {
     match preview_scope {
         None => candidates
             .first()
             .cloned()
+            .map(Some)
             .ok_or_else(|| "没有可用的单实例运行目录候选".to_string()),
-        Some(preview) => candidates
+        Some(preview) => Ok(candidates
             .iter()
             .find(|candidate| directory_path_is_outside_preview(candidate, preview))
-            .cloned()
-            .ok_or_else(|| "无法为只读预览选择预览范围外的单实例运行目录".to_string()),
+            .cloned()),
     }
-}
-
-fn select_runtime_dir(preview_scope: Option<&Path>) -> Result<PathBuf, String> {
-    select_runtime_dir_from(&runtime_dir_candidates(), preview_scope)
 }
 
 /// Claims the single-instance slot for one data mode and data directory.
@@ -270,13 +290,58 @@ pub fn claim<F>(
 where
     F: Fn() -> ActivationResult + Send + Sync + 'static,
 {
-    let runtime_dir = select_runtime_dir(preview_scope)?;
+    claim_from_candidates(
+        mode,
+        data_directory,
+        &runtime_dir_candidates(),
+        preview_scope,
+        on_activate,
+    )
+}
+
+pub(crate) fn claim_from_candidates<F>(
+    mode: &str,
+    data_directory: &Path,
+    candidates: &[PathBuf],
+    preview_scope: Option<&Path>,
+    on_activate: F,
+) -> Result<Claim, String>
+where
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
+{
+    claim_from_candidates_with_timing(
+        mode,
+        data_directory,
+        candidates,
+        preview_scope,
+        DEFAULT_CLAIM_TIMING,
+        on_activate,
+    )
+}
+
+fn claim_from_candidates_with_timing<F>(
+    mode: &str,
+    data_directory: &Path,
+    candidates: &[PathBuf],
+    preview_scope: Option<&Path>,
+    timing: ClaimTiming,
+    on_activate: F,
+) -> Result<Claim, String>
+where
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
+{
+    let Some(runtime_dir) = select_runtime_dir_from(candidates, preview_scope)? else {
+        // Only read-only preview mode supplies a preview scope; skipping
+        // disk-backed registration keeps the preview tree untouched while
+        // writable modes keep their mandatory single-instance lock.
+        return Ok(Claim::SkippedPreview);
+    };
     claim_in_with_preview(
         mode,
         data_directory,
         &runtime_dir,
         preview_scope,
-        DEFAULT_CLAIM_TIMING,
+        timing,
         on_activate,
     )
 }
@@ -295,6 +360,8 @@ where
     claim_in_with_preview(mode, data_directory, runtime_dir, None, timing, on_activate)
 }
 
+type AckHook = Arc<dyn Fn() + Send + Sync>;
+
 fn claim_in_with_preview<F>(
     mode: &str,
     data_directory: &Path,
@@ -302,6 +369,29 @@ fn claim_in_with_preview<F>(
     preview_scope: Option<&Path>,
     timing: ClaimTiming,
     on_activate: F,
+) -> Result<Claim, String>
+where
+    F: Fn() -> ActivationResult + Send + Sync + 'static,
+{
+    claim_in_with_preview_hooked(
+        mode,
+        data_directory,
+        runtime_dir,
+        preview_scope,
+        timing,
+        on_activate,
+        Arc::new(|| {}),
+    )
+}
+
+fn claim_in_with_preview_hooked<F>(
+    mode: &str,
+    data_directory: &Path,
+    runtime_dir: &Path,
+    preview_scope: Option<&Path>,
+    timing: ClaimTiming,
+    on_activate: F,
+    ack_hook: AckHook,
 ) -> Result<Claim, String>
 where
     F: Fn() -> ActivationResult + Send + Sync + 'static,
@@ -321,7 +411,7 @@ where
     let deadline = Instant::now() + timing.total;
     loop {
         match FileExt::try_lock(&lock_file) {
-            Ok(()) => return become_primary(&info_path, lock_file, timing, on_activate),
+            Ok(()) => return become_primary(&info_path, lock_file, timing, on_activate, ack_hook),
             Err(TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -382,54 +472,102 @@ where
     }
 }
 
-fn handle_connection<F>(
-    mut stream: TcpStream,
+fn write_connection_response(
+    stream: &mut TcpStream,
+    response: &str,
+    deadline: Instant,
+    socket_timeout: Duration,
+) {
+    let now = Instant::now();
+    if now < deadline {
+        let _ = stream.set_write_timeout(Some(
+            deadline.saturating_duration_since(now).min(socket_timeout),
+        ));
+        let _ = stream.write_all(format!("{response}\n").as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+struct ConnectionParams<F> {
     expected_frame: String,
     deadline: Instant,
     socket_timeout: Duration,
     on_activate: Arc<F>,
     stop: Arc<AtomicBool>,
     activation_gate: Arc<Mutex<()>>,
-) where
+    response_gate: Arc<Mutex<()>>,
+    ack_hook: AckHook,
+}
+
+fn handle_connection<F>(mut stream: TcpStream, params: ConnectionParams<F>)
+where
     F: Fn() -> ActivationResult + Send + Sync + 'static,
 {
+    let ConnectionParams {
+        expected_frame,
+        deadline,
+        socket_timeout,
+        on_activate,
+        stop,
+        activation_gate,
+        response_gate,
+        ack_hook,
+    } = params;
     // Accepted sockets can inherit the listener's non-blocking flag on some
     // platforms; force blocking mode before applying bounded timeouts.
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(socket_timeout));
-    let response = match read_limited_line_until(&mut stream, MAX_MESSAGE_BYTES, deadline) {
-        Ok(Some(message)) if message == expected_frame => {
-            let _gate = activation_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if stop.load(Ordering::SeqCst) {
-                "denied"
-            } else {
-                match invoke_activation_bounded(&on_activate, deadline, &stop) {
-                    Ok(report) => {
-                        if !report.focused {
-                            eprintln!("主窗口已恢复可见，但焦点未被授予");
-                        }
-                        "ok"
-                    }
-                    Err(error) => {
-                        eprintln!("未能确认主窗口已恢复：{error}");
-                        "denied"
-                    }
+    let valid_frame = matches!(
+        read_limited_line_until(&mut stream, MAX_MESSAGE_BYTES, deadline),
+        Ok(Some(message)) if message == expected_frame
+    );
+    if !valid_frame {
+        write_connection_response(&mut stream, "denied", deadline, socket_timeout);
+        return;
+    }
+
+    // Serialize activation callbacks, but do not make exit wait for a slow
+    // callback: exit records its state under the short response gate, and the
+    // actual ok write is performed while holding that same gate only after
+    // rechecking the exit flag.
+    let _activation = activation_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let response = if stop.load(Ordering::SeqCst) {
+        "denied"
+    } else {
+        match invoke_activation_bounded(&on_activate, deadline, &stop) {
+            Ok(report) => {
+                if !report.focused {
+                    eprintln!("主窗口已恢复可见，但焦点未被授予");
+                }
+                // If exit begins while the acknowledgement is still unsent,
+                // it records stop here before the response gate is checked,
+                // so the secondary retries and takes over instead of seeing
+                // a stale success.
+                ack_hook();
+                if stop.load(Ordering::SeqCst) {
+                    "denied"
+                } else {
+                    "ok"
                 }
             }
+            Err(error) => {
+                eprintln!("未能确认主窗口已恢复：{error}");
+                "denied"
+            }
         }
-        _ => "denied",
     };
-    let now = Instant::now();
-    if now < deadline {
-        let _ = stream.set_write_timeout(Some(
-            deadline
-                .saturating_duration_since(now)
-                .min(SOCKET_IO_TIMEOUT),
-        ));
-        let _ = stream.write_all(format!("{response}\n").as_bytes());
-        let _ = stream.flush();
+    {
+        let _response = response_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let response = if response == "ok" && stop.load(Ordering::SeqCst) {
+            "denied"
+        } else {
+            response
+        };
+        write_connection_response(&mut stream, response, deadline, socket_timeout);
     }
 }
 
@@ -438,6 +576,7 @@ fn become_primary<F>(
     lock_file: File,
     timing: ClaimTiming,
     on_activate: F,
+    ack_hook: AckHook,
 ) -> Result<Claim, String>
 where
     F: Fn() -> ActivationResult + Send + Sync + 'static,
@@ -464,6 +603,8 @@ where
     let thread_stop = Arc::clone(&stop);
     let activation_gate = Arc::new(Mutex::new(()));
     let thread_gate = Arc::clone(&activation_gate);
+    let response_gate = Arc::new(Mutex::new(()));
+    let thread_response_gate = Arc::clone(&response_gate);
     let on_activate = Arc::new(on_activate);
     let expected_frame = format!("activate {token}");
     let info_path_for_thread = info_path.to_path_buf();
@@ -477,18 +618,24 @@ where
                         let on_activate = Arc::clone(&on_activate);
                         let stop = Arc::clone(&thread_stop);
                         let activation_gate = Arc::clone(&thread_gate);
+                        let response_gate = Arc::clone(&thread_response_gate);
+                        let ack_hook = Arc::clone(&ack_hook);
                         let deadline = Instant::now() + timing.socket;
                         let _ = thread::Builder::new()
                             .name("desktodo-single-instance-conn".into())
                             .spawn(move || {
                                 handle_connection(
                                     stream,
-                                    expected_frame,
-                                    deadline,
-                                    timing.socket,
-                                    on_activate,
-                                    stop,
-                                    activation_gate,
+                                    ConnectionParams {
+                                        expected_frame,
+                                        deadline,
+                                        socket_timeout: timing.socket,
+                                        on_activate,
+                                        stop,
+                                        activation_gate,
+                                        response_gate,
+                                        ack_hook,
+                                    },
                                 );
                             });
                     }
@@ -508,7 +655,7 @@ where
     };
     Ok(Claim::Primary(InstanceGuard {
         stop,
-        activation_gate,
+        response_gate,
         listener_thread: Some(listener_thread),
         info_path: info_path_for_thread,
         _lock_file: lock_file,
@@ -668,7 +815,9 @@ mod tests {
         let second = claim_in("test", directory.path(), runtime.path(), ready).unwrap();
         match second {
             Claim::Secondary { activated } => assert!(activated),
-            Claim::Primary(_) => panic!("second claim must not become primary"),
+            Claim::Primary(_) | Claim::SkippedPreview => {
+                panic!("second claim must not become primary or skip registration")
+            }
         }
         assert_eq!(activations.load(Ordering::SeqCst), 1);
 
@@ -1257,12 +1406,211 @@ mod tests {
                 Some(&preview)
             )
             .unwrap(),
-            safe_runtime
+            Some(safe_runtime.clone())
         );
+        assert_eq!(
+            select_runtime_dir_from(&[runtime_inside.clone(), preview.clone()], Some(&preview))
+                .unwrap(),
+            None,
+            "all candidates inside the preview scope mean no disk runtime is available"
+        );
+        let skipped = claim_from_candidates_with_timing(
+            "readonly",
+            directory.path(),
+            &[runtime_inside.clone(), preview.clone()],
+            Some(&preview),
+            TEST_TIMING,
+            ready,
+        )
+        .unwrap();
+        assert!(matches!(skipped, Claim::SkippedPreview));
         assert!(
-            select_runtime_dir_from(&[runtime_inside, preview.clone()], Some(&preview)).is_err(),
-            "all candidates inside the preview scope must fail safely"
+            !runtime_inside.exists(),
+            "skipped preview registration must not create any runtime directory"
         );
+
+        // A normal safe candidate still gets selected and becomes primary.
+        let safe_primary = claim_from_candidates_with_timing(
+            "readonly",
+            directory.path(),
+            &[runtime_inside.clone(), safe_runtime.clone()],
+            Some(&preview),
+            TEST_TIMING,
+            ready,
+        )
+        .unwrap();
+        assert!(matches!(safe_primary, Claim::Primary(_)));
+        assert!(safe_runtime.is_dir());
+        assert!(!runtime_inside.exists());
+        drop(safe_primary);
+        let safe_check = select_runtime_dir_from(
+            &[runtime_inside.clone(), safe_runtime.clone()],
+            Some(&preview),
+        )
+        .unwrap();
+        assert_eq!(safe_check, Some(safe_runtime));
+        assert!(
+            select_runtime_dir_from(&[runtime_inside], Some(&preview))
+                .unwrap()
+                .is_none(),
+            "preview-covered candidates remain unselectable"
+        );
+    }
+
+    #[test]
+    fn exit_begun_after_confirmation_before_ack_denies_and_secondary_takes_over() {
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let activations = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&activations);
+        let (ack_entered_tx, ack_entered_rx) = mpsc::channel::<()>();
+        let (ack_resume_tx, ack_resume_rx) = mpsc::channel::<()>();
+        let resume_rx = Arc::new(Mutex::new(Some(ack_resume_rx)));
+        let primary = claim_in_with_preview_hooked(
+            "test",
+            directory.path(),
+            runtime.path(),
+            None,
+            ClaimTiming {
+                total: Duration::from_secs(2),
+                attempt: Duration::from_millis(500),
+                socket: Duration::from_millis(700),
+            },
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ready()
+            },
+            Arc::new(move || {
+                let _ = ack_entered_tx.send(());
+                if let Some(receiver) = resume_rx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    let _ = receiver.recv_timeout(Duration::from_millis(800));
+                }
+            }),
+        )
+        .unwrap();
+        let Claim::Primary(primary_guard) = primary else {
+            panic!("first claim must be primary");
+        };
+
+        let path = directory.path().to_path_buf();
+        let runtime_path = runtime.path().to_path_buf();
+        let secondary = thread::spawn(move || {
+            claim_in_with_preview(
+                "test",
+                &path,
+                &runtime_path,
+                None,
+                ClaimTiming {
+                    total: Duration::from_secs(2),
+                    attempt: Duration::from_millis(500),
+                    socket: Duration::from_millis(700),
+                },
+                ready,
+            )
+            .unwrap()
+        });
+        ack_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("callback confirmed recovery and reached ack stage");
+
+        // Exit begins after the main-thread callback confirmed the window
+        // restored but before the ok acknowledgement was actually sent. The
+        // unsent result must not produce a stale success: the response
+        // becomes denied and the secondary keeps waiting for the runtime lock.
+        assert!(primary_guard.begin_exit());
+        let _ = ack_resume_tx.send(());
+        drop(primary_guard);
+        let claim = secondary.join().unwrap();
+        assert_eq!(activations.load(Ordering::SeqCst), 1);
+        let Claim::Primary(new_primary) = claim else {
+            panic!("secondary must take over instead of accepting an unsent acknowledgement");
+        };
+        let (lock_path, info_path) = marker_paths("test", directory.path(), runtime.path());
+        assert!(read_info(&info_path).is_some());
+        drop(new_primary);
+        assert!(
+            !info_path.exists(),
+            "exited primary must remove its instance information marker"
+        );
+        let lock_check = open_private_rw(&lock_path).unwrap();
+        assert!(
+            FileExt::try_lock(&lock_check).is_ok(),
+            "runtime lock must be acquirable after exit"
+        );
+    }
+
+    #[test]
+    fn exit_begun_before_ack_denies_activation_and_secondary_becomes_primary() {
+        let _serial = TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let activations = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&activations);
+        let primary = claim_in_with_preview(
+            "test",
+            directory.path(),
+            runtime.path(),
+            None,
+            ClaimTiming {
+                total: Duration::from_secs(2),
+                attempt: Duration::from_millis(300),
+                socket: Duration::from_millis(400),
+            },
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ready()
+            },
+        )
+        .unwrap();
+        let Claim::Primary(primary_guard) = primary else {
+            panic!("first claim must be primary");
+        };
+        assert!(primary_guard.begin_exit());
+        assert!(!primary_guard.begin_exit());
+
+        let path = directory.path().to_path_buf();
+        let runtime_path = runtime.path().to_path_buf();
+        let secondary = thread::spawn(move || {
+            claim_in_with_preview(
+                "test",
+                &path,
+                &runtime_path,
+                None,
+                ClaimTiming {
+                    total: Duration::from_secs(2),
+                    attempt: Duration::from_millis(300),
+                    socket: Duration::from_millis(200),
+                },
+                ready,
+            )
+            .unwrap()
+        });
+        thread::sleep(Duration::from_millis(90));
+        drop(primary_guard);
+        let claim = secondary.join().unwrap();
+        assert_eq!(
+            activations.load(Ordering::SeqCst),
+            0,
+            "an exit already in effect must not report a successful activation"
+        );
+        let Claim::Primary(new_primary) = claim else {
+            panic!("secondary must keep waiting and take over the released runtime lock");
+        };
+        let (lock_path, info_path) = marker_paths("test", directory.path(), runtime.path());
+        assert!(read_info(&info_path).is_some());
+        drop(new_primary);
+        assert!(!info_path.exists());
+        let lock_check = open_private_rw(&lock_path).unwrap();
+        assert!(FileExt::try_lock(&lock_check).is_ok());
     }
 
     #[test]
@@ -1340,6 +1688,9 @@ mod tests {
             }
             Claim::Secondary { activated: false } => {
                 panic!("secondary must either confirm recovery or become the new primary");
+            }
+            Claim::SkippedPreview => {
+                panic!("writable test mode must not skip single-instance registration");
             }
         }
     }

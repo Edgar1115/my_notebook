@@ -108,6 +108,62 @@ fn single_instance_lock_blocks_second_writable_session_until_release() {
 }
 
 #[test]
+fn open_with_instance_wait_handoff_waits_for_release_without_dual_writers() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal_path = directory.path().join("journal.json");
+    let original = fixture("journal/v1-full.json");
+    fs::write(&journal_path, &original).unwrap();
+
+    let first = open_session(&journal_path, false).unwrap();
+    assert!(first.has_instance_lock());
+    first.load().unwrap();
+
+    // While the previous session still holds instance.lock, waiting is
+    // bounded and never opens a second writable session.
+    let started = std::time::Instant::now();
+    let timed_out = JournalSession::open_with_instance_wait(
+        &journal_path,
+        new_york(),
+        Arc::new(fixed_time) as Clock,
+        false,
+        std::time::Duration::from_millis(120),
+    );
+    assert!(matches!(
+        timed_out,
+        Err(SessionError::InstanceAlreadyRunning)
+    ));
+    assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // Releasing the old session during the wait lets the same open request
+    // acquire the lock and become the only writable session.
+    let drop_thread = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(100));
+        drop(first);
+    });
+    let second = JournalSession::open_with_instance_wait(
+        &journal_path,
+        new_york(),
+        Arc::new(fixed_time) as Clock,
+        false,
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    drop_thread.join().unwrap();
+    assert!(second.has_instance_lock());
+    assert!(matches!(
+        open_session(&journal_path, false),
+        Err(SessionError::InstanceAlreadyRunning)
+    ));
+    second.load().unwrap();
+    assert_eq!(second.snapshot(|store| store.entries().len()).unwrap(), 7);
+    assert_eq!(fs::read(&journal_path).unwrap(), original);
+    drop(second);
+    let restarted = open_session(&journal_path, false).unwrap();
+    assert!(restarted.has_instance_lock());
+}
+
+#[test]
 fn read_only_session_creates_no_files_or_directories_for_valid_corrupt_or_missing() {
     let directory = tempfile::tempdir().unwrap();
     let journal_path = directory.path().join("journal.json");

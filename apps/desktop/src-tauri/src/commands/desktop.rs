@@ -27,19 +27,21 @@ pub fn set_always_on_top(
 }
 
 #[tauri::command]
-pub fn reset_window_size(
+pub async fn reset_window_size(
     app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<DesktopSettingsView, String> {
-    desktop::reset_window_size(&app, &state)
+    let state = state.inner().clone();
+    desktop::reset_window_size_async(app, state).await
 }
 
 #[tauri::command]
-pub fn reset_window_position(
+pub async fn reset_window_position(
     app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<DesktopSettingsView, String> {
-    desktop::reset_window_position(&app, &state)
+    let state = state.inner().clone();
+    desktop::reset_window_position_async(app, state).await
 }
 
 #[tauri::command]

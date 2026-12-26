@@ -148,6 +148,7 @@
 
 - **阶段 2.6 验收修复**：最小窗口 200% 字体下压缩月历内边距/列间距消除日期裁切；`.rapid-input-bar` 换行与 `.rapid-picker`/`.rapid-select` 窄宽换行使未来日志输入不再被压到 11px；`.app-shell` 改为 `overflow-x: hidden; overflow-y: auto` 并将 `.notice` 高度上限设为 `min(8.5rem, 30vh)`，避免极端高度下设置错误横幅与重试按钮被裁出视口；托盘置顶失败时回写勾选并广播设置；新增长中文草稿/行内编辑 IME 回归测试（Vitest 78 项）。
 - **阶段 2.6 审查收尾**：修复只读预览全目录零写入（根/别名/实际临时目录与最终项校验、运行时目录安全候选）、重复启动成功以窗口可见且未最小化为准（有界激活回调与重试、退出门与清理）、首次并发启动 `AlreadyExists` 目录复核后进入锁竞争、窗口重置有界等待实际几何并保留最后确认 frame；补齐后台几何保存错误/恢复事件、字体/外观独立待定令牌、单实例完整帧/激活截止时间；布局验收补跑设置错误状态全 6 档字体，4 尺寸 × 6 字体 × 13 状态共 312 条 0 问题；Rust 153 项、Vitest 83 项（详见 6.2.3）。
+- **阶段 2.6 第二轮收尾**：只读预览在没有安全运行目录时返回 `Claim::SkippedPreview` 并继续打开（设置路径独立选择，安全时树外持久化、全覆盖时仅内存）；`JournalSession::open_with_instance_wait` 有界等待日记锁，`InstanceGuard::begin_exit`/`response_gate` 将退出状态与 `ok` 回执串行化，退出先到时次实例接手、持续失败退出码 1；几何确认改为非阻塞 `GeometryConfirmation`/`ActualReadbackConfirmation` 状态机，由后台 worker 驱动，重置命令、菜单/托盘与启动/显示恢复不在 GTK 主线程阻塞等待。详见 6.2.4 与 README「阶段 2.6 第二轮收尾（三项 P1）」。
 
 ## 2. 数据兼容方案
 
@@ -418,6 +419,28 @@ swift test
 | 真实窗口/人工项与布局矩阵 | Linux，待指定带桌面会话发行版（含无托盘桌面与 WebKitGTK） | **未执行** | 同上 |
 
 - **可执行人工步骤**：详见 README「待实机验收记录与可执行步骤」（macOS Apple Silicon/Intel、Windows PowerShell、Linux 图形会话、三平台只读预览专项），包含构建命令、独立临时数据目录命令及逐项预期结果；硬件/授权就绪后在目标机执行并记录结果，不把 CI 或单元测试当作真机人工验收通过。
+
+### 6.2.4 阶段 2.6 第二轮收尾（三项 P1，本地 macOS Apple Silicon 已实际执行；CI 以推送后记录为准）
+
+- **范围与基线**：以 `f310bf5` 为基线，仅收尾 P1-1/P1-2/P1-4；保持 JSON v1、Swift 实现、业务写入保护、真实 Swift 用户数据与 `main` 不变；测试仅用 `fixtures/` 与 `/tmp/desktodo-27/*` 独立临时目录及既有 `/tmp/desktodo-25-smoke` harness。
+- **P1-1 无安全运行目录时只读预览安全降级**：`single_instance.rs` 的 `select_runtime_dir_from` 在预览覆盖全部候选时返回 `None`，`claim_from_candidates_with_timing` 返回 `Claim::SkippedPreview`（`preview_overlap_rejects_runtime_writes_and_selects_safe_candidate` 覆盖）；`lib.rs` 的 `startup_with` 统一启动入口在生产/Demo/Test 继续强制单实例，只读预览 `guard=None` 时继续 bootstrap；设置路径仍由 `DataPlan`/`SettingsStore::load_scoped` 独立判定。回归：`startup_preview_skips_disk_runtime_when_scope_covers_all_candidates_and_keeps_tree_untouched`、`startup_preview_with_covered_runtime_candidates_persists_outside_safe_settings`，既有卷根/别名/符号链接/缺失路径测试保留。
+- **P1-2 退出交接协调运行锁、日记锁与激活回执**：`crates/desktodo-storage-json/src/session.rs` 的 `open_with_instance_wait` 以 20ms 间隔有界重试 `instance.lock`；`lib.rs` 的 `STARTUP_JOURNAL_LOCK_WAIT=3s` 在运行锁取得后等待旧 `JournalSession` 释放日记锁。`single_instance.rs` 的 `InstanceGuard` 以共享 `stop` 与 `response_gate` 串行化退出状态与实际 `ok` 写入：`begin_exit` 先到则待发回执变 `denied`、次实例继续等待接手；`secondary_exit_status` 将未激活失败映射为退出码 1；退出清理实例信息并保持锁文件可被后续实例取得。回归：`session_safety.rs` 的 `open_with_instance_wait_handoff_waits_for_release_without_dual_writers`；`lib.rs` 的 `exit_handoff_processes_coordinate_runtime_lock_journal_lock_and_ack_cleanup`（真实双进程）、`continuous_secondary_failure_maps_to_nonzero_exit_status`；`single_instance.rs` 的 `exit_begun_after_confirmation_before_ack_denies_and_secondary_takes_over`、`exit_begun_before_ack_denies_activation_and_secondary_becomes_primary`。
+- **P1-4 几何确认不阻塞 UI 事件循环**：`desktop.rs` 的 `GeometryConfirmation::poll` 与 `ActualReadbackConfirmation::poll` 均为非阻塞状态机（每次至多一次读回，不 sleep/等待条件变量）；`confirm_geometry_on_worker` 在后台 worker 驱动并经 `DesktopState.wait_geometry_event` 等事件；`apply_and_confirm_rect_locked` 只在后台 worker/阻塞线程池调用。`commands/desktop.rs` 的 `reset_window_size`/`reset_window_position` 改为 async + `spawn_blocking`；`spawn_reset_window_size`/`spawn_reset_window_position` 供外观面板、原生菜单与托盘统一复用；启动恢复、重新显示、显示器变化与可见性修复均 spawn worker；部分应用返回失败轴并保留实际生效几何，最终读回失败保留上次确认值。回归：`geometry_confirmation_polls_without_blocking_ui_loop_and_persists_delayed_actual_frame`、`geometry_confirmation_partial_unapplied_and_final_failure_persist_consistent_settings`、`actual_readback_confirmation_polls_without_blocking_and_reports_timeout`。
+- **自动化结果**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets` 通过，Rust **164** 项（contracts 9、core 17、storage-json 39、desktop 99；0 failed/ignored）；前端 `tsc --noEmit`、Vitest **83** 项、Vite 生产构建、`pnpm --filter desktop-sticky-note tauri:build:debug` 通过；Swift 49 项与 self-test 351 项通过。
+- **本地真实窗口验收记录（macOS Apple Silicon / macOS 26.7.2，独立临时目录）**：
+
+| 验证项 | 平台与桌面环境 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| 只读预览全部候选被覆盖：正常打开、字体/主题调整、树不变 | macOS Apple Silicon，真实 Tauri WebView | **通过** | `/tmp/desktodo-27/p1_1_all/before.json` 与 `after.json` 14 项完全一致（含符号链接/树外目标）；`review26_preview` 1.25/深色生效、退出码 0 |
+| 只读预览运行候选全覆盖但安全设置树外：重启恢复 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-27/p1_1_safe_settings/after1.json`/`after2.json` 预览树 9 项均不变；树外 `readonly-preview-settings-1f3e624925d64e3d.json` 写入并在 `review26_preview_restart` 恢复 1.25/深色 |
+| 隐藏主窗口后重复启动激活 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-27/p1_2_duplicate`：次进程退出 0（约 305ms），主窗口恢复可见，运行锁可取得、`.json` 清理、日志哈希不变 |
+| 无退出竞争连续重复启动（3 轮） | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-27/p1_2_duplicate_batch`：3 轮均退出 0、窗口恢复、单实例，日志字节不变 |
+| 退出后立即启动 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-27/p1_2_exit_restart`：A/B 均退出 0 且可见，`instance.lock`/`journal.lock`/运行锁可取得，信息清理、日志不变 |
+| 持续激活失败返回非零 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-27/p1_2_continuous_failure`：约 3.26s 退出码 1，138 次激活尝试被拒 |
+| 重置默认大小/位置（命令与外观面板按钮） | macOS Apple Silicon，同上 | **通过** | `review26_reset`、`review27_ui_reset`：`700×900 @ (1500,300)` → `752×1240 @ (3032,116)`，视图、实际窗口、`settings.json` 一致，无错误反馈 |
+| 设置保存失败横幅/恢复与重启 | macOS Apple Silicon，同上，数据目录 `chmod 555` → `755` | **通过** | `/tmp/desktodo-27/review26_error_banner`：revision 1 错误横幅；revision 2 清除；重启恢复实际 frame、日志 SHA-256 不变 |
+| 受控双进程“运行锁释放、日记锁仍持”、确认后未发回执退出 | 自动化进程测试（macOS Apple Silicon，`cargo test`） | **通过** | `exit_handoff_processes_coordinate_runtime_lock_journal_lock_and_ack_cleanup`、`exit_begun_after_confirmation_before_ack_denies_and_secondary_takes_over` 等 |
+| macOS Intel / Windows / Linux 真机桌面与 Linux 图形会话外观面板/原生菜单/托盘实测 | 各平台待指定真机 | **未执行** | 本机仅 macOS Apple Silicon；CI 只覆盖自动化与构建，以推送后三平台 CI 记录为准 |
 
 ### 6.3 界面验收清单
 

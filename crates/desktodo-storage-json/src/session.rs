@@ -8,6 +8,8 @@ use fs4::{FileExt, TryLockError};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Runtime data modes. The Tauri adapter maps each mode to a distinct
@@ -146,6 +148,23 @@ impl JournalSession {
         clock: Clock,
         read_only: bool,
     ) -> Result<Self, SessionError> {
+        Self::open_with_instance_wait(file_path, zone, clock, read_only, Duration::ZERO)
+    }
+
+    /// Opens a journal, optionally waiting up to `instance_wait` for the
+    /// previous writable session's `instance.lock` to be released during a
+    /// bounded exit handoff. While waiting this process has not acquired the
+    /// journal instance lock, so the single-writer guarantee is preserved.
+    /// Read-only previews never create or wait on lock files.
+    pub fn open_with_instance_wait(
+        file_path: impl Into<PathBuf>,
+        zone: LocalTimeZone,
+        clock: Clock,
+        read_only: bool,
+        instance_wait: Duration,
+    ) -> Result<Self, SessionError> {
+        const INSTANCE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+
         let file_path = file_path.into();
         let data_directory = match file_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
@@ -159,7 +178,23 @@ impl JournalSession {
         } else {
             fs::create_dir_all(&data_directory)?;
             let instance_file = open_lock_file(&data_directory.join("instance.lock"))?;
-            try_lock(&instance_file, SessionError::InstanceAlreadyRunning)?;
+            let deadline = Instant::now() + instance_wait;
+            loop {
+                match FileExt::try_lock(&instance_file) {
+                    Ok(()) => break,
+                    Err(TryLockError::WouldBlock) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(SessionError::InstanceAlreadyRunning);
+                        }
+                        thread::sleep(
+                            INSTANCE_LOCK_RETRY_INTERVAL
+                                .min(deadline.saturating_duration_since(now)),
+                        );
+                    }
+                    Err(TryLockError::Error(error)) => return Err(SessionError::Io(error)),
+                }
+            }
             let operation_file = open_lock_file(&data_directory.join("journal.lock"))?;
             (Some(instance_file), Some(operation_file))
         };

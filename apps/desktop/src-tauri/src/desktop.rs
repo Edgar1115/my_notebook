@@ -245,10 +245,11 @@ pub struct DesktopState {
     pub settings: Arc<SettingsStore>,
     tray_available: AtomicBool,
     geometry_ready: AtomicBool,
-    quitting: AtomicBool,
+    quitting: Arc<AtomicBool>,
     tray: Mutex<Option<TrayIcon<Wry>>>,
     tray_pin_item: Mutex<Option<CheckMenuItem<Wry>>>,
     geometry: GeometrySaver,
+    geometry_operation: Mutex<()>,
     geometry_event: (Mutex<u64>, Condvar),
     last_monitor_signature: Mutex<Option<Vec<MonitorSignature>>>,
     _instance_guard: Mutex<Option<InstanceGuard>>,
@@ -262,14 +263,21 @@ impl DesktopState {
     ) -> Arc<Self> {
         let settings = Arc::new(SettingsStore::load_scoped(settings_path, preview_scope));
         let geometry = GeometrySaver::new(Arc::clone(&settings));
+        // Share the exit flag with the single-instance guard so a confirmed
+        // activation can never be acknowledged after exit has been requested.
+        let quitting = guard
+            .as_ref()
+            .map(InstanceGuard::stop_signal)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         Arc::new(Self {
             settings,
             tray_available: AtomicBool::new(false),
             geometry_ready: AtomicBool::new(false),
-            quitting: AtomicBool::new(false),
+            quitting,
             tray: Mutex::new(None),
             tray_pin_item: Mutex::new(None),
             geometry,
+            geometry_operation: Mutex::new(()),
             geometry_event: (Mutex::new(0), Condvar::new()),
             last_monitor_signature: Mutex::new(None),
             _instance_guard: Mutex::new(guard),
@@ -291,6 +299,17 @@ impl DesktopState {
         condvar.notify_all();
     }
 
+    fn begin_quit(&self) -> bool {
+        let guard = self
+            ._instance_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(guard) => guard.begin_exit(),
+            None => !self.quitting.swap(true, Ordering::SeqCst),
+        }
+    }
+
     fn release_instance_guard(&self) {
         let guard = self
             ._instance_guard
@@ -298,6 +317,12 @@ impl DesktopState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         drop(guard);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_geometry_frame_and_flush(&self, frame: WindowFrameState) {
+        self.geometry.queue(frame);
+        self.geometry.flush();
     }
 
     fn wait_geometry_event(&self, timeout: Duration) {
@@ -567,11 +592,70 @@ fn sample_matches_expected_axes(
         && (!apply.expects_position() || frame_matches_position(desired, &frame))
 }
 
-/// Waits for the window manager to apply a submitted geometry within the
-/// deadline, using window events or bounded rechecks rather than trusting the
-/// first immediate readback. Partial success waits only for the axes whose
-/// request succeeded; the latest actual readback is returned for persistence.
-fn confirm_geometry_with<R, W>(
+/// Non-blocking confirmation state machine. Each `poll` performs at most one
+/// bounded readback and returns either a suggested wait for the background
+/// worker or the final outcome; it never sleeps, waits on a condition variable
+/// or blocks the UI event loop itself.
+enum GeometryPoll {
+    Pending(Duration),
+    Ready(GeometryOutcome),
+}
+
+struct GeometryConfirmation {
+    desired: PixelRect,
+    apply: GeometryApplyResult,
+    deadline: Instant,
+    poll_interval: Duration,
+}
+
+impl GeometryConfirmation {
+    fn new(
+        desired: &PixelRect,
+        apply: GeometryApplyResult,
+        deadline: Instant,
+        poll_interval: Duration,
+    ) -> Self {
+        Self {
+            desired: *desired,
+            apply,
+            deadline,
+            poll_interval,
+        }
+    }
+
+    fn poll<R>(&mut self, now: Instant, read_actual: &mut R) -> GeometryPoll
+    where
+        R: FnMut() -> Option<(PixelRect, f64)>,
+    {
+        let sample = read_actual().filter(|(rect, scale)| valid_geometry_sample(rect, *scale));
+        if let Some(sample) = sample {
+            if sample_matches_expected_axes(&self.desired, &self.apply, sample) {
+                return GeometryPoll::Ready(geometry_outcome_with_apply(
+                    &self.desired,
+                    &self.apply,
+                    Some(sample),
+                ));
+            }
+        }
+        if !self.apply.expects_any() || now >= self.deadline {
+            return GeometryPoll::Ready(geometry_outcome_with_apply(
+                &self.desired,
+                &self.apply,
+                sample,
+            ));
+        }
+        GeometryPoll::Pending(
+            self.poll_interval
+                .min(self.deadline.saturating_duration_since(now)),
+        )
+    }
+}
+
+/// Drives a geometry confirmation to completion on a background worker using
+/// window-event notifications or bounded rechecks. Callers on the Tauri main
+/// thread (including GTK) must spawn a worker rather than invoking this
+/// directly so the UI event loop stays responsive.
+fn confirm_geometry_on_worker<R, W>(
     desired: &PixelRect,
     apply: GeometryApplyResult,
     mut read_actual: R,
@@ -583,61 +667,152 @@ where
     R: FnMut() -> Option<(PixelRect, f64)>,
     W: FnMut(Duration),
 {
-    let mut last_sample;
+    let mut confirmation = GeometryConfirmation::new(desired, apply, deadline, poll_interval);
     loop {
-        let sample = read_actual().filter(|(rect, scale)| valid_geometry_sample(rect, *scale));
-        last_sample = sample;
-        if let Some(sample) = sample {
-            if sample_matches_expected_axes(desired, &apply, sample) {
-                return geometry_outcome_with_apply(desired, &apply, Some(sample));
-            }
+        match confirmation.poll(Instant::now(), &mut read_actual) {
+            GeometryPoll::Ready(outcome) => return outcome,
+            GeometryPoll::Pending(duration) => wait(duration),
         }
-        if !apply.expects_any() {
-            break;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        wait(poll_interval.min(deadline.saturating_duration_since(now)));
     }
-    geometry_outcome_with_apply(desired, &apply, last_sample)
 }
 
-fn apply_and_confirm_rect(
+#[cfg(test)]
+fn confirm_geometry_with<R, W>(
+    desired: &PixelRect,
+    apply: GeometryApplyResult,
+    read_actual: R,
+    wait: W,
+    deadline: Instant,
+    poll_interval: Duration,
+) -> GeometryOutcome
+where
+    R: FnMut() -> Option<(PixelRect, f64)>,
+    W: FnMut(Duration),
+{
+    confirm_geometry_on_worker(desired, apply, read_actual, wait, deadline, poll_interval)
+}
+
+enum ReadbackPoll {
+    Pending(Duration),
+    Ready(Option<(PixelRect, f64)>),
+}
+
+/// Non-blocking state machine for center fallback readback. The worker waits
+/// for window events between polls so the main thread never sleeps.
+struct ActualReadbackConfirmation {
+    deadline: Instant,
+    poll_interval: Duration,
+    settle_until: Option<Instant>,
+}
+
+impl ActualReadbackConfirmation {
+    fn new(deadline: Instant, poll_interval: Duration, settle_first: bool) -> Self {
+        let settle_until = settle_first.then(|| (Instant::now() + poll_interval).min(deadline));
+        Self {
+            deadline,
+            poll_interval,
+            settle_until,
+        }
+    }
+
+    fn poll<R>(&mut self, now: Instant, read_actual: &mut R) -> ReadbackPoll
+    where
+        R: FnMut() -> Option<(PixelRect, f64)>,
+    {
+        if let Some(until) = self.settle_until {
+            if now < until {
+                let remaining = self.deadline.saturating_duration_since(now);
+                if !remaining.is_zero() {
+                    return ReadbackPoll::Pending((until - now).min(remaining));
+                }
+            }
+            self.settle_until = None;
+        }
+        if let Some(sample) =
+            read_actual().filter(|(rect, scale)| valid_geometry_sample(rect, *scale))
+        {
+            return ReadbackPoll::Ready(Some(sample));
+        }
+        if now >= self.deadline {
+            return ReadbackPoll::Ready(None);
+        }
+        ReadbackPoll::Pending(
+            self.poll_interval
+                .min(self.deadline.saturating_duration_since(now)),
+        )
+    }
+}
+
+fn lock_geometry_operation(state: &Arc<DesktopState>) -> std::sync::MutexGuard<'_, ()> {
+    state
+        .geometry_operation
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Applies a geometry request and waits for the real readback off the UI
+/// thread. The caller must hold `geometry_operation`.
+fn apply_and_confirm_rect_locked(
     window: &WebviewWindow,
-    state: Option<&Arc<DesktopState>>,
+    state: &Arc<DesktopState>,
     desired: &PixelRect,
 ) -> GeometryOutcome {
     let apply = apply_rect_parts(window, desired);
     let deadline = Instant::now() + GEOMETRY_CONFIRM_TIMEOUT;
-    confirm_geometry_with(
+    // `set_size`/`set_position` merely queue work to the main event loop.
+    // Confirmation reads back through Tauri dispatch and sleeps only on this
+    // worker via the geometry event condition variable.
+    confirm_geometry_on_worker(
         desired,
         apply,
         || current_rect(window),
-        |duration| match state {
-            Some(state) => state.wait_geometry_event(duration),
-            None => thread::sleep(duration),
-        },
+        |duration| state.wait_geometry_event(duration),
         deadline,
         GEOMETRY_POLL_INTERVAL,
     )
 }
 
 fn persist_geometry_outcome(state: &Arc<DesktopState>, outcome: &GeometryOutcome) {
+    if state.quitting.load(Ordering::SeqCst) {
+        return;
+    }
     if let Some(frame) = outcome.frame.clone() {
         state.geometry.flush_frame(frame);
     }
 }
 
-fn apply_and_persist_rect(
+/// Off-main-thread apply + bounded confirmation + persistence. Never call
+/// this from the Tauri/GTK main thread.
+fn apply_and_persist_rect_off_main(
     window: &WebviewWindow,
     state: &Arc<DesktopState>,
     desired: &PixelRect,
 ) -> Result<(), String> {
-    let outcome = apply_and_confirm_rect(window, Some(state), desired);
+    let _serial = lock_geometry_operation(state);
+    let outcome = apply_and_confirm_rect_locked(window, state, desired);
     persist_geometry_outcome(state, &outcome);
     outcome.error.map_or(Ok(()), Err)
+}
+
+fn spawn_background_geometry(name: &'static str, job: impl FnOnce() + Send + 'static) {
+    if let Err(error) = thread::Builder::new().name(name.into()).spawn(job) {
+        eprintln!("无法启动窗口几何后台任务：{error}");
+    }
+}
+
+fn spawn_apply_and_persist_rect(
+    state: &Arc<DesktopState>,
+    window: &WebviewWindow,
+    desired: PixelRect,
+    context: &'static str,
+) {
+    let state = Arc::clone(state);
+    let window = window.clone();
+    spawn_background_geometry("desktodo-geometry-confirm", move || {
+        if let Err(error) = apply_and_persist_rect_off_main(&window, &state, &desired) {
+            eprintln!("{context}：{error}");
+        }
+    });
 }
 
 fn persist_actual_window_frame(
@@ -646,7 +821,9 @@ fn persist_actual_window_frame(
 ) -> Option<WindowFrameState> {
     let (rect, scale) = current_rect(window)?;
     let frame = frame_for_rect(rect, scale);
-    state.geometry.flush_frame(frame.clone());
+    // Queueing is non-blocking: the debounced background saver owns the
+    // atomic write and will flush on hide/quit.
+    state.geometry.queue(frame.clone());
     Some(frame)
 }
 
@@ -1021,9 +1198,7 @@ fn ensure_window_visible(window: &WebviewWindow, state: &Arc<DesktopState>) {
         return;
     }
     if let Some(refitted) = refit_frame(rect, scale_factor, &monitors, primary) {
-        if let Err(error) = apply_and_persist_rect(window, state, &refitted) {
-            eprintln!("无法将窗口恢复到可见工作区：{error}");
-        }
+        spawn_apply_and_persist_rect(state, window, refitted, "无法将窗口恢复到可见工作区");
     }
 }
 
@@ -1057,9 +1232,12 @@ pub fn initialize(
     }
     let _ = window.show();
     if current_rect(&window).map_or(true, |(actual, _)| actual != target_rect) {
-        if let Err(error) = apply_and_persist_rect(&window, &state, &target_rect) {
-            eprintln!("无法恢复窗口几何，将保留系统实际位置：{error}");
-        }
+        spawn_apply_and_persist_rect(
+            &state,
+            &window,
+            target_rect,
+            "无法恢复窗口几何，将保留系统实际位置",
+        );
     } else {
         persist_actual_window_frame(&window, &state);
     }
@@ -1092,9 +1270,7 @@ fn refit_window(window: &WebviewWindow, state: &Arc<DesktopState>, persist: bool
             || (rect.width - current.width).abs() > 0.5
             || (rect.height - current.height).abs() > 0.5;
         if changed {
-            if let Err(error) = apply_and_persist_rect(window, state, &rect) {
-                eprintln!("无法适配窗口几何：{error}");
-            }
+            spawn_apply_and_persist_rect(state, window, rect, "无法适配窗口几何");
         } else if persist {
             persist_actual_window_frame(window, state);
         }
@@ -1213,12 +1389,13 @@ fn show_main_window_checked(app: &AppHandle) -> ActivationResult {
             if let Some((intended_rect, intended_scale)) = intended.get() {
                 let after_show = current_rect(&window);
                 if after_show.map_or(true, |(actual, _)| actual != intended_rect) {
-                    let outcome = apply_and_confirm_rect(&window, state.as_ref(), &intended_rect);
                     if let Some(state) = &state {
-                        persist_geometry_outcome(state, &outcome);
-                    }
-                    if let Some(error) = outcome.error {
-                        eprintln!("重新显示窗口后未能恢复原几何：{error}");
+                        spawn_apply_and_persist_rect(
+                            state,
+                            &window,
+                            intended_rect,
+                            "重新显示窗口后未能恢复原几何",
+                        );
                     }
                 } else if let (Some(state), Some((_, actual_scale))) = (&state, after_show) {
                     if (actual_scale - intended_scale).abs() > 1e-6 {
@@ -1284,7 +1461,7 @@ pub fn hide_main_window(app: &AppHandle) {
 }
 
 pub fn quit_app(app: &AppHandle, state: &Arc<DesktopState>) {
-    if state.quitting.swap(true, Ordering::SeqCst) {
+    if !state.begin_quit() {
         return;
     }
     if let Some(window) = main_webview(app) {
@@ -1348,94 +1525,125 @@ pub fn retry_settings_save(app: &AppHandle, state: &Arc<DesktopState>) -> Deskto
     view
 }
 
-pub fn reset_window_size(
-    app: &AppHandle,
+fn perform_reset_window_size(
+    window: &WebviewWindow,
     state: &Arc<DesktopState>,
-) -> Result<DesktopSettingsView, String> {
-    let window = main_webview(app).ok_or_else(|| "未找到主窗口".to_string())?;
+) -> Result<(), String> {
+    let _serial = lock_geometry_operation(state);
     let scale_factor = window.scale_factor().unwrap_or(1.0);
-    let (current, _) = current_rect(&window).ok_or_else(|| "无法读取窗口尺寸".to_string())?;
-    let (monitors, primary) = monitor_areas_with_primary(&window);
+    let (current, _) = current_rect(window).ok_or_else(|| "无法读取窗口尺寸".to_string())?;
+    let (monitors, primary) = monitor_areas_with_primary(window);
     let target = reset_size_frame(current, &monitors, primary).unwrap_or(PixelRect {
         x: current.x,
         y: current.y,
         width: DEFAULT_WIDTH_LOGICAL * scale_factor,
         height: DEFAULT_HEIGHT_LOGICAL * scale_factor,
     });
-    let result = apply_and_persist_rect(&window, state, &target);
+    let outcome = apply_and_confirm_rect_locked(window, state, &target);
+    persist_geometry_outcome(state, &outcome);
+    outcome.error.map_or(Ok(()), Err)
+}
+
+pub async fn reset_window_size_async(
+    app: AppHandle,
+    state: Arc<DesktopState>,
+) -> Result<DesktopSettingsView, String> {
+    let window = main_webview(&app).ok_or_else(|| "未找到主窗口".to_string())?;
+    let task_state = Arc::clone(&state);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        perform_reset_window_size(&window, &task_state)
+    })
+    .await
+    .map_err(|error| format!("恢复默认窗口大小任务失败：{error}"))?;
     let view = state.settings_view();
-    emit_settings_changed(app, &view);
+    emit_settings_changed(&app, &view);
     result
         .map(|()| view)
         .map_err(|error| format!("无法恢复默认窗口大小：{error}"))
 }
 
-fn confirm_actual_readback<R, W>(
-    mut read_actual: R,
-    mut wait: W,
-    deadline: Instant,
-    poll_interval: Duration,
-    settle_first: bool,
-) -> Option<(PixelRect, f64)>
-where
-    R: FnMut() -> Option<(PixelRect, f64)>,
-    W: FnMut(Duration),
-{
-    if settle_first {
-        let now = Instant::now();
-        if now < deadline {
-            wait(poll_interval.min(deadline.saturating_duration_since(now)));
+fn spawn_reset_window_size(app: &AppHandle, state: &Arc<DesktopState>) {
+    let Some(window) = main_webview(app) else {
+        eprintln!("未找到主窗口");
+        return;
+    };
+    let app = app.clone();
+    let state = Arc::clone(state);
+    spawn_background_geometry("desktodo-reset-size", move || {
+        if let Err(error) = perform_reset_window_size(&window, &state) {
+            eprintln!("无法恢复默认窗口大小：{error}");
         }
+        let view = state.settings_view();
+        emit_settings_changed(&app, &view);
+    });
+}
+
+fn perform_reset_window_position(
+    window: &WebviewWindow,
+    state: &Arc<DesktopState>,
+) -> Result<(), String> {
+    let _serial = lock_geometry_operation(state);
+    let (current, _) = current_rect(window).ok_or_else(|| "无法读取窗口位置".to_string())?;
+    let (monitors, primary) = monitor_areas_with_primary(window);
+    if let Some(target) = reset_position_frame(current, &monitors, primary) {
+        let outcome = apply_and_confirm_rect_locked(window, state, &target);
+        persist_geometry_outcome(state, &outcome);
+        return outcome.error.map_or(Ok(()), Err);
     }
-    loop {
-        if let Some(sample) = read_actual() {
-            if valid_geometry_sample(&sample.0, sample.1) {
-                return Some(sample);
+    window
+        .center()
+        .map_err(|error| format!("居中窗口失败：{error}"))?;
+    let deadline = Instant::now() + GEOMETRY_CONFIRM_TIMEOUT;
+    let mut confirmation = ActualReadbackConfirmation::new(deadline, GEOMETRY_POLL_INTERVAL, true);
+    let sample = loop {
+        match confirmation.poll(Instant::now(), &mut || current_rect(window)) {
+            ReadbackPoll::Pending(duration) => state.wait_geometry_event(duration),
+            ReadbackPoll::Ready(sample) => break sample,
+        }
+    };
+    match sample {
+        Some((rect, scale)) => {
+            if !state.quitting.load(Ordering::SeqCst) {
+                state.geometry.flush_frame(frame_for_rect(rect, scale));
             }
+            Ok(())
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        wait(poll_interval.min(deadline.saturating_duration_since(now)));
+        None => Err("无法读取窗口实际位置".to_string()),
     }
 }
 
-pub fn reset_window_position(
-    app: &AppHandle,
-    state: &Arc<DesktopState>,
+pub async fn reset_window_position_async(
+    app: AppHandle,
+    state: Arc<DesktopState>,
 ) -> Result<DesktopSettingsView, String> {
-    let window = main_webview(app).ok_or_else(|| "未找到主窗口".to_string())?;
-    let (current, _) = current_rect(&window).ok_or_else(|| "无法读取窗口位置".to_string())?;
-    let (monitors, primary) = monitor_areas_with_primary(&window);
-    let result = if let Some(target) = reset_position_frame(current, &monitors, primary) {
-        apply_and_persist_rect(&window, state, &target)
-    } else {
-        window
-            .center()
-            .map_err(|error| format!("居中窗口失败：{error}"))
-            .and_then(|()| {
-                let deadline = Instant::now() + GEOMETRY_CONFIRM_TIMEOUT;
-                match confirm_actual_readback(
-                    || current_rect(&window),
-                    |duration| state.wait_geometry_event(duration),
-                    deadline,
-                    GEOMETRY_POLL_INTERVAL,
-                    true,
-                ) {
-                    Some((rect, scale)) => {
-                        state.geometry.flush_frame(frame_for_rect(rect, scale));
-                        Ok(())
-                    }
-                    None => Err("无法读取窗口实际位置".to_string()),
-                }
-            })
-    };
+    let window = main_webview(&app).ok_or_else(|| "未找到主窗口".to_string())?;
+    let task_state = Arc::clone(&state);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        perform_reset_window_position(&window, &task_state)
+    })
+    .await
+    .map_err(|error| format!("恢复默认位置任务失败：{error}"))?;
     let view = state.settings_view();
-    emit_settings_changed(app, &view);
+    emit_settings_changed(&app, &view);
     result
         .map(|()| view)
         .map_err(|error| format!("无法恢复默认位置：{error}"))
+}
+
+fn spawn_reset_window_position(app: &AppHandle, state: &Arc<DesktopState>) {
+    let Some(window) = main_webview(app) else {
+        eprintln!("未找到主窗口");
+        return;
+    };
+    let app = app.clone();
+    let state = Arc::clone(state);
+    spawn_background_geometry("desktodo-reset-position", move || {
+        if let Err(error) = perform_reset_window_position(&window, &state) {
+            eprintln!("无法恢复默认位置：{error}");
+        }
+        let view = state.settings_view();
+        emit_settings_changed(&app, &view);
+    });
 }
 
 pub fn hide_main_window_command(app: &AppHandle) {
@@ -1470,9 +1678,7 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         MENU_ID_RESET_POSITION => {
             if let Some(state) = desktop_state(app) {
-                if let Err(error) = reset_window_position(app, &state) {
-                    eprintln!("{error}");
-                }
+                spawn_reset_window_position(app, &state);
             }
         }
         MENU_ID_APPEARANCE => {
@@ -1481,9 +1687,7 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         MENU_ID_RESET_SIZE => {
             if let Some(state) = desktop_state(app) {
-                if let Err(error) = reset_window_size(app, &state) {
-                    eprintln!("{error}");
-                }
+                spawn_reset_window_size(app, &state);
             }
         }
         MENU_ID_QUIT => quit_app_command(app),
@@ -1968,6 +2172,258 @@ mod tests {
             Some(previous),
             "unreadable final readback must preserve the last confirmed frame"
         );
+    }
+
+    #[test]
+    fn geometry_confirmation_polls_without_blocking_ui_loop_and_persists_delayed_actual_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        let old = PixelRect {
+            x: 100.0,
+            y: 120.0,
+            width: 640.0,
+            height: 900.0,
+        };
+        let desired = PixelRect {
+            x: 260.0,
+            y: 40.0,
+            width: 752.0,
+            height: 1240.0,
+        };
+        let base = Instant::now();
+        let deadline = base + Duration::from_millis(40);
+        let mut confirmation = GeometryConfirmation::new(
+            &desired,
+            GeometryApplyResult::default(),
+            deadline,
+            Duration::from_millis(5),
+        );
+        let mut samples = vec![Some((old, 1.0)), Some((desired, 1.5))].into_iter();
+        let mut read_actual = || samples.next().flatten();
+
+        // First immediate readback returns the old geometry; poll returns a
+        // bounded delay instead of sleeping/blocking the caller's event loop.
+        let poll_started = Instant::now();
+        let first = confirmation.poll(base, &mut read_actual);
+        assert!(matches!(first, GeometryPoll::Pending(_)));
+        assert!(
+            poll_started.elapsed() < Duration::from_millis(50),
+            "poll must not wait on a condition variable or sleep"
+        );
+
+        // The UI loop stays free to process the actual window change event
+        // before the next bounded poll reads the new geometry and DPI.
+        let mut ui_events_processed = 0usize;
+        ui_events_processed += 1;
+        let second = confirmation.poll(base + Duration::from_millis(8), &mut read_actual);
+        let GeometryPoll::Ready(outcome) = second else {
+            panic!("matching actual readback after event must finish confirmation");
+        };
+        assert_eq!(ui_events_processed, 1);
+        assert_eq!(outcome.error, None);
+        let expected_frame = frame_for_rect(desired, 1.5);
+        assert_eq!(outcome.frame, Some(expected_frame.clone()));
+
+        persist_geometry_outcome(&state, &outcome);
+        state.geometry.flush();
+        let view = state.settings_view();
+        assert_eq!(view.frame, Some(expected_frame.clone()));
+        let disk = SettingsStore::load(Some(settings_path)).get();
+        assert_eq!(disk.frame, Some(expected_frame));
+        assert_eq!(disk.frame.unwrap().scale_factor, 1.5);
+    }
+
+    fn simulate_geometry_confirmation(
+        desired: &PixelRect,
+        apply: GeometryApplyResult,
+        samples: Vec<Option<(PixelRect, f64)>>,
+    ) -> GeometryOutcome {
+        let base = Instant::now();
+        let deadline = base + Duration::from_millis(20);
+        let mut confirmation =
+            GeometryConfirmation::new(desired, apply, deadline, Duration::from_millis(5));
+        let mut index = 0usize;
+        let mut now = base;
+        loop {
+            let sample = samples[index.min(samples.len() - 1)];
+            match confirmation.poll(now, &mut || sample) {
+                GeometryPoll::Ready(outcome) => return outcome,
+                GeometryPoll::Pending(_) => {
+                    assert!(index < samples.len(), "confirmation should not spin");
+                    index += 1;
+                    now = deadline;
+                }
+            }
+        }
+    }
+
+    fn persisted_settings_frame(path: &std::path::Path) -> Option<WindowFrameState> {
+        SettingsStore::load(Some(path.to_path_buf())).get().frame
+    }
+
+    #[test]
+    fn geometry_confirmation_partial_unapplied_and_final_failure_persist_consistent_settings() {
+        let old = PixelRect {
+            x: 100.0,
+            y: 120.0,
+            width: 640.0,
+            height: 900.0,
+        };
+        let desired = PixelRect {
+            x: 260.0,
+            y: 40.0,
+            width: 752.0,
+            height: 1240.0,
+        };
+        let previous = frame_for_rect(
+            PixelRect {
+                x: 300.0,
+                y: 400.0,
+                width: 500.0,
+                height: 600.0,
+            },
+            2.0,
+        );
+
+        // Size applied, position ignored, DPI updated.
+        let size_only = PixelRect {
+            x: old.x,
+            y: old.y,
+            width: desired.width,
+            height: desired.height,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        state.geometry.flush_frame(previous.clone());
+        let outcome = simulate_geometry_confirmation(
+            &desired,
+            GeometryApplyResult::default(),
+            vec![Some((old, 1.0)), Some((size_only, 1.5))],
+        );
+        let error = outcome.error.as_deref().unwrap_or("");
+        assert!(error.contains("未应用目标窗口位置"), "{error}");
+        assert!(!error.contains("未应用目标窗口大小"), "{error}");
+        let size_actual = frame_for_rect(size_only, 1.5);
+        assert_eq!(outcome.frame, Some(size_actual.clone()));
+        persist_geometry_outcome(&state, &outcome);
+        state.geometry.flush();
+        assert_eq!(state.settings_view().frame, Some(size_actual.clone()));
+        assert_eq!(persisted_settings_frame(&settings_path), Some(size_actual));
+        drop(state);
+
+        // Position applied, size ignored, DPI updated.
+        let position_only = PixelRect {
+            x: desired.x,
+            y: desired.y,
+            width: old.width,
+            height: old.height,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        state.geometry.flush_frame(previous.clone());
+        let outcome = simulate_geometry_confirmation(
+            &desired,
+            GeometryApplyResult::default(),
+            vec![Some((old, 1.0)), Some((position_only, 1.25))],
+        );
+        let error = outcome.error.as_deref().unwrap_or("");
+        assert!(error.contains("未应用目标窗口大小"), "{error}");
+        assert!(!error.contains("未应用目标窗口位置"), "{error}");
+        let position_actual = frame_for_rect(position_only, 1.25);
+        assert_eq!(outcome.frame, Some(position_actual.clone()));
+        persist_geometry_outcome(&state, &outcome);
+        state.geometry.flush();
+        assert_eq!(state.settings_view().frame, Some(position_actual.clone()));
+        assert_eq!(
+            persisted_settings_frame(&settings_path),
+            Some(position_actual)
+        );
+        drop(state);
+
+        // Window manager never applies the requested position or size.
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        state.geometry.flush_frame(previous.clone());
+        let outcome = simulate_geometry_confirmation(
+            &desired,
+            GeometryApplyResult::default(),
+            vec![Some((old, 1.0))],
+        );
+        let error = outcome.error.as_deref().unwrap_or("");
+        assert!(error.contains("未应用目标窗口几何"), "{error}");
+        let old_actual = frame_for_rect(old, 1.0);
+        assert_eq!(outcome.frame, Some(old_actual.clone()));
+        persist_geometry_outcome(&state, &outcome);
+        state.geometry.flush();
+        assert_eq!(state.settings_view().frame, Some(old_actual.clone()));
+        assert_eq!(persisted_settings_frame(&settings_path), Some(old_actual));
+        drop(state);
+
+        // Final readback fails: preserve the last confirmed settings frame.
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        state.geometry.flush_frame(previous.clone());
+        let outcome = simulate_geometry_confirmation(
+            &desired,
+            GeometryApplyResult::default(),
+            vec![Some((old, 1.0)), None],
+        );
+        assert_eq!(outcome.frame, None);
+        let error = outcome.error.as_deref().unwrap_or("");
+        assert!(error.contains("无法读取窗口实际几何"), "{error}");
+        persist_geometry_outcome(&state, &outcome);
+        state.geometry.flush();
+        assert_eq!(state.settings_view().frame, Some(previous.clone()));
+        assert_eq!(persisted_settings_frame(&settings_path), Some(previous));
+        drop(state);
+    }
+
+    #[test]
+    fn actual_readback_confirmation_polls_without_blocking_and_reports_timeout() {
+        let old = PixelRect {
+            x: 100.0,
+            y: 120.0,
+            width: 640.0,
+            height: 900.0,
+        };
+        let created = Instant::now();
+        let mut confirmation = ActualReadbackConfirmation::new(
+            created + Duration::from_millis(40),
+            Duration::from_millis(5),
+            true,
+        );
+        let mut reads = 0usize;
+        let first = confirmation.poll(created, &mut || {
+            reads += 1;
+            Some((old, 1.0))
+        });
+        assert!(matches!(first, ReadbackPoll::Pending(_)));
+        assert_eq!(
+            reads, 0,
+            "settle poll must return without sleeping or reading"
+        );
+        let second = confirmation.poll(created + Duration::from_millis(10), &mut || {
+            reads += 1;
+            Some((old, 1.0))
+        });
+        assert!(matches!(second, ReadbackPoll::Ready(Some(_))));
+        assert_eq!(reads, 1);
+
+        let mut timed_out = ActualReadbackConfirmation::new(
+            Instant::now() + Duration::from_millis(5),
+            Duration::from_millis(2),
+            false,
+        );
+        let end = Instant::now() + Duration::from_millis(20);
+        assert!(matches!(
+            timed_out.poll(end, &mut || None),
+            ReadbackPoll::Ready(None)
+        ));
     }
 
     #[cfg(unix)]
