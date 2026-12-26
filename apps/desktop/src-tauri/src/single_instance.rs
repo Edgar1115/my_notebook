@@ -17,8 +17,8 @@ const MAX_MESSAGE_BYTES: usize = 256;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_millis(800);
 const DEFAULT_CLAIM_TIMING: ClaimTiming = ClaimTiming {
     total: Duration::from_secs(3),
-    attempt: Duration::from_millis(500),
-    socket: Duration::from_millis(400),
+    attempt: Duration::from_millis(1200),
+    socket: Duration::from_millis(1100),
 };
 const ACTIVATION_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const LISTENER_IDLE_SLEEP: Duration = Duration::from_millis(8);

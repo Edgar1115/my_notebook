@@ -17,6 +17,7 @@ use std::time::Duration;
 use tauri::Manager;
 
 const MAIN_THREAD_ACTIVATION_TIMEOUT: Duration = Duration::from_millis(320);
+const ACTIVATION_RECOVERY_RESULT_TIMEOUT: Duration = Duration::from_millis(900);
 const STARTUP_JOURNAL_LOCK_WAIT: Duration = Duration::from_secs(3);
 
 pub struct AppState {
@@ -145,10 +146,35 @@ pub fn run() {
     let app = tauri::Builder::default()
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
+            let app_local_data_dir = app.path().app_local_data_dir().ok();
             let plan = adapters::paths::DataPlan::from_environment(app_data_dir)
                 .map_err(adapters::paths::io_error)?;
             let settings_path = plan.settings_path.clone();
             let preview_scope = plan.preview_scope();
+            // Resolve read-only WebView storage policy before any WebView is
+            // created. The main window is declaratively configured with
+            // `create: false`, so Tauri cannot touch the platform default
+            // app-local-data directory behind this check.
+            let webview_storage = adapters::paths::resolve_webview_storage_plan(
+                plan.read_only,
+                preview_scope.as_deref(),
+                adapters::paths::CURRENT_WEBVIEW_PLATFORM,
+                app_local_data_dir.as_deref(),
+                &secure_fs::user_private_root(),
+                &secure_fs::user_private_temp_root(),
+            )
+            .map_err(adapters::paths::io_error)?;
+            match &webview_storage {
+                adapters::paths::WebViewStoragePlan::Default => {}
+                adapters::paths::WebViewStoragePlan::IncognitoDefault => {
+                    eprintln!("只读预览 WebView 使用非持久化存储");
+                }
+                adapters::paths::WebViewStoragePlan::Explicit { data_directory, .. } => {
+                    eprintln!("只读预览 WebView 存储目录：{}", data_directory.display());
+                }
+            }
+            desktop::create_main_window(app, &webview_storage)
+                .map_err(adapters::paths::io_error)?;
             let activation_handle = app.handle().clone();
             let startup = startup_with(
                 plan,
@@ -156,16 +182,22 @@ pub fn run() {
                 move || {
                     let handle = activation_handle.clone();
                     let callback_handle = handle.clone();
-                    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+                    let (dispatch_tx, dispatch_rx) = std::sync::mpsc::sync_channel(1);
                     handle
                         .run_on_main_thread(move || {
-                            let result = desktop::activate_main_window(&callback_handle);
-                            let _ = result_tx.send(result);
+                            let start = desktop::begin_main_window_activation(&callback_handle);
+                            let _ = dispatch_tx.send(start);
                         })
                         .map_err(|error| format!("无法将窗口激活排入主线程：{error}"))?;
-                    result_rx
+                    let start = dispatch_rx
                         .recv_timeout(MAIN_THREAD_ACTIVATION_TIMEOUT)
-                        .map_err(|_| "主线程未在时限内回传窗口激活结果".to_string())?
+                        .map_err(|_| "主线程未在时限内回传窗口激活结果".to_string())?;
+                    match start {
+                        desktop::ActivationStart::Ready(result) => result,
+                        desktop::ActivationStart::Pending(result_rx) => result_rx
+                            .recv_timeout(ACTIVATION_RECOVERY_RESULT_TIMEOUT)
+                            .map_err(|_| "主窗口恢复确认未在时限内返回结果".to_string())?,
+                    }
                 },
             )
             .map_err(adapters::paths::io_error)?;
@@ -528,12 +560,58 @@ mod tests {
         }
     }
 
+    fn assert_safe_webview_plan(root: &Path, preview: &Path) -> PathBuf {
+        let default_webview = preview
+            .join("home")
+            .join("AppData")
+            .join("Local")
+            .join("com.desktodo.tauri");
+        let webview = adapters::paths::resolve_webview_storage_plan(
+            true,
+            Some(preview),
+            adapters::paths::WebViewPlatform::WindowsLinux,
+            Some(&default_webview),
+            &root.join("private-webview"),
+            &root.join("temp-webview"),
+        )
+        .unwrap();
+        let adapters::paths::WebViewStoragePlan::Explicit {
+            data_directory,
+            incognito,
+        } = webview
+        else {
+            panic!("Windows/Linux read-only preview must select explicit WebView storage");
+        };
+        assert!(incognito);
+        assert!(
+            !adapters::paths::is_same_or_inside(
+                &adapters::paths::path_key(&data_directory),
+                &adapters::paths::path_key(preview)
+            ) && !adapters::paths::is_same_or_inside(
+                &adapters::paths::path_key(preview),
+                &adapters::paths::path_key(&data_directory)
+            ),
+            "WebView storage must stay disjoint from preview"
+        );
+        assert!(
+            !default_webview.exists(),
+            "default WebView directory inside preview must never be created"
+        );
+        assert!(
+            !data_directory.exists(),
+            "resolving WebView storage must not create any directory"
+        );
+        data_directory
+    }
+
     #[test]
     fn startup_preview_skips_disk_runtime_when_scope_covers_all_candidates_and_keeps_tree_untouched(
     ) {
         let root = tempfile::tempdir().unwrap();
         let (preview, outside_target, candidates) = preview_tree(root.path());
         let before = tree_snapshot(&preview);
+        let webview_dir = assert_safe_webview_plan(root.path(), &preview);
+        assert_eq!(tree_snapshot(&preview), before);
 
         let plan = readonly_plan(&preview, None);
         let startup = startup_with(plan, &candidates, ready_activation).unwrap();
@@ -582,6 +660,14 @@ mod tests {
         );
         drop(desktop_state);
         drop(state);
+        // Simulate the Windows/Linux WebView writing its profile/cache below
+        // the selected safe storage directory; the preview tree stays intact.
+        fs::create_dir_all(webview_dir.join("EBWebView").join("Default")).unwrap();
+        fs::write(
+            webview_dir.join("EBWebView").join("Default").join("Cache"),
+            b"webview-data",
+        )
+        .unwrap();
 
         assert_eq!(
             tree_snapshot(&preview),
@@ -606,6 +692,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (preview, _outside_target, candidates) = preview_tree(root.path());
         let before = tree_snapshot(&preview);
+        let webview_dir = assert_safe_webview_plan(root.path(), &preview);
         let safe_settings = root.path().join("outside-settings").join("settings.json");
 
         let plan = readonly_plan(&preview, Some(safe_settings.clone()));
@@ -644,6 +731,9 @@ mod tests {
 
         assert!(safe_settings.is_file());
         assert_eq!(tree_snapshot(&preview), before);
+        fs::create_dir_all(&webview_dir).unwrap();
+        fs::write(webview_dir.join("Local State"), b"{}").unwrap();
+        assert_eq!(tree_snapshot(&preview), before);
 
         // A restart with the same covered runtime candidates still restores
         // the persisted appearance settings from outside the preview tree.
@@ -667,6 +757,34 @@ mod tests {
     fn continuous_secondary_failure_maps_to_nonzero_exit_status() {
         assert_eq!(secondary_exit_status(true), 0);
         assert_eq!(secondary_exit_status(false), 1);
+    }
+
+    #[test]
+    fn readonly_preview_without_safe_webview_storage_fails_before_preview_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let (preview, outside_target, _candidates) = preview_tree(root.path());
+        let before = tree_snapshot(&preview);
+        let default_webview = preview.join("data").join("com.desktodo.tauri");
+        let error = adapters::paths::resolve_webview_storage_plan(
+            true,
+            Some(&preview),
+            adapters::paths::WebViewPlatform::WindowsLinux,
+            Some(&default_webview),
+            &preview.join("private-webview"),
+            &preview.join("temp-webview"),
+        )
+        .unwrap_err();
+        assert!(error.contains("无法安全创建 WebView"), "{error}");
+        assert_eq!(
+            tree_snapshot(&preview),
+            before,
+            "pre-window validation failure must leave the preview tree untouched"
+        );
+        assert!(!default_webview.exists());
+        assert_eq!(
+            fs::read(&outside_target).unwrap(),
+            b"outside target original"
+        );
     }
 
     fn handoff_plan(work: &Path, data: &Path) -> DataPlan {

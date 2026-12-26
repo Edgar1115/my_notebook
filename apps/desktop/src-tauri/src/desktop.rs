@@ -1,9 +1,10 @@
+use crate::adapters::paths::WebViewStoragePlan;
 use crate::settings::{normalize_font_scale, SettingsStore, FONT_SCALE_DEFAULT, FONT_SCALE_STEP};
 use crate::single_instance::{ActivationReport, ActivationResult, InstanceGuard};
 use crate::window_layout::{
-    best_monitor_index, refit_frame, reset_position_frame, reset_size_frame, resolve_initial_frame,
-    MonitorArea, PixelRect, DEFAULT_HEIGHT_LOGICAL, DEFAULT_WIDTH_LOGICAL, MIN_HEIGHT_LOGICAL,
-    MIN_WIDTH_LOGICAL,
+    best_monitor_index, default_frame, refit_frame, reset_position_frame, reset_size_frame,
+    resolve_initial_frame, MonitorArea, PixelRect, DEFAULT_HEIGHT_LOGICAL, DEFAULT_WIDTH_LOGICAL,
+    MIN_HEIGHT_LOGICAL, MIN_WIDTH_LOGICAL,
 };
 use desktodo_contracts::{
     DesktopSettingsView, SetAlwaysOnTopRequest, UpdateAppearanceRequest, WindowFrameState,
@@ -12,7 +13,7 @@ use desktodo_contracts::{
     DESKTOP_COMMAND_SWITCH_JOURNAL, EVENT_DESKTOP_COMMAND, EVENT_DESKTOP_SETTINGS_CHANGED,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,7 +22,8 @@ use tauri::menu::{
 };
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, Wry,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
+    WebviewWindowBuilder, Wry,
 };
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -46,6 +48,7 @@ const MENU_ID_FONT_RESET: &str = "desktop-font-reset";
 const GEOMETRY_DEBOUNCE: Duration = Duration::from_millis(250);
 const GEOMETRY_CONFIRM_TIMEOUT: Duration = Duration::from_millis(450);
 const GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const ACTIVATION_RECOVERY_TIMEOUT: Duration = Duration::from_millis(600);
 const TRAY_TOOLTIP: &str = "Desk Todo";
 const TRAY_TOOLTIP_PINNED: &str = "Desk Todo · 已置顶";
 
@@ -250,6 +253,8 @@ pub struct DesktopState {
     tray_pin_item: Mutex<Option<CheckMenuItem<Wry>>>,
     geometry: GeometrySaver,
     geometry_operation: Mutex<()>,
+    geometry_generation: AtomicU64,
+    activation_recovery_active: AtomicBool,
     geometry_event: (Mutex<u64>, Condvar),
     last_monitor_signature: Mutex<Option<Vec<MonitorSignature>>>,
     _instance_guard: Mutex<Option<InstanceGuard>>,
@@ -278,6 +283,8 @@ impl DesktopState {
             tray_pin_item: Mutex::new(None),
             geometry,
             geometry_operation: Mutex::new(()),
+            geometry_generation: AtomicU64::new(0),
+            activation_recovery_active: AtomicBool::new(false),
             geometry_event: (Mutex::new(0), Condvar::new()),
             last_monitor_signature: Mutex::new(None),
             _instance_guard: Mutex::new(guard),
@@ -329,6 +336,14 @@ impl DesktopState {
         let (lock, condvar) = &self.geometry_event;
         let generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = condvar.wait_timeout(generation, timeout);
+    }
+
+    fn next_geometry_generation(&self) -> u64 {
+        self.geometry_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn is_current_geometry_generation(&self, generation: u64) -> bool {
+        self.geometry_generation.load(Ordering::SeqCst) == generation
     }
 }
 
@@ -651,10 +666,12 @@ impl GeometryConfirmation {
     }
 }
 
-/// Drives a geometry confirmation to completion on a background worker using
-/// window-event notifications or bounded rechecks. Callers on the Tauri main
-/// thread (including GTK) must spawn a worker rather than invoking this
-/// directly so the UI event loop stays responsive.
+/// Drives a geometry confirmation to completion using window-event
+/// notifications or bounded rechecks. Production code inlines the same loop
+/// in `apply_and_confirm_rect_cancellable` so it can also abort when a newer
+/// geometry generation supersedes the request; this wrapper keeps the test
+/// API used by the confirmation tests.
+#[cfg(test)]
 fn confirm_geometry_on_worker<R, W>(
     desired: &PixelRect,
     apply: GeometryApplyResult,
@@ -751,25 +768,31 @@ fn lock_geometry_operation(state: &Arc<DesktopState>) -> std::sync::MutexGuard<'
 }
 
 /// Applies a geometry request and waits for the real readback off the UI
-/// thread. The caller must hold `geometry_operation`.
-fn apply_and_confirm_rect_locked(
+/// thread. The caller must hold `geometry_operation`. A superseded generation
+/// aborts during the wait so an old target cannot outlive a newer restore.
+fn apply_and_confirm_rect_cancellable(
     window: &WebviewWindow,
     state: &Arc<DesktopState>,
     desired: &PixelRect,
-) -> GeometryOutcome {
+    generation: Option<u64>,
+) -> Option<GeometryOutcome> {
     let apply = apply_rect_parts(window, desired);
     let deadline = Instant::now() + GEOMETRY_CONFIRM_TIMEOUT;
-    // `set_size`/`set_position` merely queue work to the main event loop.
-    // Confirmation reads back through Tauri dispatch and sleeps only on this
-    // worker via the geometry event condition variable.
-    confirm_geometry_on_worker(
-        desired,
-        apply,
-        || current_rect(window),
-        |duration| state.wait_geometry_event(duration),
-        deadline,
-        GEOMETRY_POLL_INTERVAL,
-    )
+    let mut confirmation =
+        GeometryConfirmation::new(desired, apply, deadline, GEOMETRY_POLL_INTERVAL);
+    loop {
+        if let Some(generation) = generation {
+            if !state.is_current_geometry_generation(generation)
+                || state.quitting.load(Ordering::SeqCst)
+            {
+                return None;
+            }
+        }
+        match confirmation.poll(Instant::now(), &mut || current_rect(window)) {
+            GeometryPoll::Ready(outcome) => return Some(outcome),
+            GeometryPoll::Pending(duration) => state.wait_geometry_event(duration),
+        }
+    }
 }
 
 fn persist_geometry_outcome(state: &Arc<DesktopState>, outcome: &GeometryOutcome) {
@@ -787,10 +810,20 @@ fn apply_and_persist_rect_off_main(
     window: &WebviewWindow,
     state: &Arc<DesktopState>,
     desired: &PixelRect,
+    generation: u64,
 ) -> Result<(), String> {
     let _serial = lock_geometry_operation(state);
-    let outcome = apply_and_confirm_rect_locked(window, state, desired);
-    persist_geometry_outcome(state, &outcome);
+    if !state.is_current_geometry_generation(generation) || state.quitting.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let Some(outcome) =
+        apply_and_confirm_rect_cancellable(window, state, desired, Some(generation))
+    else {
+        return Ok(());
+    };
+    if state.is_current_geometry_generation(generation) {
+        persist_geometry_outcome(state, &outcome);
+    }
     outcome.error.map_or(Ok(()), Err)
 }
 
@@ -806,11 +839,14 @@ fn spawn_apply_and_persist_rect(
     desired: PixelRect,
     context: &'static str,
 ) {
+    let generation = state.next_geometry_generation();
     let state = Arc::clone(state);
     let window = window.clone();
     spawn_background_geometry("desktodo-geometry-confirm", move || {
-        if let Err(error) = apply_and_persist_rect_off_main(&window, &state, &desired) {
-            eprintln!("{context}：{error}");
+        if let Err(error) = apply_and_persist_rect_off_main(&window, &state, &desired, generation) {
+            if state.is_current_geometry_generation(generation) {
+                eprintln!("{context}：{error}");
+            }
         }
     });
 }
@@ -1185,6 +1221,7 @@ fn start_display_watch(app: AppHandle, state: Arc<DesktopState>) {
 
 fn ensure_window_visible(window: &WebviewWindow, state: &Arc<DesktopState>) {
     if state.quitting.load(Ordering::SeqCst)
+        || state.activation_recovery_active.load(Ordering::SeqCst)
         || !state.geometry_ready.load(Ordering::SeqCst)
         || window.is_minimized().unwrap_or(false)
     {
@@ -1200,6 +1237,44 @@ fn ensure_window_visible(window: &WebviewWindow, state: &Arc<DesktopState>) {
     if let Some(refitted) = refit_frame(rect, scale_factor, &monitors, primary) {
         spawn_apply_and_persist_rect(state, window, refitted, "无法将窗口恢复到可见工作区");
     }
+}
+
+/// Creates the main WebView from the declarative window config after the data
+/// mode and preview scope have been resolved. `tauri.conf.json` marks the main
+/// window `create: false` so Tauri cannot create its default app-local-data
+/// WebView directory before read-only preview policy runs.
+pub(crate) fn create_main_window(
+    app: &tauri::App,
+    storage: &WebViewStoragePlan,
+) -> Result<WebviewWindow, String> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == MAIN_WINDOW_LABEL)
+        .cloned()
+        .ok_or_else(|| "未找到主窗口配置".to_string())?;
+    let mut builder = WebviewWindowBuilder::from_config(app.handle(), &config)
+        .map_err(|error| format!("无法准备主窗口：{error}"))?;
+    match storage {
+        WebViewStoragePlan::Default => {}
+        WebViewStoragePlan::IncognitoDefault => {
+            builder = builder.incognito(true);
+        }
+        WebViewStoragePlan::Explicit {
+            data_directory,
+            incognito,
+        } => {
+            builder = builder.data_directory(data_directory.clone());
+            if *incognito {
+                builder = builder.incognito(true);
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|error| format!("创建主窗口失败：{error}"))
 }
 
 /// Restores geometry and persisted pin state, installs the application menu
@@ -1327,12 +1402,229 @@ where
     Ok(())
 }
 
-/// Shows and focuses the main window (from Dock reopen, tray, menu, or a
-/// duplicate launch). If the window ended up outside every monitor's work
-/// area it is first refitted onto the primary monitor. Returns `Ok` only
-/// when the existing window is confirmed visible and not minimized; focus is
-/// reported separately because some platforms block focus stealing.
-fn show_main_window_checked(app: &AppHandle) -> ActivationResult {
+/// Activation may finish immediately (on-screen/fast path) or continue on a
+/// background worker while it waits for real geometry readback. Keeping the
+/// wait off the main thread keeps the UI event loop running on every platform
+/// (including GTK/Linux) while the secondary instance remains unanswered.
+pub enum ActivationStart {
+    Ready(ActivationResult),
+    Pending(mpsc::Receiver<ActivationResult>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ActivationWait {
+    Pending(Duration),
+    Ready(std::result::Result<WindowFrameState, String>),
+}
+
+/// Pure reachability poll used by the background activation worker and unit
+/// tests. Success requires a valid actual readback that overlaps a current
+/// monitor work area and a visible, non-minimized window; focus is tracked
+/// separately by the caller. It never sleeps or waits on a condition variable.
+#[allow(clippy::too_many_arguments)]
+fn activation_reachability_poll(
+    now: Instant,
+    deadline: Instant,
+    poll_interval: Duration,
+    geometry: Option<(PixelRect, f64)>,
+    monitors: &[MonitorArea],
+    visible: bool,
+    minimized: bool,
+    quitting: bool,
+    apply_error: Option<&str>,
+) -> ActivationWait {
+    if quitting {
+        return ActivationWait::Ready(Err("主实例正在退出".to_string()));
+    }
+    let reachable_frame = geometry.and_then(|(rect, scale)| {
+        if !valid_geometry_sample(&rect, scale) {
+            return None;
+        }
+        best_monitor_index(rect, monitors).map(|_| frame_for_rect(rect, scale))
+    });
+    if visible && !minimized {
+        if let Some(frame) = reachable_frame {
+            return ActivationWait::Ready(Ok(frame));
+        }
+    }
+    if now >= deadline {
+        let mut detail = if !visible {
+            "窗口不可见".to_string()
+        } else if minimized {
+            "窗口已最小化".to_string()
+        } else if monitors.is_empty() {
+            "无法读取当前有效显示器工作区".to_string()
+        } else if let Some((rect, scale)) = geometry {
+            format!(
+                "当前窗口 {}×{} @ {},{}（DPI {}）不在任何有效显示器的可用工作区内",
+                rect.width as i64, rect.height as i64, rect.x as i64, rect.y as i64, scale
+            )
+        } else {
+            "无法读取窗口实际几何".to_string()
+        };
+        if let Some(error) = apply_error.filter(|error| !error.is_empty()) {
+            detail.push_str(&format!("；{error}"));
+        }
+        return ActivationWait::Ready(Err(format!(
+            "主窗口未在时限内恢复到有效显示器工作区（{detail}）"
+        )));
+    }
+    ActivationWait::Pending(poll_interval.min(deadline.saturating_duration_since(now)))
+}
+
+/// Computes the single recovery target used for one re-show: an off-screen
+/// window is centered in the primary work area (or clamped into the monitor
+/// hosting it when a monitor is available); an unreadable frame falls back to
+/// the default frame on the primary monitor.
+fn activation_recovery_target(
+    current: Option<(PixelRect, f64)>,
+    monitors: &[MonitorArea],
+    primary: Option<usize>,
+) -> Option<PixelRect> {
+    if monitors.is_empty() {
+        return None;
+    }
+    match current {
+        Some((rect, scale)) => refit_frame(rect, scale, monitors, primary),
+        None => {
+            let index = primary.filter(|index| *index < monitors.len()).unwrap_or(0);
+            let monitor = monitors[index];
+            Some(default_frame(monitor.work_area, monitor.scale_factor))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PostShowActivation {
+    /// The window is already at the reachable pre-show frame; nothing to do.
+    Keep,
+    /// The platform moved an on-screen window while ordering it back in.
+    /// Restore the single reachable pre-show target asynchronously.
+    RestoreIntended(PixelRect),
+    /// Accept and persist the actual readback (e.g. a stale off-screen
+    /// pre-show frame was moved by the OS into a valid work area or the DPI
+    /// changed on the same frame).
+    PersistActual(WindowFrameState),
+    /// The window is not yet reachable; run the bounded recovery worker
+    /// toward this single target.
+    Recover(PixelRect),
+    Fail(String),
+}
+
+/// Decides what to do after a show, using only actual readbacks and a
+/// pre-show frame that was verified reachable against current monitors. A
+/// stale off-screen pre-show frame is never selected as a restore target.
+fn decide_post_show_activation(
+    after_show: Option<(PixelRect, f64)>,
+    intended: Option<(PixelRect, f64)>,
+    monitors: &[MonitorArea],
+    primary: Option<usize>,
+) -> PostShowActivation {
+    let intended_sample = intended.filter(|(rect, scale)| {
+        valid_geometry_sample(rect, *scale) && best_monitor_index(*rect, monitors).is_some()
+    });
+    let intended_rect = intended_sample.map(|(rect, _)| rect);
+    let reachable_now = after_show.and_then(|(rect, scale)| {
+        (valid_geometry_sample(&rect, scale) && best_monitor_index(rect, monitors).is_some())
+            .then_some((rect, scale))
+    });
+    if let Some((rect, scale)) = reachable_now {
+        if let Some(intended_rect) = intended_rect {
+            let moved = (rect.x - intended_rect.x).abs() > 0.5
+                || (rect.y - intended_rect.y).abs() > 0.5
+                || (rect.width - intended_rect.width).abs() > 0.5
+                || (rect.height - intended_rect.height).abs() > 0.5;
+            if moved {
+                return PostShowActivation::RestoreIntended(intended_rect);
+            }
+            let scale_changed = intended_sample
+                .is_some_and(|(_, intended_scale)| (scale - intended_scale).abs() > 1e-6);
+            if scale_changed {
+                return PostShowActivation::PersistActual(frame_for_rect(rect, scale));
+            }
+            return PostShowActivation::Keep;
+        }
+        return PostShowActivation::PersistActual(frame_for_rect(rect, scale));
+    }
+    match intended_rect.or_else(|| activation_recovery_target(after_show, monitors, primary)) {
+        Some(target) => PostShowActivation::Recover(target),
+        None => PostShowActivation::Fail("无法确定有效的显示器工作区".to_string()),
+    }
+}
+
+struct ActivationRecoveryFlag {
+    state: Arc<DesktopState>,
+}
+
+impl Drop for ActivationRecoveryFlag {
+    fn drop(&mut self) {
+        self.state
+            .activation_recovery_active
+            .store(false, Ordering::SeqCst);
+    }
+}
+
+/// Drives apply + bounded reachability confirmation on a background worker.
+/// The target is applied once under the geometry lock; only the actual
+/// readback frame is persisted after it becomes reachable and the generation
+/// is still current.
+fn confirm_activation_recovery(
+    window: &WebviewWindow,
+    state: &Arc<DesktopState>,
+    target: PixelRect,
+    generation: u64,
+    focused: bool,
+) -> ActivationResult {
+    let _flag = ActivationRecoveryFlag {
+        state: Arc::clone(state),
+    };
+    let apply_error = {
+        let _serial = lock_geometry_operation(state);
+        if state.quitting.load(Ordering::SeqCst) {
+            return Err("主实例正在退出".to_string());
+        }
+        if state.is_current_geometry_generation(generation) {
+            apply_rect_parts(window, &target).combined_error()
+        } else {
+            // A newer geometry operation superseded this recovery before it
+            // could apply; do not send an old target after it. We still wait
+            // to observe whether the window becomes reachable.
+            None
+        }
+    };
+    let deadline = Instant::now() + ACTIVATION_RECOVERY_TIMEOUT;
+    loop {
+        let now = Instant::now();
+        let visible = window.is_visible().unwrap_or(false);
+        let minimized = window.is_minimized().unwrap_or(false);
+        let geometry = current_rect(window);
+        let (monitors, _primary) = monitor_areas_with_primary(window);
+        match activation_reachability_poll(
+            now,
+            deadline,
+            GEOMETRY_POLL_INTERVAL,
+            geometry,
+            &monitors,
+            visible,
+            minimized,
+            state.quitting.load(Ordering::SeqCst),
+            apply_error.as_deref(),
+        ) {
+            ActivationWait::Pending(duration) => state.wait_geometry_event(duration),
+            ActivationWait::Ready(Ok(frame)) => {
+                if state.is_current_geometry_generation(generation)
+                    && !state.quitting.load(Ordering::SeqCst)
+                {
+                    state.geometry.flush_frame(frame);
+                }
+                return Ok(ActivationReport { focused });
+            }
+            ActivationWait::Ready(Err(error)) => return Err(error),
+        }
+    }
+}
+
+fn begin_main_window_activation_ready(app: &AppHandle) -> Result<ActivationStart, String> {
     let state = desktop_state(app);
     if let Some(state) = &state {
         if state.quitting.load(Ordering::SeqCst) {
@@ -1345,6 +1637,7 @@ fn show_main_window_checked(app: &AppHandle) -> ActivationResult {
         app.show()
             .map_err(|error| format!("显示应用失败：{error}"))?;
     }
+    let focused = std::cell::Cell::new(false);
     let intended: std::cell::Cell<Option<(PixelRect, f64)>> = std::cell::Cell::new(None);
     show_and_confirm_reachable(
         || {
@@ -1358,13 +1651,10 @@ fn show_main_window_checked(app: &AppHandle) -> ActivationResult {
                 .map_err(|error| format!("取消最小化失败：{error}"))
         },
         || {
-            if let Some(state) = &state {
-                ensure_window_visible(&window, state);
-            }
-            // AppKit can reposition a window that was ordered out when it is
-            // ordered back in (notably when the app is re-activated). Remember
-            // the intended frame and re-apply it if the compositor moved the
-            // window on show.
+            // Capture the pre-show frame once. On-screen windows may be
+            // repositioned by AppKit when ordered back in; only this
+            // reachable target may be re-applied. A stale off-screen frame is
+            // never re-submitted.
             intended.set(current_rect(&window));
         },
         || {
@@ -1386,23 +1676,14 @@ fn show_main_window_checked(app: &AppHandle) -> ActivationResult {
                 let view = state.settings_view();
                 emit_settings_changed(app, &view);
             }
-            if let Some((intended_rect, intended_scale)) = intended.get() {
-                let after_show = current_rect(&window);
-                if after_show.map_or(true, |(actual, _)| actual != intended_rect) {
-                    if let Some(state) = &state {
-                        spawn_apply_and_persist_rect(
-                            state,
-                            &window,
-                            intended_rect,
-                            "重新显示窗口后未能恢复原几何",
-                        );
-                    }
-                } else if let (Some(state), Some((_, actual_scale))) = (&state, after_show) {
-                    if (actual_scale - intended_scale).abs() > 1e-6 {
-                        persist_actual_window_frame(&window, state);
-                    }
+            let focused_now = match window.set_focus() {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("主窗口已调用恢复，但未能获取焦点：{error}");
+                    false
                 }
-            }
+            };
+            focused.set(focused_now);
         },
         || {
             window
@@ -1415,23 +1696,98 @@ fn show_main_window_checked(app: &AppHandle) -> ActivationResult {
                 .map_err(|error| format!("无法确认主窗口最小化状态：{error}"))
         },
     )?;
-    let focused = match window.set_focus() {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("主窗口已恢复可见，但未能获取焦点：{error}");
-            false
+    let focused = focused.get();
+    let after_show = current_rect(&window);
+    let (monitors, primary) = monitor_areas_with_primary(&window);
+    let target = match decide_post_show_activation(after_show, intended.get(), &monitors, primary) {
+        PostShowActivation::Keep => {
+            return Ok(ActivationStart::Ready(Ok(ActivationReport { focused })));
         }
+        PostShowActivation::RestoreIntended(target) => {
+            // On-screen fast path: the pre-show frame was reachable. The
+            // compositor moved it during show, so restore that single
+            // reachable target asynchronously; the window is already in a
+            // valid work area while that bounded confirmation runs.
+            if let Some(state) = &state {
+                spawn_apply_and_persist_rect(
+                    state,
+                    &window,
+                    target,
+                    "重新显示窗口后未能恢复原几何",
+                );
+            }
+            return Ok(ActivationStart::Ready(Ok(ActivationReport { focused })));
+        }
+        PostShowActivation::PersistActual(frame) => {
+            // The pre-show frame was stale/off-screen but the platform moved
+            // the window into a valid work area on show (or the DPI changed).
+            // Accept and persist the actual readback instead of old
+            // coordinates.
+            if let Some(state) = &state {
+                if !state.quitting.load(Ordering::SeqCst) {
+                    state.geometry.queue(frame);
+                }
+            }
+            return Ok(ActivationStart::Ready(Ok(ActivationReport { focused })));
+        }
+        PostShowActivation::Recover(target) => target,
+        PostShowActivation::Fail(error) => return Err(error),
     };
-    Ok(ActivationReport { focused })
+    let Some(state) = state else {
+        return Err("桌面状态尚未就绪，无法确认窗口恢复".to_string());
+    };
+    let generation = state.next_geometry_generation();
+    state
+        .activation_recovery_active
+        .store(true, Ordering::SeqCst);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let worker_window = window.clone();
+    let worker_state = Arc::clone(&state);
+    let spawn_result = thread::Builder::new()
+        .name("desktodo-activation-recovery".into())
+        .spawn(move || {
+            let result = confirm_activation_recovery(
+                &worker_window,
+                &worker_state,
+                target,
+                generation,
+                focused,
+            );
+            let _ = result_tx.send(result);
+        });
+    if let Err(error) = spawn_result {
+        state
+            .activation_recovery_active
+            .store(false, Ordering::SeqCst);
+        return Err(format!("无法启动窗口恢复确认任务：{error}"));
+    }
+    Ok(ActivationStart::Pending(result_rx))
 }
 
-pub fn activate_main_window(app: &AppHandle) -> ActivationResult {
-    show_main_window_checked(app)
+/// Called on the Tauri main thread. Performs only the quick show/unminimize
+/// and on-screen check; off-screen recovery is awaited by a background worker
+/// so the UI event loop stays responsive and no pre-correction off-screen
+/// coordinates are re-submitted.
+pub fn begin_main_window_activation(app: &AppHandle) -> ActivationStart {
+    match begin_main_window_activation_ready(app) {
+        Ok(start) => start,
+        Err(error) => ActivationStart::Ready(Err(error)),
+    }
 }
 
 pub fn show_main_window(app: &AppHandle) {
-    if let Err(error) = show_main_window_checked(app) {
-        eprintln!("无法显示主窗口：{error}");
+    match begin_main_window_activation(app) {
+        ActivationStart::Ready(Ok(_)) => {}
+        ActivationStart::Ready(Err(error)) => eprintln!("无法显示主窗口：{error}"),
+        ActivationStart::Pending(result_rx) => {
+            let _ = thread::Builder::new()
+                .name("desktodo-show-result".into())
+                .spawn(move || match result_rx.recv() {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => eprintln!("无法显示主窗口：{error}"),
+                    Err(_) => eprintln!("无法显示主窗口：窗口恢复结果通道已关闭"),
+                });
+        }
     }
 }
 
@@ -1529,7 +1885,11 @@ fn perform_reset_window_size(
     window: &WebviewWindow,
     state: &Arc<DesktopState>,
 ) -> Result<(), String> {
+    let generation = state.next_geometry_generation();
     let _serial = lock_geometry_operation(state);
+    if !state.is_current_geometry_generation(generation) {
+        return Err("窗口几何操作已被更新的请求取代".to_string());
+    }
     let scale_factor = window.scale_factor().unwrap_or(1.0);
     let (current, _) = current_rect(window).ok_or_else(|| "无法读取窗口尺寸".to_string())?;
     let (monitors, primary) = monitor_areas_with_primary(window);
@@ -1539,8 +1899,14 @@ fn perform_reset_window_size(
         width: DEFAULT_WIDTH_LOGICAL * scale_factor,
         height: DEFAULT_HEIGHT_LOGICAL * scale_factor,
     });
-    let outcome = apply_and_confirm_rect_locked(window, state, &target);
-    persist_geometry_outcome(state, &outcome);
+    let Some(outcome) =
+        apply_and_confirm_rect_cancellable(window, state, &target, Some(generation))
+    else {
+        return Err("窗口几何操作已被更新的请求取代".to_string());
+    };
+    if state.is_current_geometry_generation(generation) {
+        persist_geometry_outcome(state, &outcome);
+    }
     outcome.error.map_or(Ok(()), Err)
 }
 
@@ -1582,12 +1948,22 @@ fn perform_reset_window_position(
     window: &WebviewWindow,
     state: &Arc<DesktopState>,
 ) -> Result<(), String> {
+    let generation = state.next_geometry_generation();
     let _serial = lock_geometry_operation(state);
+    if !state.is_current_geometry_generation(generation) {
+        return Err("窗口几何操作已被更新的请求取代".to_string());
+    }
     let (current, _) = current_rect(window).ok_or_else(|| "无法读取窗口位置".to_string())?;
     let (monitors, primary) = monitor_areas_with_primary(window);
     if let Some(target) = reset_position_frame(current, &monitors, primary) {
-        let outcome = apply_and_confirm_rect_locked(window, state, &target);
-        persist_geometry_outcome(state, &outcome);
+        let Some(outcome) =
+            apply_and_confirm_rect_cancellable(window, state, &target, Some(generation))
+        else {
+            return Err("窗口几何操作已被更新的请求取代".to_string());
+        };
+        if state.is_current_geometry_generation(generation) {
+            persist_geometry_outcome(state, &outcome);
+        }
         return outcome.error.map_or(Ok(()), Err);
     }
     window
@@ -1596,6 +1972,9 @@ fn perform_reset_window_position(
     let deadline = Instant::now() + GEOMETRY_CONFIRM_TIMEOUT;
     let mut confirmation = ActualReadbackConfirmation::new(deadline, GEOMETRY_POLL_INTERVAL, true);
     let sample = loop {
+        if !state.is_current_geometry_generation(generation) {
+            return Err("窗口几何操作已被更新的请求取代".to_string());
+        }
         match confirmation.poll(Instant::now(), &mut || current_rect(window)) {
             ReadbackPoll::Pending(duration) => state.wait_geometry_event(duration),
             ReadbackPoll::Ready(sample) => break sample,
@@ -1603,7 +1982,9 @@ fn perform_reset_window_position(
     };
     match sample {
         Some((rect, scale)) => {
-            if !state.quitting.load(Ordering::SeqCst) {
+            if state.is_current_geometry_generation(generation)
+                && !state.quitting.load(Ordering::SeqCst)
+            {
                 state.geometry.flush_frame(frame_for_rect(rect, scale));
             }
             Ok(())
@@ -2658,5 +3039,317 @@ mod tests {
             still_minimized.contains("尚未恢复可见"),
             "{still_minimized}"
         );
+    }
+
+    #[test]
+    fn activation_recovery_waits_for_delayed_actual_work_area_frame() {
+        let created = Instant::now();
+        let deadline = created + Duration::from_millis(600);
+        let monitors = vec![MonitorArea::new(0.0, 0.0, 1440.0, 900.0, 2.0)];
+        let stale_offscreen = PixelRect {
+            x: 4200.0,
+            y: 260.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let reachable = PixelRect {
+            x: 320.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+
+        // `show()` returned at the stale off-screen coordinates; no success
+        // may be reported yet and the poll must not block the caller.
+        let started = Instant::now();
+        let first = activation_reachability_poll(
+            created + Duration::from_millis(1),
+            deadline,
+            Duration::from_millis(20),
+            Some((stale_offscreen, 2.0)),
+            &monitors,
+            true,
+            false,
+            false,
+            None,
+        );
+        assert!(
+            matches!(first, ActivationWait::Pending(duration) if duration <= Duration::from_millis(20))
+        );
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(
+            activation_recovery_target(Some((stale_offscreen, 2.0)), &monitors, Some(0))
+                .is_some_and(|target| best_monitor_index(target, &monitors).is_some()),
+            "single recovery target must land inside a valid work area"
+        );
+
+        // The next poll still observes the old coordinates while UI events
+        // are being processed; it remains pending.
+        let second = activation_reachability_poll(
+            created + Duration::from_millis(20),
+            deadline,
+            Duration::from_millis(20),
+            Some((stale_offscreen, 2.0)),
+            &monitors,
+            true,
+            false,
+            false,
+            None,
+        );
+        assert!(matches!(second, ActivationWait::Pending(_)));
+
+        // Only after the actual readback moves into the work area does the
+        // worker return success with the actual frame and DPI.
+        let ready = activation_reachability_poll(
+            created + Duration::from_millis(60),
+            deadline,
+            Duration::from_millis(20),
+            Some((reachable, 2.0)),
+            &monitors,
+            true,
+            false,
+            false,
+            None,
+        );
+        match ready {
+            ActivationWait::Ready(Ok(frame)) => {
+                assert_eq!(frame, frame_for_rect(reachable, 2.0));
+            }
+            other => panic!("expected confirmed reachable frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn activation_recovery_fails_in_deadline_when_window_stays_offscreen() {
+        let now = Instant::now();
+        let deadline = now;
+        let monitors = vec![MonitorArea::new(0.0, 0.0, 1440.0, 900.0, 2.0)];
+        let offscreen = PixelRect {
+            x: 5000.0,
+            y: 5000.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let result = activation_reachability_poll(
+            now,
+            deadline,
+            Duration::from_millis(20),
+            Some((offscreen, 2.0)),
+            &monitors,
+            true,
+            false,
+            false,
+            Some("调整窗口位置失败：unsupported"),
+        );
+        match result {
+            ActivationWait::Ready(Err(error)) => {
+                assert!(
+                    error.contains("未在时限内恢复到有效显示器工作区"),
+                    "{error}"
+                );
+                assert!(error.contains("当前窗口"), "{error}");
+                assert!(error.contains("调整窗口位置失败"), "{error}");
+            }
+            other => panic!("offscreen window must not succeed: {other:?}"),
+        }
+
+        // Hidden or minimized windows also stay failures at the deadline.
+        for (visible, minimized, expected) in
+            [(false, false, "窗口不可见"), (true, true, "窗口已最小化")]
+        {
+            let result = activation_reachability_poll(
+                now,
+                deadline,
+                Duration::from_millis(20),
+                Some((offscreen, 2.0)),
+                &monitors,
+                visible,
+                minimized,
+                false,
+                None,
+            );
+            match result {
+                ActivationWait::Ready(Err(error)) => {
+                    assert!(error.contains(expected), "{error}");
+                }
+                other => panic!("unreachable window must fail: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn activation_recovery_persists_actual_os_moved_frame_and_dpi_not_stale_target() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(600);
+        let monitors = vec![
+            MonitorArea::new(0.0, 0.0, 1440.0, 900.0, 2.0),
+            MonitorArea::new(1440.0, 0.0, 1920.0, 1080.0, 1.5),
+        ];
+        let stale = PixelRect {
+            x: 6000.0,
+            y: 200.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let computed_target =
+            activation_recovery_target(Some((stale, 2.0)), &monitors, Some(0)).unwrap();
+        // The OS/display manager moves the window to a different valid
+        // monitor and DPI during the race; the actual readback wins.
+        let actual_moved = PixelRect {
+            x: 1500.0,
+            y: 80.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let result = activation_reachability_poll(
+            now,
+            deadline,
+            Duration::from_millis(20),
+            Some((actual_moved, 1.5)),
+            &monitors,
+            true,
+            false,
+            false,
+            None,
+        );
+        match result {
+            ActivationWait::Ready(Ok(frame)) => {
+                assert_eq!(frame, frame_for_rect(actual_moved, 1.5));
+                assert_eq!(frame.scale_factor, 1.5);
+                assert_ne!((frame.x, frame.y), (computed_target.x, computed_target.y));
+            }
+            other => panic!("expected actual readback frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn activation_post_show_restores_onscreen_geometry_and_accepts_actual_os_moves() {
+        let monitors = vec![
+            MonitorArea::new(0.0, 0.0, 1440.0, 900.0, 2.0),
+            MonitorArea::new(1440.0, 0.0, 1920.0, 1080.0, 1.5),
+        ];
+        let intended = PixelRect {
+            x: 500.0,
+            y: 120.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        // AppKit repositions an on-screen window while ordering it back in:
+        // the reachable pre-show frame remains the single restore target.
+        let recentered = PixelRect {
+            x: 370.0,
+            y: 0.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        assert_eq!(
+            decide_post_show_activation(
+                Some((recentered, 2.0)),
+                Some((intended, 2.0)),
+                &monitors,
+                Some(0),
+            ),
+            PostShowActivation::RestoreIntended(intended)
+        );
+        // Same reachable frame with a changed DPI persists the actual readback.
+        assert_eq!(
+            decide_post_show_activation(
+                Some((intended, 1.5)),
+                Some((intended, 2.0)),
+                &monitors,
+                Some(0),
+            ),
+            PostShowActivation::PersistActual(frame_for_rect(intended, 1.5))
+        );
+        // Same frame and DPI: no geometry write is queued at all.
+        assert_eq!(
+            decide_post_show_activation(
+                Some((intended, 2.0)),
+                Some((intended, 2.0)),
+                &monitors,
+                Some(0),
+            ),
+            PostShowActivation::Keep
+        );
+        // A stale off-screen pre-show frame is never re-submitted; if the OS
+        // moved the window to a valid monitor on show, the actual readback
+        // wins instead.
+        let stale = PixelRect {
+            x: 6000.0,
+            y: 200.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let os_moved = PixelRect {
+            x: 1500.0,
+            y: 80.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        assert_eq!(
+            decide_post_show_activation(
+                Some((os_moved, 1.5)),
+                Some((stale, 2.0)),
+                &monitors,
+                Some(0),
+            ),
+            PostShowActivation::PersistActual(frame_for_rect(os_moved, 1.5))
+        );
+        // Still off-screen after show: recover toward a target on a current
+        // work area, not toward the stale pre-show coordinates.
+        let recovery =
+            decide_post_show_activation(Some((stale, 2.0)), Some((stale, 2.0)), &monitors, Some(0));
+        let expected_target =
+            activation_recovery_target(Some((stale, 2.0)), &monitors, Some(0)).unwrap();
+        assert_eq!(recovery, PostShowActivation::Recover(expected_target));
+        assert_ne!((expected_target.x, expected_target.y), (stale.x, stale.y));
+        assert_eq!(
+            decide_post_show_activation(None, None, &[], None),
+            PostShowActivation::Fail("无法确定有效的显示器工作区".to_string())
+        );
+    }
+
+    #[test]
+    fn activation_recovery_aborts_during_exit_and_generation_cancels_stale_tasks() {
+        let now = Instant::now();
+        let monitors = vec![MonitorArea::new(0.0, 0.0, 1440.0, 900.0, 2.0)];
+        let reachable = PixelRect {
+            x: 200.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let abort = activation_reachability_poll(
+            now,
+            now + Duration::from_millis(600),
+            Duration::from_millis(20),
+            Some((reachable, 2.0)),
+            &monitors,
+            true,
+            false,
+            true,
+            None,
+        );
+        assert!(
+            matches!(abort, ActivationWait::Ready(Err(ref error)) if error.contains("正在退出")),
+            "{abort:?}"
+        );
+
+        let state = DesktopState::new(None, None, None);
+        let old_generation = state.next_geometry_generation();
+        assert!(state.is_current_geometry_generation(old_generation));
+        let new_generation = state.next_geometry_generation();
+        assert!(!state.is_current_geometry_generation(old_generation));
+        assert!(state.is_current_geometry_generation(new_generation));
+        state
+            .activation_recovery_active
+            .store(true, Ordering::SeqCst);
+        {
+            let _flag = ActivationRecoveryFlag {
+                state: Arc::clone(&state),
+            };
+            assert!(state.activation_recovery_active.load(Ordering::SeqCst));
+        }
+        assert!(!state.activation_recovery_active.load(Ordering::SeqCst));
     }
 }

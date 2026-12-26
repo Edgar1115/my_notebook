@@ -149,6 +149,7 @@
 - **阶段 2.6 验收修复**：最小窗口 200% 字体下压缩月历内边距/列间距消除日期裁切；`.rapid-input-bar` 换行与 `.rapid-picker`/`.rapid-select` 窄宽换行使未来日志输入不再被压到 11px；`.app-shell` 改为 `overflow-x: hidden; overflow-y: auto` 并将 `.notice` 高度上限设为 `min(8.5rem, 30vh)`，避免极端高度下设置错误横幅与重试按钮被裁出视口；托盘置顶失败时回写勾选并广播设置；新增长中文草稿/行内编辑 IME 回归测试（Vitest 78 项）。
 - **阶段 2.6 审查收尾**：修复只读预览全目录零写入（根/别名/实际临时目录与最终项校验、运行时目录安全候选）、重复启动成功以窗口可见且未最小化为准（有界激活回调与重试、退出门与清理）、首次并发启动 `AlreadyExists` 目录复核后进入锁竞争、窗口重置有界等待实际几何并保留最后确认 frame；补齐后台几何保存错误/恢复事件、字体/外观独立待定令牌、单实例完整帧/激活截止时间；布局验收补跑设置错误状态全 6 档字体，4 尺寸 × 6 字体 × 13 状态共 312 条 0 问题；Rust 153 项、Vitest 83 项（详见 6.2.3）。
 - **阶段 2.6 第二轮收尾**：只读预览在没有安全运行目录时返回 `Claim::SkippedPreview` 并继续打开（设置路径独立选择，安全时树外持久化、全覆盖时仅内存）；`JournalSession::open_with_instance_wait` 有界等待日记锁，`InstanceGuard::begin_exit`/`response_gate` 将退出状态与 `ok` 回执串行化，退出先到时次实例接手、持续失败退出码 1；几何确认改为非阻塞 `GeometryConfirmation`/`ActualReadbackConfirmation` 状态机，由后台 worker 驱动，重置命令、菜单/托盘与启动/显示恢复不在 GTK 主线程阻塞等待。详见 6.2.4 与 README「阶段 2.6 第二轮收尾（三项 P1）」。
+- **阶段 2.6 第三轮收尾（`90232b4` 基线，两项 P1）**：主窗口声明 `create: false`，`.setup` 在创建 WebView 前解析数据模式、预览范围与 WebView 存储策略；只读预览在 Windows/Linux 选择经过双向包含/别名检查的安全显式目录并启用 incognito，所有候选被覆盖时在窗口/写入前失败；macOS 使用 nonPersistent incognito。激活改为主线程快速阶段 + 离屏后台有界恢复确认：屏内窗口保留快速路径（含预显示可达 frame 的异步恢复），过期离屏坐标不再重投，只有可见、未最小化且实际读回几何进入当前显示器可用工作区才回执成功，几何代次取消过期任务并只保存实际读回/DPI。详见 6.2.5 与 README「阶段 2.6 第三轮收尾（两项 P1）」。
 
 ## 2. 数据兼容方案
 
@@ -442,6 +443,31 @@ swift test
 | 受控双进程“运行锁释放、日记锁仍持”、确认后未发回执退出 | 自动化进程测试（macOS Apple Silicon，`cargo test`） | **通过** | `exit_handoff_processes_coordinate_runtime_lock_journal_lock_and_ack_cleanup`、`exit_begun_after_confirmation_before_ack_denies_and_secondary_takes_over` 等 |
 | macOS Intel / Windows / Linux 真机桌面与 Linux 图形会话外观面板/原生菜单/托盘实测 | 各平台待指定真机 | **未执行** | 本机仅 macOS Apple Silicon；CI 只覆盖自动化与构建，以推送后三平台 CI 记录为准 |
 
+### 6.2.5 阶段 2.6 第三轮收尾（两项 P1，本地 macOS Apple Silicon 已实际执行；CI 以推送后记录为准）
+
+- **范围与基线**：以 `codex/cross-platform-ui` 的 `90232b4` 为基线，仅处理 P1-1（Windows/Linux 只读预览覆盖 WebView 自身写入）与 P1-2（离屏窗口实际恢复后次实例才收到成功回执）；保持 JSON v1、Swift 实现、真实 Swift 用户数据、`main`、阶段 3/打包/发布不变，不引入新依赖。验证均使用 `fixtures/`、`/tmp/desktodo-25-smoke` harness（不纳入仓库）与独立临时目录 `/tmp/desktodo-29-final/*`。
+- **P1-1 建窗前解析 WebView 存储**：`apps/desktop/src-tauri/tauri.conf.json` 主窗口声明新增 `"create": false`，`lib.rs` `.setup` 在 `create_main_window` 前先解析 `DataPlan`、`preview_scope`、`app_local_data_dir` 并调用 `resolve_webview_storage_plan`；可写模式返回 `WebViewStoragePlan::Default`，既有生产/Demo/Test 启动与数据目录不变。`adapters/paths.rs` 对只读预览在 Windows/Linux 检查平台默认目录、`secure_fs::user_private_root()/webview-readonly/preview-<fnv1a64(path_key(preview))>`、`secure_fs::user_private_temp_root()/webview-readonly/preview-<hash>`：`webview_candidate_is_safe` 以 `path_key`（跟随符号链接/目录别名）拒绝候选位于预览内或预览位于候选内（覆盖 WebView 自身子目录与缓存），最终项为符号链接时必须指向已有目录、普通项需为目录或不存在；首个安全候选返回 `Explicit { data_directory, incognito: true }`，缺失默认目录不会被创建。全部候选不安全时返回明确错误并在建窗、运行注册、设置写入前失败。macOS 返回 `IncognitoDefault` 并设置 `incognito(true)`（`WKWebsiteDataStore.nonPersistentDataStore`）；`desktop::create_main_window` 从配置读取主窗口并应用 `data_directory`/`incognito` 后构建。WebView、设置、单实例运行目录分别判定：运行候选全覆盖时 `SkippedPreview` 继续打开，设置按安全候选树外持久化或内存生效。回归：`readonly_webview_storage_selects_safe_directory_when_default_is_inside_preview`、`readonly_webview_storage_rejects_existing_and_aliased_paths_inside_preview`、`readonly_webview_storage_fails_before_creating_when_every_candidate_is_covered`、`readonly_webview_storage_uses_verified_platform_policy_and_writable_keeps_default`、`startup_preview_without_safe_webview_storage_fails_before_preview_writes`，以及既有 `startup_preview_*` 测试。
+- **P1-2 离屏恢复实际几何确认**：`desktop.rs` 将激活拆为 `ActivationStart::{Ready, Pending}`；`show_and_confirm_reachable` 显示前捕获 `intended`，显示后 `decide_post_show_activation` 区分：预显示 frame 可达且实际 frame 相同/DPI 不变（`Keep`）、平台重排后需异步恢复单一可达目标（`RestoreIntended`）、过期离屏预显示 frame 被 OS 自动移入工作区或 DPI 变化时保存实际读回（`PersistActual`）、仍不可达时进入后台恢复（`Recover`）。`confirm_activation_recovery` 在独立线程持 `geometry_operation` 仅应用一次目标，`activation_reachability_poll` 在 `ACTIVATION_RECOVERY_TIMEOUT=600ms` 内轮询 `is_visible`/`is_minimized`/实际 `current_rect`/`monitor_areas_with_primary`，只有可见、未最小化、几何有效且 `best_monitor_index` 落入当前显示器可用工作区才 `flush_frame` 实际读回与 DPI 并返回成功；否则截止时返回包含可见/最小化/工作区/当前坐标与 DPI/应用错误细节的错误，`focused` 独立记录。`DesktopState` 新增 `geometry_generation: AtomicU64` 与 `activation_recovery_active`：每次几何操作/恢复递增代次，`apply_and_confirm_rect_cancellable` 在等待期间及时取消旧目标，`apply_and_persist_rect_off_main`/`perform_reset_window_*`/`confirm_activation_recovery` 只在代次仍当前且未退出时持久化，`activation_recovery_active` 期间 `ensure_window_visible` 不因 `Focused(true)` 再提交竞争修正；退出即中止恢复。`lib.rs` 通过主线程队列等待快速阶段（320ms）与恢复结果（900ms）；`single_instance.rs` `DEFAULT_CLAIM_TIMING` 调整为 total 3s / attempt 1.2s / socket 1.1s，保留已通过复审的退出状态、回执门控、运行锁与日记锁交接。回归：`activation_post_show_restores_onscreen_geometry_and_accepts_actual_os_moves`、`activation_recovery_waits_for_delayed_actual_work_area_frame`、`activation_recovery_fails_in_deadline_when_window_stays_offscreen`、`activation_recovery_persists_actual_os_moved_frame_and_dpi_not_stale_target`、`activation_recovery_aborts_during_exit_and_generation_cancels_stale_tasks`，既有 `activation_requires_confirmed_visible_window_for_hidden_minimized_and_failures`、`exit_during_inflight_activation_hands_off_lock_and_cleans_markers`、`concurrent_launches_elect_exactly_one_primary_and_activate_it` 等保留并通过。
+- **自动化结果**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets` 通过，Rust **174** 项（`desktodo-contracts` 9、`desktodo-core` 17、`desktodo-storage-json` 39、`desktodo-desktop` 109；0 failed/ignored）；前端 `tsc --noEmit`、Vitest **83** 项、Vite 生产构建通过；Swift 原实现未改动，`swift test` **49** 项、`.build/debug/DeskTodo --self-test` **351** 项通过。
+
+| 验证项 | 平台与桌面环境 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| 预览树含初始不存在的默认 WebView 目录且全部运行/设置候选被覆盖：正常入口打开、调整外观、关闭、重启 | macOS Apple Silicon，真实 Tauri WebView | **通过** | `/tmp/desktodo-29-final/p1_1_absent_default`：默认目录 `home/Library/Application Support/com.desktodo.tauri` 始终不存在；树 6 项快照 before/after/restart 完全一致（权限/哈希/链接目标）；`review26_preview` 1.25/深色生效，restart 回默认值，日志「只读预览 WebView 使用非持久化存储」 |
+| 默认 WebView 目录已存在（空目录） | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-29-final/p1_1_existing_default`：树 7 项启动/重启均不变，默认目录仍为空 |
+| 目录别名落入预览范围 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-29-final/p1_1_alias_default`：`alias-home -> real-preview/home`，树 7 项启动/重启均不变，默认目录未创建，别名目标未变，树外目标不变 |
+| 运行候选全覆盖但设置树外安全路径：重启恢复 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-29-final/p1_1_safe_settings`：写入 `readonly-preview-settings-15d76ea17df477c2.json`，重启恢复 1.25/深色/frame `(3032,116,752,1240,@2)`，树 6 项两次不变 |
+| 隐藏后重复启动（屏内快速路径） | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-29-final/p1_2_duplicate` / `p1_2_duplicate_warm`：次进程退出 0（冷 1343ms / 热 268ms），实际 `outer=(3032,116)`、`inner=752×1240`、`revision=1`，日志空 |
+| 隐藏→重复启动连续 3 轮 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-29-final/p1_2_duplicate_batch`：550/412/307ms 退出 0，3 轮位置均保持 `(3032,116)`，gate ok，最终单实例 |
+| 退出后立即启动 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-29-final/p1_2_exit_restart`：A/B 均退出 0 且可见，`instance.lock`/`journal.lock` 可取得，实例 `.json` 清理，仅剩运行 `.lock`，日志空 |
+| 受控持续拒绝激活退出非零 | macOS Apple Silicon，真实子进程 + 受控拒绝监听 | **通过** | `/tmp/desktodo-29-final/p1_2_continuous_failure`：3321ms 退出码 1，140 次合法激活帧被拒，stderr 明确失败 |
+| 可写模式生产/Demo/Test 启动回归 | macOS Apple Silicon，同上 | **通过** | `/tmp/desktodo-29-final/writable_production`、`writable_demo`、`p1_2_exit_restart`：WebView 可见加载、数据与锁位于 `Application Support/com.desktodo.tauri`、`-demo` 与测试目录，运行锁正常 |
+| 真实鼠标最小化后重复启动、托盘、物理快捷键、跨 DPI 拖动、物理热插拔/副屏断开 | macOS Apple Silicon 桌面会话 | **未执行** | 本机无辅助功能/屏幕事件授权；`core:default` 不授予 `core:window:allow-minimize`，无法脚本触发真实最小化；最小化路径由 Rust 隐藏/最小化测试覆盖，人工步骤见 README |
+| Windows 普通账户 WebView2 默认目录落入临时预览树全过程零写入、ACL/路径别名/文件替换；离屏/副屏断开/最小化重复启动与退出交接 | Windows 10/11 桌面会话 | **未执行** | 无 Windows 真机；解析/别名/覆盖/提前失败由 Rust 跨平台逻辑单测覆盖，ACI/路径别名/文件替换为正式分发门槛；三平台 CI 只作自动化/构建证据 |
+| Linux WebKitGTK 默认目录落入临时预览树零写入；外观面板与原生菜单重置、无托盘任务栏恢复、最小化/离屏后重复启动、退出交接 | Linux 图形桌面会话（X11/Wayland，含无托盘） | **未执行** | 无 Linux 桌面会话；三平台 CI 只作自动化/构建证据；步骤见 README |
+| macOS Intel 真机副屏断开、跨 DPI、Dock/托盘/物理快捷键与最小化恢复 | macOS Intel 桌面会话 | **未执行** | 本机仅 Apple Silicon；CI `macos-15-intel` 仅自动化/构建证据 |
+
+- **未解决问题/限制**：本机辅助功能与屏幕事件权限未授权，真实鼠标/托盘/物理快捷键/物理热插拔与最小化后重复启动无法自动执行，已按上表标为未执行并给出人工步骤；Windows/Linux/macOS Intel 真机项未执行，不以 CI 或单元测试替代；当前仍停在阶段 2.6 等待复审，阶段 3、打包、发布与合并 `main` 待用户另行批准。
+
 ### 6.3 界面验收清单
 
 - 保留日记、月日志、未来日志、合集、索引；页面内标签切换不弹多余窗口。
@@ -496,7 +522,7 @@ pnpm --filter desktop-sticky-note tauri:build:debug
 - `macos-15-intel`（Intel 运行器；Apple Silicon 运行器暂不可用，相关结果待验收、不标记通过）：Swift build/test/self-test + Rust workspace 测试 + React 测试/构建 + Tauri debug 构建。
 - `windows-latest`：Rust workspace 测试 + React 测试/构建 + Tauri debug 构建（真实桌面托盘/快捷键/多显示器/DPI 交互待人工验收）。
 - `ubuntu-latest`：安装 WebKitGTK 4.1 等依赖后运行 Rust workspace 测试 + React 测试/构建 + Tauri debug 构建（真实桌面托盘/快捷键/多显示器/DPI 交互与无托盘降级待人工验收）。
-- 本地开发会话仅能直接运行 macOS 命令；远程运行器结果以 GitHub Actions 实际记录为准，本地不将未执行的平台标记为通过。阶段 2.5/2.6 的真实窗口冒烟仅在本地 macOS 执行，未作为三平台桌面交互验收；平台专属 UI 冒烟、托盘/快捷键/多显示器/DPI 自动交互保留后续真实桌面人工验收（步骤见 README 与 6.2.3）。阶段 2.6 审查收尾后的本地自动化结果：Rust 153 项、Vitest 83 项、Swift 49/self-test 351；三平台 CI 以推送后 GitHub Actions 记录为准。
+- 本地开发会话仅能直接运行 macOS 命令；远程运行器结果以 GitHub Actions 实际记录为准，本地不将未执行的平台标记为通过。阶段 2.5/2.6 的真实窗口冒烟仅在本地 macOS 执行，未作为三平台桌面交互验收；平台专属 UI 冒烟、托盘/快捷键/多显示器/DPI 自动交互保留后续真实桌面人工验收（步骤见 README 与 6.2.3）。阶段 2.6 第三轮收尾后的本地自动化结果：Rust 174 项、Vitest 83 项、Swift 49/self-test 351；三平台 CI 以推送后 GitHub Actions 记录为准。
 
 ## 7. 潜在风险
 

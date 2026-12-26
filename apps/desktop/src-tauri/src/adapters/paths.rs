@@ -149,6 +149,120 @@ pub(crate) fn directory_path_is_outside_preview(path: &Path, preview_root: &Path
     !is_same_or_inside(&path_key(path), &path_key(preview_root))
 }
 
+/// Linux/Windows WebView default user-data roots, chosen before the main
+/// WebView is created. Writable modes keep the platform default unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WebViewPlatform {
+    WindowsLinux,
+    MacOs,
+}
+
+pub(crate) const CURRENT_WEBVIEW_PLATFORM: WebViewPlatform =
+    if cfg!(any(target_os = "windows", target_os = "linux")) {
+        WebViewPlatform::WindowsLinux
+    } else {
+        WebViewPlatform::MacOs
+    };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum WebViewStoragePlan {
+    /// Leave the platform default in place (all writable modes).
+    Default,
+    /// macOS WKWebView non-persistent data store: no on-disk WebView profile
+    /// or cache is created for a read-only preview.
+    IncognitoDefault,
+    /// Windows/Linux read-only previews explicitly place the WebView profile
+    /// outside the preview tree and run in private/incognito mode.
+    Explicit {
+        data_directory: PathBuf,
+        incognito: bool,
+    },
+}
+
+fn preview_scope_hash(preview_root: &Path) -> String {
+    let hash = fnv1a64(path_key(preview_root).as_bytes());
+    format!("{hash:016x}")
+}
+
+/// A WebView data directory must be disjoint from the preview tree in both
+/// directions: the WebView creates nested profile/cache files below its
+/// chosen root, so a candidate that contains the preview is just as unsafe
+/// as one contained by the preview. The final path is resolved through all
+/// existing symlinks and aliases before this check.
+fn webview_candidate_is_safe(candidate: &Path, preview_root: &Path) -> bool {
+    let candidate_key = path_key(candidate);
+    let preview_key = path_key(preview_root);
+    if is_same_or_inside(&candidate_key, &preview_key)
+        || is_same_or_inside(&preview_key, &candidate_key)
+    {
+        return false;
+    }
+    match fs::symlink_metadata(candidate) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::metadata(candidate).is_ok_and(|target| target.is_dir())
+        }
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Resolves the WebView storage plan before any window/WebView is created.
+/// Pure inspection: it never creates directories or marker files.
+pub(crate) fn resolve_webview_storage_plan(
+    read_only: bool,
+    preview_scope: Option<&Path>,
+    platform: WebViewPlatform,
+    default_app_local_data_dir: Option<&Path>,
+    private_root: &Path,
+    temp_root: &Path,
+) -> Result<WebViewStoragePlan, String> {
+    if !read_only {
+        return Ok(WebViewStoragePlan::Default);
+    }
+    let Some(preview) = preview_scope else {
+        return Ok(WebViewStoragePlan::Default);
+    };
+    match platform {
+        WebViewPlatform::MacOs => Ok(WebViewStoragePlan::IncognitoDefault),
+        WebViewPlatform::WindowsLinux => {
+            let hash = preview_scope_hash(preview);
+            let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
+            if let Some(default_dir) = default_app_local_data_dir {
+                candidates.push(("平台默认目录", default_dir.to_path_buf()));
+            }
+            candidates.push((
+                "用户私有目录",
+                private_root
+                    .join("webview-readonly")
+                    .join(format!("preview-{hash}")),
+            ));
+            candidates.push((
+                "临时目录",
+                temp_root
+                    .join("webview-readonly")
+                    .join(format!("preview-{hash}")),
+            ));
+            for (_, candidate) in &candidates {
+                if webview_candidate_is_safe(candidate, preview) {
+                    return Ok(WebViewStoragePlan::Explicit {
+                        data_directory: candidate.clone(),
+                        incognito: true,
+                    });
+                }
+            }
+            let attempted = candidates
+                .iter()
+                .map(|(label, candidate)| format!("{label} {}", candidate.display()))
+                .collect::<Vec<_>>()
+                .join("；");
+            Err(format!(
+                "只读预览无法安全创建 WebView：所有候选 WebView 数据目录都位于预览范围内或不可用（{attempted}）"
+            ))
+        }
+    }
+}
+
 /// Settings writes must judge the directory that actually holds the temporary
 /// file and the final directory entry being replaced. A symlinked settings
 /// path is never overwritten (neither the link nor its target may change),
@@ -919,6 +1033,210 @@ mod tests {
             ));
         }
 
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn readonly_webview_storage_selects_safe_directory_when_default_is_inside_preview() {
+        let root = temp_root("webview-default-inside");
+        let preview = root.join("preview");
+        fs::create_dir_all(&preview).unwrap();
+        fs::write(preview.join("marker.txt"), b"preview-marker").unwrap();
+        // The default WebView data directory is inside preview and missing.
+        let default_dir = preview.join("data").join("com.desktodo.tauri");
+        let private_root = root.join("private");
+        let temp_root = root.join("temp");
+        let before = fs::read_dir(&preview).unwrap().count();
+
+        let plan = resolve_webview_storage_plan(
+            true,
+            Some(&preview),
+            WebViewPlatform::WindowsLinux,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+        )
+        .unwrap();
+        let WebViewStoragePlan::Explicit {
+            data_directory,
+            incognito,
+        } = plan
+        else {
+            panic!("Windows/Linux read-only preview requires an explicit safe data directory");
+        };
+        assert!(incognito);
+        assert!(
+            !is_same_or_inside(&path_key(&data_directory), &path_key(&preview))
+                && !is_same_or_inside(&path_key(&preview), &path_key(&data_directory)),
+            "selected WebView directory must be disjoint from preview"
+        );
+        assert!(
+            !default_dir.exists(),
+            "resolving the plan must not create the default WebView directory"
+        );
+        assert!(
+            !data_directory.exists(),
+            "resolving the plan must not create any WebView directory"
+        );
+        assert_eq!(fs::read_dir(&preview).unwrap().count(), before);
+        assert_eq!(
+            fs::read(preview.join("marker.txt")).unwrap(),
+            b"preview-marker"
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn readonly_webview_storage_rejects_existing_and_aliased_paths_inside_preview() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        let root = temp_root("webview-alias");
+        let preview = root.join("preview");
+        fs::create_dir_all(preview.join("data/default-webview")).unwrap();
+        fs::write(
+            preview.join("data/default-webview/Local State"),
+            b"existing",
+        )
+        .unwrap();
+        let default_dir = preview.join("data/default-webview");
+        let private_root = root.join("private");
+        let temp_root = root.join("temp");
+
+        // Existing default directory inside preview is rejected.
+        let plan = resolve_webview_storage_plan(
+            true,
+            Some(&preview),
+            WebViewPlatform::WindowsLinux,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+        )
+        .unwrap();
+        let WebViewStoragePlan::Explicit { data_directory, .. } = plan else {
+            panic!("expected safe explicit WebView storage");
+        };
+        assert!(!is_same_or_inside(
+            &path_key(&data_directory),
+            &path_key(&preview)
+        ));
+
+        // A path outside preview whose final symlink resolves into preview
+        // must be rejected as well (and a preview alias must behave the same).
+        let linked_default = root.join("linked-default");
+        #[cfg(unix)]
+        {
+            symlink(&default_dir, &linked_default).unwrap();
+            let linked = resolve_webview_storage_plan(
+                true,
+                Some(&preview),
+                WebViewPlatform::WindowsLinux,
+                Some(&linked_default),
+                &private_root,
+                &temp_root,
+            )
+            .unwrap();
+            let WebViewStoragePlan::Explicit {
+                data_directory: linked_dir,
+                ..
+            } = linked
+            else {
+                panic!("expected safe explicit WebView storage");
+            };
+            assert_ne!(linked_dir, linked_default);
+            assert!(!is_same_or_inside(
+                &path_key(&linked_dir),
+                &path_key(&preview)
+            ));
+
+            let preview_alias = root.join("preview-alias");
+            symlink(&preview, &preview_alias).unwrap();
+            let aliased = resolve_webview_storage_plan(
+                true,
+                Some(&preview_alias),
+                WebViewPlatform::WindowsLinux,
+                Some(&default_dir),
+                &private_root,
+                &temp_root,
+            )
+            .unwrap();
+            assert_eq!(
+                aliased,
+                resolve_webview_storage_plan(
+                    true,
+                    Some(&preview),
+                    WebViewPlatform::WindowsLinux,
+                    Some(&default_dir),
+                    &private_root,
+                    &temp_root,
+                )
+                .unwrap(),
+                "preview aliases must select the same isolated WebView storage"
+            );
+        }
+        assert_eq!(
+            fs::read(preview.join("data/default-webview/Local State")).unwrap(),
+            b"existing"
+        );
+        assert!(
+            !linked_default.exists() || fs::symlink_metadata(&linked_default).is_ok(),
+            "planning must not replace the alias or write through it"
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn readonly_webview_storage_fails_before_creating_when_every_candidate_is_covered() {
+        let root = temp_root("webview-all-covered");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("marker.txt"), b"keep").unwrap();
+        let before = fs::read_dir(&root).unwrap().count();
+        let default_dir = root.join("data/default-webview");
+        let private_root = root.join("private");
+        let temp_root = root.join("temp");
+        let error = resolve_webview_storage_plan(
+            true,
+            Some(&root),
+            WebViewPlatform::WindowsLinux,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+        )
+        .unwrap_err();
+        assert!(error.contains("无法安全创建 WebView"), "{error}");
+        assert!(!default_dir.exists());
+        assert!(!private_root.exists());
+        assert!(!temp_root.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+        assert_eq!(fs::read(root.join("marker.txt")).unwrap(), b"keep");
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn readonly_webview_storage_uses_verified_platform_policy_and_writable_keeps_default() {
+        let root = temp_root("webview-policies");
+        fs::create_dir_all(&root).unwrap();
+        let writable = resolve_webview_storage_plan(
+            false,
+            None,
+            WebViewPlatform::WindowsLinux,
+            Some(&root),
+            &root,
+            &root,
+        )
+        .unwrap();
+        assert_eq!(writable, WebViewStoragePlan::Default);
+        let mac_preview = root.join("preview");
+        fs::create_dir_all(&mac_preview).unwrap();
+        let mac = resolve_webview_storage_plan(
+            true,
+            Some(&mac_preview),
+            WebViewPlatform::MacOs,
+            Some(&mac_preview),
+            &mac_preview,
+            &mac_preview,
+        )
+        .unwrap();
+        assert_eq!(mac, WebViewStoragePlan::IncognitoDefault);
         fs::remove_dir_all(root).ok();
     }
 }
