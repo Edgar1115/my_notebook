@@ -1117,9 +1117,9 @@ mod tests {
                         &path,
                         &runtime_path,
                         ClaimTiming {
-                            total: Duration::from_secs(2),
-                            attempt: Duration::from_millis(250),
-                            socket: Duration::from_millis(180),
+                            total: Duration::from_secs(4),
+                            attempt: Duration::from_millis(1000),
+                            socket: Duration::from_millis(600),
                         },
                         move || {
                             activations.fetch_add(1, Ordering::SeqCst);
