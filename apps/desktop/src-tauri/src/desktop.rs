@@ -51,6 +51,9 @@ const GEOMETRY_SUPERSEDED_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
 const GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const ACTIVATION_RECOVERY_TIMEOUT: Duration = Duration::from_millis(600);
 const RECOVERY_REQUEST_UNCONFIRMED: &str = "主窗口恢复请求未在时限内确认完成，无法确认最终窗口几何";
+const GEOMETRY_GRANT_MARKER: u64 = 1 << 63;
+const GEOMETRY_EPOCH_MASK: u64 = 0x7fff_ffff;
+const GEOMETRY_SERIAL_MASK: u64 = 0xffff_ffff;
 const TRAY_TOOLTIP: &str = "Desk Todo";
 const TRAY_TOOLTIP_PINNED: &str = "Desk Todo · 已置顶";
 
@@ -90,15 +93,114 @@ pub fn update_appearance_with(
 }
 
 enum GeometryMessage {
-    /// Remembered event readback tagged with the geometry-event epoch at
-    /// enqueue time. Delayed save, flush and stop all revalidate the epoch so
-    /// a readback from a superseded/failed request can never reach disk.
+    /// Remembered readback token: `None` for trusted programmatic geometry,
+    /// `Some(grant)` for an event explicitly accepted by validation, or a raw
+    /// epoch for legacy stale/pre-queued test samples. Delayed save, flush
+    /// and stop revalidate the token so superseded frames never reach disk.
     Frame {
         frame: WindowFrameState,
-        event_epoch: Option<u64>,
+        event_token: Option<u64>,
     },
+    /// Removes queued untrusted/legacy samples when a production sample is
+    /// rejected; already accepted granted frames (for example queued C) are
+    /// preserved.
+    DiscardUntrusted,
+    /// Test-only synchronization point that waits until prior messages were
+    /// processed without forcing a debounced save.
+    #[cfg(test)]
+    Sync(mpsc::SyncSender<()>),
     Flush(mpsc::SyncSender<()>),
     Stop,
+}
+
+fn geometry_grant_token(epoch: u64, serial: u64) -> u64 {
+    GEOMETRY_GRANT_MARKER | ((epoch & GEOMETRY_EPOCH_MASK) << 32) | (serial & GEOMETRY_SERIAL_MASK)
+}
+
+fn geometry_grant_epoch(token: u64) -> u64 {
+    (token >> 32) & GEOMETRY_EPOCH_MASK
+}
+
+/// A real user drag/resize is performed with a mouse button held down. Native
+/// programmatic geometry readbacks and duplicate delivered events do not have
+/// that input evidence. Tests inject this source through the test flag on
+/// `DesktopState` and still call the same production event entry.
+#[cfg(all(not(test), target_os = "macos"))]
+fn platform_user_geometry_gesture_active() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+    }
+    // kCGEventSourceStateCombinedSessionState = 0,
+    // kCGMouseButtonLeft = 0, kCGMouseButtonRight = 1.
+    unsafe { CGEventSourceButtonState(0, 0) || CGEventSourceButtonState(0, 1) }
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+fn platform_user_geometry_gesture_active() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vk: i32) -> i16;
+    }
+    // VK_LBUTTON = 0x01, VK_RBUTTON = 0x02; high bit means pressed.
+    unsafe {
+        let left = GetAsyncKeyState(0x01) as u16;
+        let right = GetAsyncKeyState(0x02) as u16;
+        (left | right) & 0x8000 != 0
+    }
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn platform_user_geometry_gesture_active() -> bool {
+    use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    #[link(name = "X11")]
+    extern "C" {
+        fn XOpenDisplay(name: *const c_char) -> *mut c_void;
+        fn XDefaultRootWindow(display: *mut c_void) -> c_ulong;
+        fn XQueryPointer(
+            display: *mut c_void,
+            window: c_ulong,
+            root_return: *mut c_ulong,
+            child_return: *mut c_ulong,
+            root_x: *mut c_int,
+            root_y: *mut c_int,
+            win_x: *mut c_int,
+            win_y: *mut c_int,
+            mask_return: *mut c_uint,
+        ) -> c_int;
+        fn XCloseDisplay(display: *mut c_void) -> c_int;
+    }
+    // Button1Mask=1<<8, Button2Mask=1<<9, Button3Mask=1<<10.
+    unsafe {
+        let display = XOpenDisplay(std::ptr::null());
+        if display.is_null() {
+            return false;
+        }
+        let root = XDefaultRootWindow(display);
+        let (mut root_return, mut child, mut rx, mut ry, mut wx, mut wy, mut mask) =
+            (0, 0, 0, 0, 0, 0, 0);
+        let pointer_ok = XQueryPointer(
+            display,
+            root,
+            &mut root_return,
+            &mut child,
+            &mut rx,
+            &mut ry,
+            &mut wx,
+            &mut wy,
+            &mut mask,
+        ) != 0;
+        XCloseDisplay(display);
+        pointer_ok && mask & ((1 << 8) | (1 << 9) | (1 << 10)) != 0
+    }
+}
+
+#[cfg(all(
+    not(test),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+))]
+fn platform_user_geometry_gesture_active() -> bool {
+    false
 }
 
 type GeometryNotifier = Arc<dyn Fn(&SettingsStore) + Send + Sync>;
@@ -141,19 +243,31 @@ impl GeometrySaver {
         let join = thread::Builder::new()
             .name("desktodo-geometry".into())
             .spawn(move || {
-                let frame_is_valid = |event_epoch: Option<u64>| match event_epoch {
-                    None => true,
-                    Some(epoch) => epoch == thread_epoch.load(Ordering::SeqCst),
-                };
-                let mut pending: Option<(WindowFrameState, Option<u64>)> = None;
-                let mut deadline: Option<Instant> = None;
-                let save_pending = |pending: &mut Option<(WindowFrameState, Option<u64>)>| {
-                    let Some((frame, event_epoch)) = pending.take() else {
-                        return;
-                    };
-                    if frame_is_valid(event_epoch) {
-                        save_geometry_frame(&settings, &thread_notifier, frame);
+                let token_is_valid = |token: u64| {
+                    let current = thread_epoch.load(Ordering::SeqCst);
+                    if token & GEOMETRY_GRANT_MARKER != 0 {
+                        geometry_grant_epoch(token) == (current & GEOMETRY_EPOCH_MASK)
+                    } else {
+                        token == current
                     }
+                };
+                let frame_is_valid = |event_token: Option<u64>| match event_token {
+                    None => true,
+                    Some(token) => token_is_valid(token),
+                };
+                let mut pending: Vec<(WindowFrameState, Option<u64>)> = Vec::new();
+                let mut deadline: Option<Instant> = None;
+                let save_pending = |pending: &mut Vec<(WindowFrameState, Option<u64>)>| {
+                    // The latest still-valid queued readback wins; rejected or
+                    // superseded samples are skipped without discarding an
+                    // older accepted frame queued before them.
+                    while let Some((frame, event_token)) = pending.pop() {
+                        if frame_is_valid(event_token) {
+                            save_geometry_frame(&settings, &thread_notifier, frame);
+                            break;
+                        }
+                    }
+                    pending.clear();
                 };
                 loop {
                     let message = match deadline {
@@ -175,11 +289,26 @@ impl GeometrySaver {
                             save_pending(&mut pending);
                             deadline = None;
                         }
-                        Some(GeometryMessage::Frame { frame, event_epoch }) => {
-                            if frame_is_valid(event_epoch) {
-                                pending = Some((frame, event_epoch));
+                        Some(GeometryMessage::Frame { frame, event_token }) => {
+                            if frame_is_valid(event_token) {
+                                pending.push((frame, event_token));
+                                while pending.len() > 32 {
+                                    pending.remove(0);
+                                }
                                 deadline = Some(Instant::now() + GEOMETRY_DEBOUNCE);
                             }
+                        }
+                        Some(GeometryMessage::DiscardUntrusted) => {
+                            pending.retain(|(_, token)| {
+                                !matches!(token, Some(token) if token & GEOMETRY_GRANT_MARKER == 0)
+                            });
+                            if pending.is_empty() {
+                                deadline = None;
+                            }
+                        }
+                        #[cfg(test)]
+                        Some(GeometryMessage::Sync(ack)) => {
+                            let _ = ack.send(());
                         }
                         Some(GeometryMessage::Flush(ack)) => {
                             save_pending(&mut pending);
@@ -215,19 +344,42 @@ impl GeometrySaver {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = tx.send(GeometryMessage::Frame {
             frame,
-            event_epoch: None,
+            event_token: None,
         });
     }
 
-    fn queue_event(&self, frame: WindowFrameState, event_epoch: u64) {
+    fn queue_event(&self, frame: WindowFrameState, event_token: u64) {
         let tx = self
             .tx
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = tx.send(GeometryMessage::Frame {
             frame,
-            event_epoch: Some(event_epoch),
+            event_token: Some(event_token),
         });
+    }
+
+    fn discard_untrusted_event_frames(&self) {
+        let tx = self
+            .tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = tx.send(GeometryMessage::DiscardUntrusted);
+    }
+
+    #[cfg(test)]
+    fn sync_pending(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        {
+            let tx = self
+                .tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if tx.send(GeometryMessage::Sync(ack_tx)).is_err() {
+                return;
+            }
+        }
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
     }
 
     #[cfg(test)]
@@ -290,6 +442,9 @@ pub struct DesktopState {
     tray_pin_item: Mutex<Option<CheckMenuItem<Wry>>>,
     geometry: GeometrySaver,
     geometry_event_epoch: Arc<AtomicU64>,
+    geometry_event_serial: AtomicU64,
+    #[cfg(test)]
+    test_user_geometry_gesture_active: AtomicBool,
     geometry_operation: Mutex<()>,
     geometry_gate: Mutex<()>,
     geometry_generation: AtomicU64,
@@ -325,6 +480,9 @@ impl DesktopState {
             tray_pin_item: Mutex::new(None),
             geometry,
             geometry_event_epoch,
+            geometry_event_serial: AtomicU64::new(0),
+            #[cfg(test)]
+            test_user_geometry_gesture_active: AtomicBool::new(false),
             geometry_operation: Mutex::new(()),
             geometry_gate: Mutex::new(()),
             geometry_generation: AtomicU64::new(0),
@@ -374,8 +532,55 @@ impl DesktopState {
 
     #[cfg(test)]
     pub(crate) fn queue_geometry_frame_and_flush(&self, frame: WindowFrameState) {
+        self.note_accepted_geometry_frame(&frame);
         self.geometry.queue(frame);
         self.geometry.flush();
+    }
+
+    #[cfg(test)]
+    fn set_test_user_geometry_gesture(&self, active: bool) {
+        self.test_user_geometry_gesture_active
+            .store(active, Ordering::SeqCst);
+    }
+
+    fn user_geometry_gesture_active(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_user_geometry_gesture_active
+                .load(Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            platform_user_geometry_gesture_active()
+        }
+    }
+
+    fn next_geometry_event_token(&self, epoch: u64) -> u64 {
+        let serial = self
+            .geometry_event_serial
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+            & GEOMETRY_SERIAL_MASK;
+        geometry_grant_token(epoch, serial.max(1))
+    }
+
+    fn note_accepted_geometry_sample(&self, sample: (PixelRect, f64)) {
+        self.native_geometry_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepted_geometry = Some(sample);
+    }
+
+    fn note_accepted_geometry_frame(&self, frame: &WindowFrameState) {
+        self.note_accepted_geometry_sample((
+            PixelRect {
+                x: frame.x,
+                y: frame.y,
+                width: frame.width,
+                height: frame.height,
+            },
+            frame.scale_factor,
+        ));
     }
 
     fn wait_geometry_event(&self, timeout: Duration) {
@@ -482,9 +687,10 @@ impl DesktopState {
         // Remember this completed request's target/readback/axes to suppress
         // duplicate event deliveries and partial late effects from its native
         // operation even after the request leaves the pending list. The
-        // short-lived duplicate sample list is cleared on accepted manual
-        // geometry, while completed_fences stay active to reject late old
-        // axes/DPI unless the first manual return rule applies.
+        // short-lived duplicate sample list and queued-frame grants are
+        // cleared per validation rules, while completed_fences stay active
+        // to reject late old axes/DPI; only a source-verified user window
+        // event may revisit historical geometry.
         tracker.stale_samples.push(StaleGeometrySample {
             rect: completed.desired,
             scale: None,
@@ -501,7 +707,6 @@ impl DesktopState {
             expected_position: completed.apply.expects_position(),
             expected_size: completed.apply.expects_size(),
             observed: sample,
-            direct_return_accepted: false,
         });
         while tracker.completed_fences.len() > 32 {
             tracker.completed_fences.remove(0);
@@ -536,23 +741,38 @@ impl DesktopState {
 
     fn invalidate_geometry_event_frames(&self) {
         self.geometry_event_epoch.fetch_add(1, Ordering::SeqCst);
+        self.native_geometry_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepted_geometry = None;
     }
 
-    /// Validates a production Moved/Resized readback (or hide/quit sync
-    /// readback) against native request state before it may enter the
-    /// settings save queue. A readback matching a pending request confirms
-    /// that request but is suppressed from settings because the owning task
-    /// or coordinator persists it only on a valid outcome. Unresolved
-    /// requests, active activation recovery and duplicate request-induced
-    /// samples are also suppressed. Completed-request fences survive accepted
-    /// manual moves: only one direct manual return along a historical axis (or
-    /// an explicit full historical return from a non-native baseline) is
-    /// accepted before the manual boundary; later partial old axes/DPI remain
-    /// stale. Rejected samples invalidate the event epoch so queued frames
-    /// cannot survive delayed save, close/exit force refresh, flush or stop.
+    /// Strict validation for native readbacks and hide/quit refresh. These
+    /// paths have no verified user input source, so completed-request fences
+    /// and duplicate request samples are always rejected.
     fn validated_event_geometry(
         &self,
         sample: Option<(PixelRect, f64)>,
+    ) -> Option<(WindowFrameState, u64)> {
+        self.validated_event_geometry_with_source(sample, false)
+    }
+
+    /// Production Moved/Resized entry. Only a verified platform user gesture
+    /// (mouse button held during the native window event) may supply the
+    /// source evidence needed to revisit historical axes or an identical
+    /// sample; event order, first-hit and coordinates alone never suffice.
+    fn validated_window_event_geometry(
+        &self,
+        sample: Option<(PixelRect, f64)>,
+    ) -> Option<(WindowFrameState, u64)> {
+        let user_gesture = self.user_geometry_gesture_active();
+        self.validated_event_geometry_with_source(sample, user_gesture)
+    }
+
+    fn validated_event_geometry_with_source(
+        &self,
+        sample: Option<(PixelRect, f64)>,
+        user_gesture: bool,
     ) -> Option<(WindowFrameState, u64)> {
         let (rect, scale) = sample.filter(|(rect, scale)| valid_geometry_sample(rect, *scale))?;
         let _gate = self
@@ -573,7 +793,7 @@ impl DesktopState {
             self.resolve_native_geometry_requests(Some(sample));
             return None;
         }
-        let baseline = self.settings.get().frame.map(|frame| {
+        let persisted_baseline = self.settings.get().frame.map(|frame| {
             (
                 PixelRect {
                     x: frame.x,
@@ -589,6 +809,9 @@ impl DesktopState {
                 .native_geometry_requests
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Latest accepted legal geometry includes an event frame C that
+            // is queued but not yet flushed to settings.json.
+            let baseline = tracker.accepted_geometry.or(persisted_baseline);
             let baseline_repeat =
                 baseline.is_some_and(|baseline| observations_equal(baseline, sample));
             let fence_stale = baseline.is_some_and(|baseline| {
@@ -605,58 +828,31 @@ impl DesktopState {
                 .stale_samples
                 .iter()
                 .any(|stale| stale.matches(sample));
-            let baseline_is_native_fence = baseline.is_some_and(|baseline| {
-                tracker
-                    .completed_fences
-                    .iter()
-                    .any(|fence| fence.matches_baseline_full(baseline))
-            });
-            let manual_return_fence = if !baseline_is_native_fence {
-                baseline.and_then(|baseline| {
-                    tracker.completed_fences.iter().position(|fence| {
-                        fence.manual_full_return_allowed(sample, baseline)
-                            || (!tracker.manual_boundary_after_fence
-                                && fence.sample_returns_one_historical_axis(sample, baseline))
-                    })
-                })
-            } else {
-                None
-            };
-            let manual_exempt = manual_return_fence.is_some();
             if !tracker.pending.is_empty()
                 || self.activation_recovery_active.load(Ordering::SeqCst)
-                || baseline_repeat
-                || ((fence_stale || stale_duplicate) && !manual_exempt)
+                || (!user_gesture && (baseline_repeat || fence_stale || stale_duplicate))
             {
                 true
             } else {
-                // A freshly accepted geometry keeps completed-operation
-                // fences to reject later partial old effects (including after
-                // a normal move C); only the short-lived duplicate sample
-                // memory is superseded. A first direct manual return to a
-                // historical axis or an explicit full return does not clear
-                // the fences either, but marks the manual confirmation
-                // boundary so later old effects remain blocked.
+                // A verified user operation may revisit historical axes or an
+                // identical sample, and a novel strict event is also legal.
+                // Completed fences remain active for later unverified late
+                // old effects; only short duplicate samples are cleared.
                 tracker.stale_samples.clear();
-                if let Some(index) = manual_return_fence {
-                    if let Some(fence) = tracker.completed_fences.get_mut(index) {
-                        fence.direct_return_accepted = true;
-                    }
-                }
-                if !tracker.completed_fences.is_empty() {
-                    tracker.manual_boundary_after_fence = true;
-                }
+                tracker.accepted_geometry = Some(sample);
                 false
             }
         };
         if rejected {
-            // Any already queued event frame belongs to an unaccepted
-            // geometry state and must not survive delayed save or force flush.
-            self.invalidate_geometry_event_frames();
+            // Do not invalidate the global epoch: a valid accepted frame C
+            // queued before this stale sample must survive. Only untrusted
+            // queued samples matching the rejected frame are discarded.
+            self.geometry.discard_untrusted_event_frames();
             return None;
         }
         let epoch = self.current_geometry_event_epoch();
-        Some((frame_for_rect(rect, scale), epoch))
+        let token = self.next_geometry_event_token(epoch);
+        Some((frame_for_rect(rect, scale), token))
     }
 }
 
@@ -1116,7 +1312,6 @@ struct CompletedGeometryFence {
     expected_position: bool,
     expected_size: bool,
     observed: (PixelRect, f64),
-    direct_return_accepted: bool,
 }
 
 impl CompletedGeometryFence {
@@ -1155,46 +1350,6 @@ impl CompletedGeometryFence {
             && frame_matches_position(&self.target, &frame)
             && frame_matches_size(&self.target, &frame)
     }
-
-    fn matches_baseline_full(self, baseline: (PixelRect, f64)) -> bool {
-        let frame = frame_for_rect(baseline.0, baseline.1);
-        let target_matches = frame_matches_position(&self.target, &frame)
-            && frame_matches_size(&self.target, &frame);
-        let observed_matches = frame_matches_position(&self.observed.0, &frame)
-            && frame_matches_size(&self.observed.0, &frame);
-        target_matches || observed_matches
-    }
-
-    fn sample_returns_one_historical_axis(
-        self,
-        sample: (PixelRect, f64),
-        baseline: (PixelRect, f64),
-    ) -> bool {
-        if self.direct_return_accepted {
-            return false;
-        }
-        let frame = frame_for_rect(sample.0, sample.1);
-        let old_position = self.expected_position && frame_matches_position(&self.target, &frame);
-        let old_size = self.expected_size && frame_matches_size(&self.target, &frame);
-        let base_position = frame_matches_position(&baseline.0, &frame);
-        let base_size = frame_matches_size(&baseline.0, &frame);
-        (old_position && !old_size && base_size && !base_position)
-            || (old_size && !old_position && base_position && !base_size)
-    }
-
-    fn manual_full_return_allowed(
-        self,
-        sample: (PixelRect, f64),
-        baseline: (PixelRect, f64),
-    ) -> bool {
-        if self.direct_return_accepted || !self.sample_matches_old_full(sample) {
-            return false;
-        }
-        let baseline_frame = frame_for_rect(baseline.0, baseline.1);
-        let baseline_reuses_old_position = frame_matches_position(&self.target, &baseline_frame);
-        let baseline_reuses_old_size = frame_matches_size(&self.target, &baseline_frame);
-        !baseline_reuses_old_position && !baseline_reuses_old_size
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1227,21 +1382,19 @@ struct NativeGeometryRequestTracker {
     /// historical coordinates is saved normally.
     stale_samples: Vec<StaleGeometrySample>,
     /// Completed native operations whose late partial axis/DPI effects stay
-    /// fenced against the last persisted baseline even after a normal manual
-    /// move is accepted. Before the manual boundary, one direct manual return
-    /// to a historical axis is allowed; afterwards partial old-axis and old
-    /// DPI samples remain rejected.
+    /// fenced against the latest accepted legal geometry even after a normal
+    /// manual move is accepted. Only a production window event carrying
+    /// verified user-gesture source evidence may revisit a historical axis or
+    /// identical sample.
     completed_fences: Vec<CompletedGeometryFence>,
     /// Observation already consumed as completion evidence. Only observed
     /// position/size identify the frame; DPI-only updates are kept separate.
     /// While the same axes keep being read, only requests submitted after that
     /// evidence (larger id) may use it; older overlapping requests cannot.
     consumed_observation: Option<(PixelRect, u64)>,
-    /// Whether a manual geometry frame has been accepted since operation
-    /// fences were created. Before that boundary, one direct manual return to
-    /// a historical axis is allowed; after it, partial old-axis events are
-    /// rejected as late effects.
-    manual_boundary_after_fence: bool,
+    /// Latest accepted legal geometry, including a production event frame
+    /// queued for debounced save but not yet written to settings.json.
+    accepted_geometry: Option<(PixelRect, f64)>,
 }
 
 struct GeometryTaskActivity {
@@ -1374,6 +1527,7 @@ fn queue_geometry_frame_if_current(
             return false;
         }
     }
+    state.note_accepted_geometry_frame(frame);
     state.geometry.queue(frame.clone());
     true
 }
@@ -1474,6 +1628,7 @@ fn persist_actual_window_frame(
     let frame = frame_for_rect(rect, scale);
     // Queueing is non-blocking: the debounced background saver owns the
     // atomic write and will flush on hide/quit.
+    state.note_accepted_geometry_frame(&frame);
     state.geometry.queue(frame.clone());
     Some(frame)
 }
@@ -1506,16 +1661,17 @@ fn queue_window_frame(window: &WebviewWindow, state: &Arc<DesktopState>) {
     {
         return;
     }
-    if let Some((frame, event_epoch)) = state.validated_event_geometry(current_rect(window)) {
-        state.geometry.queue_event(frame, event_epoch);
+    if let Some((frame, event_token)) = state.validated_window_event_geometry(current_rect(window))
+    {
+        state.geometry.queue_event(frame, event_token);
     }
 }
 
 /// Synchronous close/hide/exit refresh uses the same request-state validation
 /// as Moved/Resized events and still revalidates any already queued frame.
 fn sync_persist_geometry_sample(state: &Arc<DesktopState>, sample: Option<(PixelRect, f64)>) {
-    if let Some((frame, event_epoch)) = state.validated_event_geometry(sample) {
-        state.geometry.flush_event_frame(frame, event_epoch);
+    if let Some((frame, event_token)) = state.validated_event_geometry(sample) {
+        state.geometry.flush_event_frame(frame, event_token);
     } else {
         state.geometry.flush();
     }
@@ -2229,6 +2385,7 @@ fn try_adopt_geometry_for_activation(
     }
     if let Some(frame) = queued_frame {
         if !state.quitting.load(Ordering::SeqCst) {
+            state.note_accepted_geometry_frame(frame);
             state.geometry.queue(frame.clone());
         }
     }
@@ -4372,6 +4529,16 @@ mod tests {
         }
         assert!(!state.activation_recovery_active.load(Ordering::SeqCst));
     }
+    fn accept_user_window_event(
+        state: &DesktopState,
+        sample: (PixelRect, f64),
+    ) -> Option<(WindowFrameState, u64)> {
+        state.set_test_user_geometry_gesture(true);
+        let result = state.validated_window_event_geometry(Some(sample));
+        state.set_test_user_geometry_gesture(false);
+        result
+    }
+
     #[derive(Clone)]
     struct TestGeometryState {
         rect: PixelRect,
@@ -5289,8 +5456,7 @@ mod tests {
             width: 800.0,
             height: 950.0,
         };
-        let (manual_frame, manual_epoch) = state
-            .validated_event_geometry(Some((manual_rect, 1.5)))
+        let (manual_frame, manual_epoch) = accept_user_window_event(&state, (manual_rect, 1.5))
             .expect("normal manual geometry accepted");
         state
             .geometry
@@ -5713,9 +5879,8 @@ mod tests {
         assert_eq!(state.settings.get().frame, Some(historical_frame.clone()));
 
         // Manual move elsewhere is accepted and persisted.
-        let (elsewhere_frame, elsewhere_epoch) = state
-            .validated_event_geometry(Some((elsewhere, 1.5)))
-            .expect("manual move away accepted");
+        let (elsewhere_frame, elsewhere_epoch) =
+            accept_user_window_event(&state, (elsewhere, 1.5)).expect("manual move away accepted");
         state
             .geometry
             .queue_event(elsewhere_frame.clone(), elsewhere_epoch);
@@ -5724,8 +5889,7 @@ mod tests {
 
         // Manual drag/resize back to the exact historical requested geometry
         // must still save; coordinates alone are not stale evidence.
-        let (back_frame, back_epoch) = state
-            .validated_event_geometry(Some((historical, 2.0)))
+        let (back_frame, back_epoch) = accept_user_window_event(&state, (historical, 2.0))
             .expect("manual return to historical geometry accepted");
         state.geometry.queue_event(back_frame.clone(), back_epoch);
         thread::sleep(Duration::from_millis(320));
@@ -6118,8 +6282,7 @@ mod tests {
             },
             1.5,
         );
-        let (elsewhere_frame, elsewhere_epoch) = state
-            .validated_event_geometry(Some(elsewhere))
+        let (elsewhere_frame, elsewhere_epoch) = accept_user_window_event(&state, elsewhere)
             .expect("manual move after confirmed requests accepted");
         state
             .geometry
@@ -6128,8 +6291,7 @@ mod tests {
         assert_eq!(state.settings.get().frame, Some(elsewhere_frame.clone()));
 
         let historical = (old_target, 1.0);
-        let (historical_frame, historical_epoch) = state
-            .validated_event_geometry(Some(historical))
+        let (historical_frame, historical_epoch) = accept_user_window_event(&state, historical)
             .expect("manual return to historical geometry accepted after new boundary");
         state
             .geometry
@@ -6460,9 +6622,8 @@ mod tests {
             },
             1.5,
         );
-        let (c_frame, c_epoch) = state
-            .validated_event_geometry(Some(moved_c))
-            .expect("legal manual move C accepted");
+        let (c_frame, c_epoch) =
+            accept_user_window_event(&state, moved_c).expect("legal manual move C accepted");
         state.geometry.queue_event(c_frame.clone(), c_epoch);
         state.geometry.flush();
         assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
@@ -6547,9 +6708,9 @@ mod tests {
             width: current.width,
             height: current.height,
         };
-        let (returned_frame, returned_epoch) = state
-            .validated_event_geometry(Some((direct_position_return, 2.0)))
-            .expect("direct manual position return accepted with old fence present");
+        let (returned_frame, returned_epoch) =
+            accept_user_window_event(&state, (direct_position_return, 2.0))
+                .expect("direct manual position return accepted with old fence present");
         state
             .geometry
             .queue_event(returned_frame.clone(), returned_epoch);
@@ -6575,9 +6736,9 @@ mod tests {
             width: historical.width,
             height: historical.height,
         };
-        let (returned_frame, returned_epoch) = state
-            .validated_event_geometry(Some((direct_size_return, 2.0)))
-            .expect("direct manual size return accepted with old fence present");
+        let (returned_frame, returned_epoch) =
+            accept_user_window_event(&state, (direct_size_return, 2.0))
+                .expect("direct manual size return accepted with old fence present");
         state
             .geometry
             .queue_event(returned_frame.clone(), returned_epoch);
@@ -6635,8 +6796,7 @@ mod tests {
             SettingsStore::load(Some(settings_path.clone())).get().frame,
             Some(frame_for_rect(current, 2.0))
         );
-        let (manual_frame, manual_epoch) = state
-            .validated_event_geometry(Some(mixed_position))
+        let (manual_frame, manual_epoch) = accept_user_window_event(&state, mixed_position)
             .expect("fresh manual return with the same geometry is accepted after readback");
         state
             .geometry
@@ -6675,8 +6835,7 @@ mod tests {
             state.settings.get().frame,
             Some(frame_for_rect(current, 2.0))
         );
-        let (manual_frame, manual_epoch) = state
-            .validated_event_geometry(Some(mixed_size))
+        let (manual_frame, manual_epoch) = accept_user_window_event(&state, mixed_size)
             .expect("fresh manual size return accepted after native readback");
         state
             .geometry
@@ -6686,6 +6845,304 @@ mod tests {
         assert_eq!(
             SettingsStore::load(Some(settings_path)).get().frame,
             Some(manual_frame)
+        );
+    }
+
+    #[test]
+    fn queued_legal_move_c_survives_late_mixed_geometry_and_old_dpi() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_target = PixelRect {
+            x: 6000.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let native_b = PixelRect {
+            x: 180.0,
+            y: 140.0,
+            width: 760.0,
+            height: 940.0,
+        };
+        let moved_c = PixelRect {
+            x: 420.0,
+            y: 280.0,
+            width: 820.0,
+            height: 980.0,
+        };
+        let b_frame = frame_for_rect(native_b, 2.0);
+        let c_frame = frame_for_rect(moved_c, 1.5);
+        let partial_samples = [
+            (
+                PixelRect {
+                    x: moved_c.x,
+                    y: moved_c.y,
+                    width: old_target.width,
+                    height: old_target.height,
+                },
+                1.5,
+            ),
+            (
+                PixelRect {
+                    x: old_target.x,
+                    y: old_target.y,
+                    width: moved_c.width,
+                    height: moved_c.height,
+                },
+                1.5,
+            ),
+            (moved_c, 1.0),
+        ];
+
+        let setup = |name: &str| {
+            let settings_path = directory.path().join(name);
+            let state = DesktopState::new(Some(settings_path.clone()), None, None);
+            let old_request = state
+                .register_native_geometry_request(&old_target, &GeometryApplyResult::default())
+                .unwrap();
+            let newer_request = state
+                .register_native_geometry_request(&native_b, &GeometryApplyResult::default())
+                .unwrap();
+            assert!(state.resolve_native_geometry_requests(Some((old_target, 1.0))));
+            assert!(state.resolve_native_geometry_requests(Some((native_b, 2.0))));
+            assert!(!state.is_native_geometry_request_pending(old_request));
+            assert!(!state.is_native_geometry_request_pending(newer_request));
+            state.geometry.flush_frame(b_frame.clone());
+            let (frame, token) = accept_user_window_event(&state, (moved_c, 1.5))
+                .expect("legal move C accepted through production event entry");
+            state.geometry.queue_event(frame, token);
+            state.geometry.sync_pending();
+            assert_eq!(
+                state.settings.get().frame,
+                Some(b_frame.clone()),
+                "C must still be queued, not persisted yet"
+            );
+            assert_eq!(
+                SettingsStore::load(Some(settings_path.clone())).get().frame,
+                Some(b_frame.clone()),
+                "disk must still contain B while C is queued"
+            );
+            (state, settings_path)
+        };
+
+        // Delayed save for every partial late sample: queue C, also queue an
+        // untrusted stale frame, reject the production old readback, and only
+        // then let the 250ms debounce expire.
+        for (index, sample) in partial_samples.into_iter().enumerate() {
+            let (state, settings_path) = setup(&format!("delay-{index}.json"));
+            let stale_epoch = state.current_geometry_event_epoch();
+            state
+                .geometry
+                .queue_event(frame_for_rect(sample.0, sample.1), stale_epoch);
+            assert!(state
+                .validated_window_event_geometry(Some(sample))
+                .is_none());
+            state.geometry.sync_pending();
+            assert_eq!(state.settings.get().frame, Some(b_frame.clone()));
+            thread::sleep(Duration::from_millis(320));
+            assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path)).get().frame,
+                Some(c_frame.clone())
+            );
+        }
+
+        // Explicit Flush preserves C.
+        for (index, sample) in partial_samples.into_iter().enumerate() {
+            let (state, settings_path) = setup(&format!("flush-{index}.json"));
+            let stale_epoch = state.current_geometry_event_epoch();
+            state
+                .geometry
+                .queue_event(frame_for_rect(sample.0, sample.1), stale_epoch);
+            assert!(state
+                .validated_window_event_geometry(Some(sample))
+                .is_none());
+            state.geometry.flush();
+            assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path)).get().frame,
+                Some(c_frame.clone())
+            );
+        }
+
+        // Stop (shutdown) preserves C.
+        for (index, sample) in partial_samples.into_iter().enumerate() {
+            let (state, settings_path) = setup(&format!("stop-{index}.json"));
+            let stale_epoch = state.current_geometry_event_epoch();
+            state
+                .geometry
+                .queue_event(frame_for_rect(sample.0, sample.1), stale_epoch);
+            assert!(state
+                .validated_window_event_geometry(Some(sample))
+                .is_none());
+            state.geometry.shutdown();
+            assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path)).get().frame,
+                Some(c_frame.clone())
+            );
+        }
+
+        // Close/exit force refresh whose readback is exactly the old mixed
+        // frame still saves queued C rather than the stale sample.
+        for (index, sample) in partial_samples.into_iter().enumerate() {
+            let (state, settings_path) = setup(&format!("sync-{index}.json"));
+            let stale_epoch = state.current_geometry_event_epoch();
+            state
+                .geometry
+                .queue_event(frame_for_rect(sample.0, sample.1), stale_epoch);
+            sync_persist_geometry_sample(&state, Some(sample));
+            assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path)).get().frame,
+                Some(c_frame.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn verified_user_gesture_saves_direct_historical_axis_from_native_and_moved_baselines() {
+        let directory = tempfile::tempdir().unwrap();
+        let historical = PixelRect {
+            x: 80.0,
+            y: 70.0,
+            width: 640.0,
+            height: 880.0,
+        };
+        let native_b = PixelRect {
+            x: 180.0,
+            y: 140.0,
+            width: 760.0,
+            height: 940.0,
+        };
+        let moved_c = PixelRect {
+            x: 420.0,
+            y: 280.0,
+            width: 820.0,
+            height: 980.0,
+        };
+        for (name, from_moved_c, size_axis) in [
+            ("native-pos", false, false),
+            ("native-size", false, true),
+            ("moved-pos", true, false),
+            ("moved-size", true, true),
+        ] {
+            let settings_path = directory.path().join(format!("{name}.json"));
+            let state = DesktopState::new(Some(settings_path.clone()), None, None);
+            let old_request = state
+                .register_native_geometry_request(&historical, &GeometryApplyResult::default())
+                .unwrap();
+            assert!(state.resolve_native_geometry_requests(Some((historical, 2.0))));
+            assert!(!state.is_native_geometry_request_pending(old_request));
+            let native_request = state
+                .register_native_geometry_request(&native_b, &GeometryApplyResult::default())
+                .unwrap();
+            assert!(state.resolve_native_geometry_requests(Some((native_b, 2.0))));
+            assert!(!state.is_native_geometry_request_pending(native_request));
+            state.geometry.flush_frame(frame_for_rect(native_b, 2.0));
+            let (baseline_rect, baseline_scale) = if from_moved_c {
+                let (frame, token) = accept_user_window_event(&state, (moved_c, 1.5))
+                    .expect("manual move C accepted");
+                state.geometry.queue_event(frame.clone(), token);
+                state.geometry.flush();
+                assert_eq!(state.settings.get().frame, Some(frame.clone()));
+                assert_eq!(
+                    SettingsStore::load(Some(settings_path.clone())).get().frame,
+                    Some(frame)
+                );
+                (moved_c, 1.5)
+            } else {
+                (native_b, 2.0)
+            };
+            let direct = if size_axis {
+                PixelRect {
+                    x: baseline_rect.x,
+                    y: baseline_rect.y,
+                    width: historical.width,
+                    height: historical.height,
+                }
+            } else {
+                PixelRect {
+                    x: historical.x,
+                    y: historical.y,
+                    width: baseline_rect.width,
+                    height: baseline_rect.height,
+                }
+            };
+            let (frame, token) = accept_user_window_event(&state, (direct, baseline_scale))
+                .expect("verified user gesture direct historical-axis return accepted");
+            state.geometry.queue_event(frame.clone(), token);
+            thread::sleep(Duration::from_millis(320));
+            assert_eq!(state.settings.get().frame, Some(frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path)).get().frame,
+                Some(frame)
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_old_readback_never_enqueues_without_user_source_but_verified_source_saves() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        let current = PixelRect {
+            x: 180.0,
+            y: 140.0,
+            width: 760.0,
+            height: 940.0,
+        };
+        let old_target = PixelRect {
+            x: 80.0,
+            y: 70.0,
+            width: 640.0,
+            height: 880.0,
+        };
+        let current_frame = frame_for_rect(current, 2.0);
+        state.geometry.flush_frame(current_frame.clone());
+        let old_request = state
+            .register_native_geometry_request(&old_target, &GeometryApplyResult::default())
+            .unwrap();
+        let repeated_sample = (old_target, 2.0);
+        // First readback confirms the old request but is suppressed from
+        // settings because the request's owner has not persisted it.
+        assert!(state
+            .validated_event_geometry(Some(repeated_sample))
+            .is_none());
+        assert!(!state.is_native_geometry_request_pending(old_request));
+        assert_eq!(state.settings.get().frame, Some(current_frame.clone()));
+
+        // With no new user operation, the identical readback delivered again
+        // through the production event entry, strict validation, and
+        // close/exit force refresh never enters the save queue.
+        for _ in 0..3 {
+            assert!(state
+                .validated_window_event_geometry(Some(repeated_sample))
+                .is_none());
+            assert!(state
+                .validated_event_geometry(Some(repeated_sample))
+                .is_none());
+        }
+        sync_persist_geometry_sample(&state, Some(repeated_sample));
+        thread::sleep(Duration::from_millis(320));
+        assert_eq!(state.settings.get().frame, Some(current_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path.clone())).get().frame,
+            Some(current_frame.clone())
+        );
+
+        // Positive control: identical rectangle and DPI through the same
+        // production entry is accepted only when the verified user-gesture
+        // source is active.
+        let (frame, token) = accept_user_window_event(&state, repeated_sample)
+            .expect("same rect/DPI accepted with verified user gesture source");
+        state.geometry.queue_event(frame.clone(), token);
+        state.geometry.sync_pending();
+        assert_eq!(state.settings.get().frame, Some(current_frame));
+        thread::sleep(Duration::from_millis(320));
+        assert_eq!(state.settings.get().frame, Some(frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(frame)
         );
     }
 }
