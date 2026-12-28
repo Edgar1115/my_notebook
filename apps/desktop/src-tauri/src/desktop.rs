@@ -437,11 +437,29 @@ impl DesktopState {
             .native_geometry_requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // One readback observation can prove completion of at most one native
+        // request that was already pending when it was consumed. Repeated
+        // polling or a duplicate window event reading the exact same frame
+        // must not become independent evidence for an older same-target or
+        // overlapping request. A later request submitted after this
+        // observation is still allowed to use the already-current frame.
+        let same_observation = tracker
+            .consumed_observation
+            .is_some_and(|(rect, scale, _)| observations_equal((rect, scale), sample));
+        let minimum_id = if same_observation {
+            tracker
+                .consumed_observation
+                .map_or(0, |(_, _, completed_id)| completed_id)
+        } else {
+            tracker.consumed_observation = None;
+            0
+        };
         let Some(completed_id) = tracker
             .pending
             .iter()
             .filter(|request| {
-                sample_matches_expected_axes(&request.desired, &request.apply, sample)
+                request.id > minimum_id
+                    && sample_matches_expected_axes(&request.desired, &request.apply, sample)
             })
             .map(|request| request.id)
             .max()
@@ -456,9 +474,12 @@ impl DesktopState {
             return false;
         };
         let completed = tracker.pending.remove(index);
-        // Remember only this completed request's target/readback to suppress
-        // duplicate event deliveries; accepted manual geometry clears this
-        // short-lived memory so revisiting historical coordinates still saves.
+        tracker.consumed_observation = Some((sample.0, sample.1, completed_id));
+        // Remember this completed request's target/readback/axes to suppress
+        // duplicate event deliveries and partial late effects from its native
+        // operation even after the request leaves the pending list. Accepted
+        // new manual geometry clears this memory so revisiting historical
+        // coordinates still saves.
         tracker.stale_samples.push(StaleGeometrySample {
             rect: completed.desired,
             scale: None,
@@ -469,6 +490,15 @@ impl DesktopState {
         });
         while tracker.stale_samples.len() > 32 {
             tracker.stale_samples.remove(0);
+        }
+        tracker.completed_fences.push(CompletedGeometryFence {
+            target: completed.desired,
+            expected_position: completed.apply.expects_position(),
+            expected_size: completed.apply.expects_size(),
+            observed: sample,
+        });
+        while tracker.completed_fences.len() > 32 {
+            tracker.completed_fences.remove(0);
         }
         drop(tracker);
         self.invalidate_geometry_event_frames();
@@ -534,24 +564,52 @@ impl DesktopState {
             self.resolve_native_geometry_requests(Some(sample));
             return None;
         }
+        let baseline = self.settings.get().frame.map(|frame| {
+            (
+                PixelRect {
+                    x: frame.x,
+                    y: frame.y,
+                    width: frame.width,
+                    height: frame.height,
+                },
+                frame.scale_factor,
+            )
+        });
         let rejected = {
             let mut tracker = self
                 .native_geometry_requests
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !tracker.pending.is_empty()
-                || self.activation_recovery_active.load(Ordering::SeqCst)
-                || tracker
-                    .stale_samples
-                    .iter()
-                    .any(|stale| stale.matches(sample))
+            if !tracker.pending.is_empty() || self.activation_recovery_active.load(Ordering::SeqCst)
+            {
+                true
+            } else if baseline.is_some_and(|baseline| observations_equal(baseline, sample)) {
+                // Reading back the already-persisted baseline is a no-op and
+                // must not clear the fence protecting it from late old axes.
+                true
+            } else if tracker
+                .stale_samples
+                .iter()
+                .any(|stale| stale.matches(sample))
+                || baseline.is_some_and(|baseline| {
+                    tracker
+                        .completed_fences
+                        .iter()
+                        .any(|fence| fence.sample_is_stale(sample, baseline))
+                })
+                || (baseline.is_none()
+                    && tracker
+                        .completed_fences
+                        .iter()
+                        .any(|fence| fence.sample_matches_old_full(sample)))
             {
                 true
             } else {
-                // A freshly accepted manual geometry supersedes short-lived
-                // duplicate suppression; historical coordinates themselves
-                // are never treated as stale.
+                // A freshly accepted manual geometry supersedes duplicate and
+                // partial-old suppression; historical coordinates themselves
+                // are never treated as stale without an old-operation fence.
                 tracker.stale_samples.clear();
+                tracker.completed_fences.clear();
                 false
             }
         };
@@ -1005,6 +1063,60 @@ struct PendingNativeGeometryRequest {
     apply: GeometryApplyResult,
 }
 
+fn observations_equal(left: (PixelRect, f64), right: (PixelRect, f64)) -> bool {
+    (left.0.x - right.0.x).abs() <= 0.5
+        && (left.0.y - right.0.y).abs() <= 0.5
+        && (left.0.width - right.0.width).abs() <= 0.5
+        && (left.0.height - right.0.height).abs() <= 0.5
+        && (left.1 - right.1).abs() <= 1e-9
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CompletedGeometryFence {
+    target: PixelRect,
+    expected_position: bool,
+    expected_size: bool,
+    observed: (PixelRect, f64),
+}
+
+impl CompletedGeometryFence {
+    fn sample_is_stale(self, sample: (PixelRect, f64), baseline: (PixelRect, f64)) -> bool {
+        let sample_frame = frame_for_rect(sample.0, sample.1);
+        let base_position = frame_matches_position(&baseline.0, &sample_frame);
+        let base_size = frame_matches_size(&baseline.0, &sample_frame);
+        let base_rect = base_position && base_size;
+        let base_scale = (baseline.1 - sample.1).abs() <= 1e-6;
+        // A late old-DPI readback can carry the latest rectangle verbatim.
+        if base_rect
+            && !base_scale
+            && (self.observed.1 - sample.1).abs() <= 1e-6
+            && (self.observed.1 - baseline.1).abs() > 1e-6
+        {
+            return true;
+        }
+        let old_position =
+            self.expected_position && frame_matches_position(&self.target, &sample_frame);
+        let old_size = self.expected_size && frame_matches_size(&self.target, &sample_frame);
+        if !old_position && !old_size {
+            return false;
+        }
+        if base_rect && base_scale {
+            // The whole persisted baseline matches; only a non-baseline old
+            // observation (handled above) is stale.
+            return false;
+        }
+        (old_position && base_size) || (old_size && base_position) || (old_position && old_size)
+    }
+
+    fn sample_matches_old_full(self, sample: (PixelRect, f64)) -> bool {
+        let frame = frame_for_rect(sample.0, sample.1);
+        self.expected_position
+            && self.expected_size
+            && frame_matches_position(&self.target, &frame)
+            && frame_matches_size(&self.target, &frame)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct StaleGeometrySample {
     rect: PixelRect,
@@ -1034,6 +1146,14 @@ struct NativeGeometryRequestTracker {
     /// but any newly accepted manual geometry clears this list so revisiting
     /// historical coordinates is saved normally.
     stale_samples: Vec<StaleGeometrySample>,
+    /// Completed native operations whose late partial axis/DPI effects stay
+    /// fenced against the last persisted baseline until an accepted new
+    /// manual geometry establishes a fresh confirmation boundary.
+    completed_fences: Vec<CompletedGeometryFence>,
+    /// Observation already consumed as completion evidence. While the same
+    /// actual frame keeps being read, only requests submitted after that
+    /// evidence (larger id) may use it; older overlapping requests cannot.
+    consumed_observation: Option<(PixelRect, f64, u64)>,
 }
 
 struct GeometryTaskActivity {
@@ -5522,6 +5642,411 @@ mod tests {
         state.geometry.queue_event(back_frame.clone(), back_epoch);
         thread::sleep(Duration::from_millis(320));
         assert_eq!(state.settings.get().frame, Some(historical_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(historical_frame)
+        );
+    }
+
+    #[test]
+    fn repeated_same_frame_with_same_or_overlapping_targets_confirms_only_one_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path), None, None);
+        let first_target = PixelRect {
+            x: 180.0,
+            y: 140.0,
+            width: 760.0,
+            height: 940.0,
+        };
+        let older = state
+            .register_native_geometry_request(&first_target, &GeometryApplyResult::default())
+            .unwrap();
+        let newer = state
+            .register_native_geometry_request(&first_target, &GeometryApplyResult::default())
+            .unwrap();
+        let shared_frame = (first_target, 2.0);
+        assert!(state.resolve_native_geometry_requests(Some(shared_frame)));
+        assert!(!state.is_native_geometry_request_pending(newer));
+        assert!(
+            state.is_native_geometry_request_pending(older),
+            "one completion readback must not clear both same-target requests"
+        );
+        for _ in 0..6 {
+            assert!(!state.resolve_native_geometry_requests(Some(shared_frame)));
+        }
+        assert!(state.validated_event_geometry(Some(shared_frame)).is_none());
+        assert!(state.is_native_geometry_request_pending(older));
+
+        // A genuinely different actual observation clears the consumed-frame
+        // boundary; the old request can then be confirmed by its own evidence.
+        let other_frame = (
+            PixelRect {
+                x: 520.0,
+                y: 260.0,
+                width: 700.0,
+                height: 900.0,
+            },
+            2.0,
+        );
+        assert!(!state.resolve_native_geometry_requests(Some(other_frame)));
+        assert!(state.resolve_native_geometry_requests(Some(shared_frame)));
+        assert!(!state.is_native_geometry_request_pending(older));
+
+        // Targets whose acceptance tolerance overlaps also must not let one
+        // sampled frame clear the newer request and then the older one when
+        // the exact same frame is polled or delivered by an event again.
+        let overlap_older = PixelRect {
+            x: 300.0,
+            y: 200.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let overlap_newer = PixelRect {
+            x: 301.0,
+            y: 200.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let overlap_older_id = state
+            .register_native_geometry_request(&overlap_older, &GeometryApplyResult::default())
+            .unwrap();
+        let overlap_newer_id = state
+            .register_native_geometry_request(&overlap_newer, &GeometryApplyResult::default())
+            .unwrap();
+        let overlap_sample = (overlap_older, 2.0);
+        assert!(state.resolve_native_geometry_requests(Some(overlap_sample)));
+        assert!(!state.is_native_geometry_request_pending(overlap_newer_id));
+        assert!(state.is_native_geometry_request_pending(overlap_older_id));
+        for _ in 0..4 {
+            assert!(!state.resolve_native_geometry_requests(Some(overlap_sample)));
+        }
+        assert!(state
+            .validated_event_geometry(Some(overlap_sample))
+            .is_none());
+        assert!(state.is_native_geometry_request_pending(overlap_older_id));
+        let distinct_old_sample = (
+            PixelRect {
+                x: 299.0,
+                y: 200.0,
+                width: 700.0,
+                height: 900.0,
+            },
+            2.0,
+        );
+        assert!(state.resolve_native_geometry_requests(Some(distinct_old_sample)));
+        assert!(!state.is_native_geometry_request_pending(overlap_older_id));
+        assert!(!state.has_pending_native_geometry_requests());
+    }
+
+    #[test]
+    fn activation_fails_when_shared_target_older_request_only_repeats_newer_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        let target = PixelRect {
+            x: 120.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let initial = frame_for_rect(
+            PixelRect {
+                x: 40.0,
+                y: 40.0,
+                width: 700.0,
+                height: 900.0,
+            },
+            2.0,
+        );
+        state.geometry.flush_frame(initial.clone());
+        let older = state
+            .register_native_geometry_request(&target, &GeometryApplyResult::default())
+            .unwrap();
+        let newer = state
+            .register_native_geometry_request(&target, &GeometryApplyResult::default())
+            .unwrap();
+        let shared = Arc::new(Mutex::new(TestGeometryState::new(target, 2.0)));
+        let generation = state.next_geometry_generation();
+        let started = Instant::now();
+        let coordinator_state = Arc::clone(&state);
+        let coordinator_window = Arc::clone(&shared);
+        let (result_tx, result_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut io = TestActivationIo::new(&coordinator_window);
+            let result = run_activation_geometry_coordination(
+                &mut io,
+                &coordinator_state,
+                generation,
+                ActivationGeometryPlan::AdoptActual {
+                    fallback_target: Some(target),
+                },
+                true,
+            );
+            let _ = result_tx.send(result);
+        });
+        let wait_until = Instant::now() + Duration::from_secs(1);
+        while state.is_native_geometry_request_pending(newer) && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!state.is_native_geometry_request_pending(newer));
+        assert!(state.is_native_geometry_request_pending(older));
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            result_rx.try_recv().is_err(),
+            "repeated reads of B's frame must not acknowledge activation while A stays pending"
+        );
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coordinator result");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&result, Err(error) if error.contains("旧的窗口几何请求")),
+            "expected explicit unresolved-old-request failure, got {result:?}"
+        );
+        assert!(elapsed >= Duration::from_millis(450), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+        handle.join().unwrap();
+        assert!(
+            state.is_native_geometry_request_pending(older),
+            "A must remain pending when only the same frame was observed"
+        );
+        assert_eq!(state.settings.get().frame, Some(initial.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(initial)
+        );
+        assert!(shared.lock().unwrap().applied.is_empty());
+    }
+
+    #[test]
+    fn shared_target_activation_succeeds_after_independent_readback_and_reachability() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        let offscreen_target = PixelRect {
+            x: 6000.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let reachable = PixelRect {
+            x: 120.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let initial = frame_for_rect(
+            PixelRect {
+                x: 40.0,
+                y: 40.0,
+                width: 700.0,
+                height: 900.0,
+            },
+            2.0,
+        );
+        state.geometry.flush_frame(initial.clone());
+        let older = state
+            .register_native_geometry_request(&offscreen_target, &GeometryApplyResult::default())
+            .unwrap();
+        let newer = state
+            .register_native_geometry_request(&offscreen_target, &GeometryApplyResult::default())
+            .unwrap();
+        let shared = Arc::new(Mutex::new(TestGeometryState::new(offscreen_target, 2.0)));
+        let generation = state.next_geometry_generation();
+        let coordinator_state = Arc::clone(&state);
+        let coordinator_window = Arc::clone(&shared);
+        let (result_tx, result_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut io = TestActivationIo::new(&coordinator_window);
+            let result = run_activation_geometry_coordination(
+                &mut io,
+                &coordinator_state,
+                generation,
+                ActivationGeometryPlan::AdoptActual {
+                    fallback_target: Some(reachable),
+                },
+                true,
+            );
+            let _ = result_tx.send(result);
+        });
+        let wait_until = Instant::now() + Duration::from_secs(1);
+        while state.is_native_geometry_request_pending(newer) && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!state.is_native_geometry_request_pending(newer));
+        assert!(state.is_native_geometry_request_pending(older));
+        thread::sleep(Duration::from_millis(60));
+        assert!(result_rx.try_recv().is_err());
+        assert_eq!(state.settings.get().frame, Some(initial.clone()));
+
+        // Moving the actual window to a distinct frame is independent
+        // evidence; repeating the old frame alone never was.
+        {
+            let mut window = shared.lock().unwrap();
+            window.rect = reachable;
+            window.scale = 2.0;
+        }
+        state.notify_geometry_event();
+        thread::sleep(Duration::from_millis(70));
+        assert!(state.is_native_geometry_request_pending(older));
+        assert!(result_rx.try_recv().is_err());
+        {
+            let mut window = shared.lock().unwrap();
+            window.rect = offscreen_target;
+            window.scale = 2.0;
+        }
+        state.notify_geometry_event();
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coordinator result");
+        assert_eq!(result, Ok(ActivationReport { focused: true }));
+        handle.join().unwrap();
+        assert!(!state.has_pending_native_geometry_requests());
+        let final_frame = frame_for_rect(reachable, 1.5);
+        assert_eq!(state.settings.get().frame, Some(final_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(final_frame)
+        );
+        let final_window = shared.lock().unwrap();
+        assert_eq!(final_window.rect, reachable);
+        assert_eq!(final_window.scale, 1.5);
+        assert_eq!(final_window.applied, vec![reachable]);
+    }
+
+    #[test]
+    fn partial_late_old_geometry_after_requests_completed_is_rejected_and_manual_return_still_saves(
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        let old_target = PixelRect {
+            x: 6000.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let newer_target = PixelRect {
+            x: 180.0,
+            y: 140.0,
+            width: 760.0,
+            height: 940.0,
+        };
+        let initial = frame_for_rect(
+            PixelRect {
+                x: 40.0,
+                y: 40.0,
+                width: 700.0,
+                height: 900.0,
+            },
+            2.0,
+        );
+        state.geometry.flush_frame(initial);
+        let old_request = state
+            .register_native_geometry_request(&old_target, &GeometryApplyResult::default())
+            .unwrap();
+        let newer_request = state
+            .register_native_geometry_request(&newer_target, &GeometryApplyResult::default())
+            .unwrap();
+        assert!(state.resolve_native_geometry_requests(Some((old_target, 1.0))));
+        assert!(state.resolve_native_geometry_requests(Some((newer_target, 2.0))));
+        assert!(!state.is_native_geometry_request_pending(old_request));
+        assert!(!state.is_native_geometry_request_pending(newer_request));
+        assert!(!state.has_pending_native_geometry_requests());
+        let confirmed_frame = frame_for_rect(newer_target, 2.0);
+        state.geometry.flush_frame(confirmed_frame.clone());
+
+        let mixed_new_pos_old_size = (
+            PixelRect {
+                x: newer_target.x,
+                y: newer_target.y,
+                width: old_target.width,
+                height: old_target.height,
+            },
+            2.0,
+        );
+        let mixed_old_pos_new_size = (
+            PixelRect {
+                x: old_target.x,
+                y: old_target.y,
+                width: newer_target.width,
+                height: newer_target.height,
+            },
+            2.0,
+        );
+        let old_dpi_with_new_rect = (newer_target, 1.0);
+        let partial_samples = [
+            mixed_new_pos_old_size,
+            mixed_old_pos_new_size,
+            old_dpi_with_new_rect,
+        ];
+
+        // Even though A and B already left the pending list, a stale frame
+        // already queued in the saver is invalidated by each rejected partial
+        // production event and cannot survive the delayed save.
+        for sample in partial_samples {
+            let queued_epoch = state.current_geometry_event_epoch();
+            state
+                .geometry
+                .queue_event(frame_for_rect(sample.0, sample.1), queued_epoch);
+            assert!(
+                state.validated_event_geometry(Some(sample)).is_none(),
+                "sample {sample:?} baseline {:?}",
+                state.settings.get().frame
+            );
+            thread::sleep(Duration::from_millis(320));
+            assert_eq!(state.settings.get().frame, Some(confirmed_frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path.clone())).get().frame,
+                Some(confirmed_frame.clone())
+            );
+        }
+
+        // Close/exit force refresh also revalidates the partial sample and
+        // drops an already queued stale frame without writing old geometry.
+        for sample in partial_samples {
+            let queued_epoch = state.current_geometry_event_epoch();
+            state
+                .geometry
+                .queue_event(frame_for_rect(sample.0, sample.1), queued_epoch);
+            sync_persist_geometry_sample(&state, Some(sample));
+            assert_eq!(state.settings.get().frame, Some(confirmed_frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path.clone())).get().frame,
+                Some(confirmed_frame.clone())
+            );
+        }
+
+        // A new accepted manual geometry establishes a fresh confirmation
+        // boundary; dragging back to old historical position/size/DPI later
+        // must still be saved.
+        let elsewhere = (
+            PixelRect {
+                x: 420.0,
+                y: 280.0,
+                width: 820.0,
+                height: 980.0,
+            },
+            1.5,
+        );
+        let (elsewhere_frame, elsewhere_epoch) = state
+            .validated_event_geometry(Some(elsewhere))
+            .expect("manual move after confirmed requests accepted");
+        state
+            .geometry
+            .queue_event(elsewhere_frame.clone(), elsewhere_epoch);
+        state.geometry.flush();
+        assert_eq!(state.settings.get().frame, Some(elsewhere_frame.clone()));
+
+        let historical = (old_target, 1.0);
+        let (historical_frame, historical_epoch) = state
+            .validated_event_geometry(Some(historical))
+            .expect("manual return to historical geometry accepted after new boundary");
+        state
+            .geometry
+            .queue_event(historical_frame.clone(), historical_epoch);
+        thread::sleep(Duration::from_millis(320));
         assert_eq!(
             SettingsStore::load(Some(settings_path)).get().frame,
             Some(historical_frame)

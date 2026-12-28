@@ -154,6 +154,7 @@
 - **阶段 2.6 第五轮收尾（`f82e2c9` 基线，两项 P1）**：Windows 预定义注册表句柄按 WinSDK 在 64 位符号扩展；生产 `path_key_checked` 以共享 Windows 词法键和严格宿主规范化统一普通/扩展 UNC、共享根、缺失尾段、大小写与目录别名，并在路径身份无法确认时于创建 WebView2 前拒绝且失败关闭。几何提交新增原生请求跟踪器，旧 worker 到达 300ms 等待上限退出不等于旧请求已确认；后台激活协调在 600ms 内等待请求被实际读回匹配、同步取消或后续已确认操作覆盖，否则明确失败且不落盘。详见 6.2.7 与 README「阶段 2.6 第五轮收尾（两项 P1）」。
 - **阶段 2.6 第六轮收尾（`432b0fa` 基线，P1-2 剩余两条生产路径）**：恢复协调器与 `confirm_activation_recovery` 不再把窗口位于其他可达位置当作恢复请求已确认，只有请求从 tracker 被实际读回/取消/覆盖清除后才持久化并回执，期限耗尽明确失败且保留挂起记录；Moved/Resized 与关闭/退出同步保存统一经挂起请求、陈旧目标/读回与事件代次校验，延迟保存和强制刷新再次验证代次，受信确认持久化保持正常保存手动移动/缩放。详见 6.2.8 与 README「阶段 2.6 第六轮收尾（P1-2 生产路径）」。
 - **阶段 2.6 第七轮收尾（`62b51e7` 基线，P1-2 剩余两条问题）**：请求确认只移除与本次实际读回完整匹配的单个请求，不再因较小 ID 或较新 B 已确认而清除未确认 A；A 挂起时激活继续有界等待并在全部请求结束后重新确认实际可达几何。挂起旧请求存在时，Moved/Resized 与关闭/退出刷新拒绝混合位置/尺寸及旧 DPI 部分读回并递增事件代次丢弃已排队旧帧；短期重复抑制样本在合法手动几何被接受后清空，使手动拖回历史请求几何仍可保存。详见 6.2.9 与 README「阶段 2.6 第七轮收尾（P1-2 剩余两条问题）」。
+- **阶段 2.6 第八轮收尾（`c23890f` 基线，P1-2 剩余两条问题）**：`resolve_native_geometry_requests` 消费观察并拒绝同一实际帧对同目标／容差重叠旧请求的二次确认，仅独立新观察、取消或原生顺序可清除挂起记录；`CompletedGeometryFence` 在请求移出待确认列表后继续按轴与旧 DPI 拦截晚到部分几何，拒绝事件递增代次使排队旧帧在延迟／Flush／Stop 与关闭退出强制刷新时丢弃，合法新手动几何建立新边界后才清除围栏并保留手动返回历史几何。详见 6.2.10 与 README「阶段 2.6 第八轮收尾（P1-2 剩余两条问题）」。
 
 ## 2. 数据兼容方案
 
@@ -555,6 +556,26 @@ swift test
 
 - **未解决问题/限制**：Windows 真实 WebView2／策略／UNC／ACL 实机、Linux 桌面、macOS Intel 及需辅助功能授权的交互仍未执行；当前停在阶段 2.6 等待复审，阶段 3、打包、发布与合并 `main` 待用户另行批准。
 
+### 6.2.10 阶段 2.6 第八轮收尾（P1-2 剩余两条问题，本地 macOS Apple Silicon 已实际执行；CI 以推送后记录为准）
+
+- **范围与基线**：以 `codex/cross-platform-ui` 的 `c23890fc22f86b97f7024e3b0b12fe2203ca1dd3` 为基线；P1-1 不改代码，Windows 实机待验。本轮仅修复重复读取同一帧不得确认另一个同目标／容差重叠旧请求，以及请求确认并移出待确认列表后晚到的部分旧几何仍需拦截，保持 JSON v1、Swift 原实现、真实用户数据、阶段 3 与发布行为不变。
+- **重复帧只消费一次**：`desktop.rs` 的 `NativeGeometryRequestTracker` 增加 `consumed_observation: Option<(PixelRect, f64, u64)>`。一次实际读回确认一个待确认请求后记录其完整帧与请求 ID；之后轮询或事件处理器再次读到相同矩形／DPI 时，仅可确认提交于该证据之后（ID 更大）的新请求，目标相同或容差重叠的较旧挂起请求保持不变。只有读到与已消耗帧不同（`observations_equal` 之外）的实际帧才清除该边界，旧请求的独立后续证据才可确认；超时仍由原 `wait_for_pending_native_geometry_requests`／协调器明确失败，成功前继续重新读取实际可达窗口并保存其位置、大小与 DPI。
+- **轴级围栏与确认边界**：`resolve_native_geometry_requests` 为每个完成请求记录 `CompletedGeometryFence { target, expected_position, expected_size, observed }`（有界 32 条）。`validated_event_geometry` 读取当前已持久化 `settings` frame 作为基线：即使待确认列表已空，也拒绝与旧请求目标位置轴相同而尺寸取当前基线、位置取当前基线而尺寸取旧目标、完整旧目标，以及当前矩形伴随旧请求观察 DPI 的读回；读取基线本身的重复事件是无操作并保留围栏。拒绝分支递增 `geometry_event_epoch`，因此已用旧 epoch 入队的帧在 `GeometrySaver` 250ms 延迟到期、`Flush`、`Stop` 以及关闭／退出 `sync_persist_geometry_sample` 强制刷新时全部丢弃。只有通过校验的新手动几何才清空 `stale_samples` 与 `completed_fences`，以操作顺序建立新的确认边界，手动移开后拖回／缩放回历史坐标、尺寸与 DPI 仍可保存并重启恢复。
+- **自动化结果**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets` 通过，本地 Rust **196** 项（`desktodo-contracts` 9、`desktodo-core` 17、`desktodo-storage-json` 39、`desktodo-desktop` 131；0 failed/ignored；Windows-only FFI 单测由 Windows CI 实跑）；前端 `tsc --noEmit`、Vitest **83** 项与正常非注入 Vite／Tauri debug 构建通过；Swift 原实现未改动，此前 `swift test` **49** 项、`.build/debug/DeskTodo --self-test` **351** 项保持。
+
+| 验证项 | 平台与桌面环境 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| 同目标／容差重叠 A、B：只送 B 完成帧后重复轮询与重复事件 | 本地自动化（macOS Apple Silicon） | **通过** | `repeated_same_frame_with_same_or_overlapping_targets_confirms_only_one_request`：B 可结束、A 保持挂起；相同帧重复 `resolve` 与事件均不确认 A；不同实际帧后 A 才可确认 |
+| 同目标旧请求仅重复读到新帧：次实例不得成功并在限期失败 | 本地自动化（注入 IO，macOS Apple Silicon） | **通过** | `activation_fails_when_shared_target_older_request_only_repeats_newer_frame`：B 结束、A 保持挂起，80ms 无成功回执；约 600ms 内返回含「旧的窗口几何请求」错误，内存／`SettingsStore::load` 保持 initial，窗口未应用几何 |
+| 同目标旧请求收到独立读回并最终重新可达 | 本地自动化（注入 IO，macOS Apple Silicon） | **通过** | `shared_target_activation_succeeds_after_independent_readback_and_reachability`：移动到不同实际帧再返回后 A 才确认；随后离屏窗口恢复至可达目标 `@1.5` 并保存，窗口、内存与落盘 frame/DPI 一致 |
+| A、B 均已移出待确认列表并保存 B 后的混合旧几何／旧 DPI、延迟与关闭退出刷新 | 本地自动化（macOS Apple Silicon） | **通过** | `partial_late_old_geometry_after_requests_completed_is_rejected_and_manual_return_still_saves`：B 位置＋A 尺寸、A 位置＋B 尺寸、B 矩形配旧 DPI 经事件校验均拒绝；已排队旧帧经 320ms 延迟与 `sync_persist_geometry_sample` 强制刷新均不覆盖内存／`settings.json` |
+| 新手动确认边界后返回历史位置、尺寸与旧 DPI | 本地自动化（macOS Apple Silicon） | **通过** | 同上测试及 `manual_move_away_and_back_to_historical_requested_geometry_is_saved`：手动移开 C 保存后拖回历史几何经延迟 320ms 与重启读回均为历史 frame |
+| 既有 A 挂起期间部分旧帧与完整 A 重复事件回归 | 本地自动化（macOS Apple Silicon） | **通过** | `partial_late_old_geometry_is_rejected_while_old_request_pending_and_on_close`、`newer_request_confirmation_keeps_older_pending_and_saves_only_final_reachable_frame`、`older_request_never_confirmed_fails_activation_even_after_newer_confirms_and_window_reachable`、`late_window_events_after_failure_do_not_overwrite_confirmed_settings_but_manual_saves` 等全部通过 |
+| 真实 Tauri WebView 重复启动／退出接力／持续拒绝／只读预览回归 | macOS Apple Silicon 桌面会话，macOS 26.7.2，真实 Tauri WebView，`/tmp/desktodo-35-final` | **通过** | `duplicate_primary` exit 0（1167ms，frame `(3032,116,752,1240,@2)`）；`review27_duplicate_batch` 258/235/229ms 全 exit 0 且 frame 保持；`exit_restart` A/B 均 exit 0 可见、locks acquirable、runtime 仅解锁 lock；`continuous_failure` exit 1（3325ms，136 合法帧被拒）；只读预览树 6 项零写入、默认目录不存在、safe settings dark/1.25/frame 重启一致 |
+| Windows 普通账户真实 WebView2／策略／UNC／ACL／路径别名／文件替换／最小化与拔屏重复启动；Linux 真实图形桌面；macOS Intel；macOS 真实鼠标最小化／物理拔屏／跨 DPI 拖动／托盘／物理快捷键 | Windows 10/11、Linux 图形会话（X11/Wayland，含无托盘）、macOS Intel 与 macOS 桌面会话 | **未执行** | 无对应真机或桌面会话／辅助功能授权；本轮只改 `desktop.rs`，P1-1 Windows FFI／UNC 由三平台 CI 编译执行但不等同实机验证；交付后停阶段 2.6 待复审 |
+
+- **未解决问题/限制**：Windows 真实 WebView2／策略／真实 UNC／ACL、Linux 桌面、macOS Intel 及需辅助功能授权的交互仍未执行；本轮未修改 `paths.rs`，P1-1 保持代码复审通过；当前停在阶段 2.6 等待复审，阶段 3、打包、发布与合并 `main` 待用户另行批准。
+
 ### 6.3 界面验收清单
 
 - 保留日记、月日志、未来日志、合集、索引；页面内标签切换不弹多余窗口。
@@ -609,7 +630,7 @@ pnpm --filter desktop-sticky-note tauri:build:debug
 - `macos-15-intel`（Intel 运行器；Apple Silicon 运行器暂不可用，相关结果待验收、不标记通过）：Swift build/test/self-test + Rust workspace 测试 + React 测试/构建 + Tauri debug 构建。
 - `windows-latest`：Rust workspace 测试 + React 测试/构建 + Tauri debug 构建（真实桌面托盘/快捷键/多显示器/DPI 交互待人工验收）。
 - `ubuntu-latest`：安装 WebKitGTK 4.1 等依赖后运行 Rust workspace 测试 + React 测试/构建 + Tauri debug 构建（真实桌面托盘/快捷键/多显示器/DPI 交互与无托盘降级待人工验收）。
-- 本地开发会话仅能直接运行 macOS 命令；远程运行器结果以 GitHub Actions 实际记录为准，本地不将未执行的平台标记为通过。阶段 2.5/2.6 的真实窗口冒烟仅在本地 macOS 执行，未作为三平台桌面交互验收；平台专属 UI 冒烟、托盘/快捷键/多显示器/DPI 自动交互保留后续真实桌面人工验收（步骤见 README 与 6.2.3）。阶段 2.6 第七轮收尾后的本地自动化结果：Rust 192 项（desktop 127，另有 Windows-only FFI 单测由 Windows CI 执行）、Vitest 83 项、Swift 49/self-test 351；三平台 CI 以推送后 GitHub Actions 记录为准。
+- 本地开发会话仅能直接运行 macOS 命令；远程运行器结果以 GitHub Actions 实际记录为准，本地不将未执行的平台标记为通过。阶段 2.5/2.6 的真实窗口冒烟仅在本地 macOS 执行，未作为三平台桌面交互验收；平台专属 UI 冒烟、托盘/快捷键/多显示器/DPI 自动交互保留后续真实桌面人工验收（步骤见 README 与 6.2.3）。阶段 2.6 第八轮收尾后的本地自动化结果：Rust 196 项（desktop 131，另有 Windows-only FFI 单测由 Windows CI 执行）、Vitest 83 项、Swift 49/self-test 351；三平台 CI 以推送后 GitHub Actions 记录为准。
 
 ## 7. 潜在风险
 
