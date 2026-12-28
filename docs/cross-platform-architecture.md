@@ -619,6 +619,30 @@ swift test
 
 - **未解决问题/限制**：Windows 真实 WebView2／策略／真实 UNC／ACL、Linux 桌面、macOS Intel 及需辅助功能授权的交互仍未执行；本轮未修改 `paths.rs`，P1-1 保持代码复审通过；当前停在阶段 2.6 等待独立复审，阶段 3、打包、发布与合并 `main` 待用户另行批准。
 
+### 6.2.13 阶段 2.6 第十一轮收尾（macOS 窗口几何原生手势来源，本地 Apple Silicon 已实际执行；CI 以推送后记录为准）
+
+- **范围与基线**：以 `codex/cross-platform-ui` 的 `13eab44738ba68a1174a4451441b834b95795ca8` 为基线，修复提交 `42e60d28741a44dfa2851d280fa553836e4b61c7`。本轮只收尾 macOS 窗口几何保存；Windows/Linux 暂不纳入本轮修复与验收，P1-1、Intel Mac 真机待验；保持 JSON v1、Swift 原实现、真实 Swift 用户数据、阶段 3、打包、发布与 `main` 不变。
+- **主窗口原生手势来源**：新增 `macos_geometry_gesture.rs` 并在 `initialize` 主窗口创建后安装 AppKit 通知观察者：`NSWindowWillMoveNotification` 启动 Move、`NSWindowWillStartLiveResizeNotification` 启动 Resize；`NSWindowDidMoveNotification`／`NSWindowDidResizeNotification`／`NSWindowDidChangeBackingPropertiesNotification` 更新主窗口最新物理 frame 与 DPI（`NSWindow.frame`、contentView `NSView.frame`、`backingScaleFactor`、主屏高度，与 Tao `outer_position`／`inner_size`／`scale_factor` 对齐）；`NSWindowDidEndLiveResizeNotification`、本地 `LeftMouseUp`／`MouseCancelled` 监视器和 `complete_released_gesture_if_needed` 兜底（仅对已由 AppKit 启动且主窗口号匹配的 active 手势、在按键全松开时用同一窗口实际 frame 完成）负责结束。所有采样与完成均按 `windowNumber` 过滤，其他窗口/别处鼠标事件不会启动或授权。移除 macOS `CGEventSourceButtonState`，Windows/Linux 原有全局按键实现不改。
+- **验证与一次性放行**：`UserWindowGestureTracker` 活动阶段仅接受与最新原生 frame `observations_equal` 的样本，存在 active 或已释放待投递 final 时非匹配样本直接判为冲突；冲突在生产与严格刷新入口都拒绝，不落入“novel strict event”接受分支。松键时若最终帧已在活动期接受过则不保留释放放行；否则只保留一个 completed final，成功校验并接受后才记录 `last_authorized` 或消费 completed（被 pending 请求匹配、被围栏拒绝或恢复中都不消费）。消费后重复相同矩形／DPI 仍由 `stale_samples`、`completed_fences` 与基线拒绝。第十轮 `GeometrySaver` 的授权 token、`DiscardUntrusted`、`accepted_geometry` 基线与 `sync_persist_geometry_sample` 强制刷新路径保持，活动拖动期间旧事件拒绝不会丢弃已入队 C。
+- **自动化结果**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets` 通过，本地 Rust **209** 项（`desktodo-contracts` 9、`desktodo-core` 17、`desktodo-storage-json` 39、`desktodo-desktop` 144；0 failed/ignored；Windows-only FFI 单测由 Windows CI 实跑）；前端 `tsc --noEmit`、Vitest **83** 项与正常非注入 Vite／Tauri debug 构建通过；Swift 原实现未改动，此前 `swift test` **49** 项、`.build/debug/DeskTodo --self-test` **351** 项保持。
+
+| 验证项 | 平台与桌面环境 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| C 已入队、磁盘仍 B（同步点确认），注入 C 位置＋A 旧尺寸／A 旧位置＋C 尺寸／C 矩形＋A 旧 DPI；活动主窗口 Move 与 Resize；延迟保存、Flush、Stop、关闭/退出同步刷新 | 本地自动化（macOS Apple Silicon） | **通过** | `queued_legal_move_c_survives_late_mixed_geometry_during_active_main_gesture`：Move/Resize × 三类旧样本 × 四类保存路径，拒绝后内存／`settings.json`／重新加载均保留 C；`queued_legal_move_c_survives_late_mixed_geometry_and_old_dpi` 继续通过 |
+| 无关鼠标／其他窗口、主窗口真实拖动或缩放进行中晚到旧原生读回；旧帧不得保存；旧请求已确认后重复相同矩形和 DPI 不入队 | 本地自动化（macOS Apple Silicon） | **通过** | `native_main_window_gesture_rejects_unrelated_and_overlapping_old_readbacks`：其他窗口手势不启动主窗口；主窗口 Move/Resize 活动期旧完整/混合/旧 DPI/无关样本在生产及严格入口均拒绝，当前帧入队并在旧拒绝后保留；消费后重复 C 与 A 均拒绝 |
+| 一次拖回历史位置或缩回历史尺寸，最终帧在松键后到达；B（原生恢复）与 C（手动移动）两基线共四组 | 本地自动化（macOS Apple Silicon） | **通过** | `released_native_gesture_final_frame_saves_historical_axis_from_native_and_moved_baselines`：中间帧后松键，生产入口接受一次最终帧；另一轴保持，内存／`settings.json`／重新加载一致，重复投递被拒；`released_native_final_saves_once_via_close_refresh_and_rejects_active_old_refresh` 覆盖严格同步刷新的一次性消费 |
+| 保留仅 DPI 变化回归：同目标／容差重叠只改 DPI 不确认 A；A 未确认时激活有界失败；独立位置／尺寸证据后保存实际 DPI | 本地自动化（注入 IO，macOS Apple Silicon） | **通过** | `dpi_only_updates_do_not_confirm_same_or_overlapping_older_requests`、`activation_fails_when_only_dpi_changes_after_shared_target_newer_confirmation`、`dpi_only_update_does_not_confirm_older_request_but_later_evidence_saves_actual_dpi` 全部通过 |
+| 既有回归：活动/非活动返回历史轴、手动移开返回、旧请求 >300ms 生效、重复 C 正向对照与旧重复读回 | 本地自动化（macOS Apple Silicon） | **通过** | `verified_user_gesture_saves_direct_historical_axis_from_native_and_moved_baselines`、`direct_manual_return_to_historical_axis_saves_with_completed_request_fences`、`manual_move_away_and_back_...`、`duplicate_old_readback_...` 等全部通过 |
+| 正常非注入构建启动与重启读回 | macOS Apple Silicon（26.7.2 / 25G332，Apple M4 arm64），独立测试数据目录 `/tmp/desktodo-38-final/normal-commit/data` | **通过（补充记录）** | `pnpm --filter desktop-sticky-note tauri:build:debug`，二进制 SHA-256 `68b99e01ff12a7a21d72323ac565ff5c6530747bbf4f2cc35f9b63f2389d5ed1`；首次启动 CGWindow bounds `(X=1516,Y=58,W=376,H=620)`（点）对应 physical `(3032,116,752,1240,@2)`，`settings.json` 一致；重启一致；可见时重复启动次进程 exit 0（223ms）主进程存活 |
+| Apple Silicon 真实鼠标一次拖回历史位置／缩回历史尺寸 | macOS 桌面会话（Mi Monitor 主屏 1920×1080@60 逻辑 / 2.0 backing；Color LCD Retina backing 2.0） | **待验** | 缺少真实鼠标操作及辅助功能／事件发布权限：`AXIsProcessTrusted=false`、`CGPreflightPostEventAccess=false`、System Events UI elements enabled=false；未执行真实标题栏拖动或边缘缩放 |
+| Apple Silicon 真实鼠标最小化后重复启动 | 同上 | **待验** | 缺少真实鼠标最小化与辅助功能授权；仅完成可见状态重复启动补充记录，不能替代该行 |
+| Apple Silicon 物理拔屏后恢复 | 同上（Mi Monitor 外接、Color LCD 内建） | **待验** | 需要人工物理拔掉外接屏后再启动；当前未执行物理拔屏 |
+| Apple Silicon 跨物理 DPI 拖动 | 同上 | **待验** | 当前两块显示器 backing scale 均为 2.0，缺少不同缩放比例物理显示器，且缺少真实鼠标拖动能力 |
+| Apple Silicon 托盘与物理快捷键 | 同上 | **待验** | 缺少真实鼠标／物理键盘及辅助功能、事件发布权限；未执行真实托盘点击与物理按键测试 |
+| Windows / Linux 本轮验收、macOS Intel 真机 | 对应平台 | **未执行** | Windows/Linux 本轮明确不纳入；Intel Mac CI 已通过、真机待验 |
+
+- **未解决问题/限制**：五项 Apple Silicon 实机交互因缺少真实输入/辅助功能权限、物理拔屏操作或不同 DPI 显示器均标待验，辅助性正常构建启动/重启记录不等同于真实鼠标验收；Windows/Linux 不改不验收，P1-1 保持代码复审状态；当前停在阶段 2.6 等待独立复审，阶段 3、打包、发布与合并 `main` 待用户另行批准。
+
 ### 6.3 界面验收清单
 
 - 保留日记、月日志、未来日志、合集、索引；页面内标签切换不弹多余窗口。
