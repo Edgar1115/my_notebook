@@ -583,11 +583,16 @@ dependencies = [
 name = "desktodo-desktop"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "chrono",
+ "core-graphics",
  "desktodo-contracts",
  "desktodo-core",
  "desktodo-storage-json",
  "fs4",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",

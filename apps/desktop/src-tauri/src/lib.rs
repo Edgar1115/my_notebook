@@ -1,6 +1,8 @@
 pub mod adapters;
 pub mod commands;
 pub mod desktop;
+#[cfg(target_os = "macos")]
+mod macos_geometry_gesture;
 mod secure_fs;
 pub mod settings;
 pub mod single_instance;
