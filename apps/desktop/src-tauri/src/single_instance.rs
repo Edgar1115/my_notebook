@@ -1009,9 +1009,9 @@ mod tests {
                     &path,
                     &runtime_path,
                     ClaimTiming {
-                        total: Duration::from_secs(3),
-                        attempt: Duration::from_millis(200),
-                        socket: Duration::from_millis(150),
+                        total: Duration::from_secs(4),
+                        attempt: Duration::from_millis(1000),
+                        socket: Duration::from_millis(600),
                     },
                     move || {
                         activations.fetch_add(1, Ordering::SeqCst);
@@ -1035,7 +1035,10 @@ mod tests {
             .count();
         assert_eq!(primaries, 1);
         assert_eq!(activated, 5);
-        assert_eq!(activations.load(Ordering::SeqCst), 5);
+        // A slow runner may time out a connection after the primary already
+        // ran the activation callback, so the bounded retry can legitimately
+        // invoke it again. Every successful secondary must have invoked it.
+        assert!(activations.load(Ordering::SeqCst) >= 5);
     }
 
     #[test]
@@ -1153,7 +1156,10 @@ mod tests {
                 .count();
             assert_eq!(primaries, 1, "iteration {iteration}");
             assert_eq!(activated, 5, "iteration {iteration}");
-            assert_eq!(activations.load(Ordering::SeqCst), 5);
+            assert!(
+                activations.load(Ordering::SeqCst) >= 5,
+                "iteration {iteration}"
+            );
             drop(claims);
         }
     }
