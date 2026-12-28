@@ -4539,6 +4539,32 @@ mod tests {
         result
     }
 
+    /// Waits for the background debounce thread to persist an expected frame.
+    /// Polling rather than sleeping a fixed interval keeps the delayed-save
+    /// path under test while tolerating scheduler delays on loaded runners.
+    fn wait_for_persisted_frame(
+        state: &DesktopState,
+        settings_path: &std::path::Path,
+        expected: &WindowFrameState,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let memory = state.settings.get().frame;
+            let disk = SettingsStore::load(Some(settings_path.to_path_buf()))
+                .get()
+                .frame;
+            if memory.as_ref() == Some(expected) && disk.as_ref() == Some(expected) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "expected delayed geometry frame {expected:?} to persist; memory={memory:?}, disk={disk:?}"
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[derive(Clone)]
     struct TestGeometryState {
         rect: PixelRect,
@@ -5461,7 +5487,7 @@ mod tests {
         state
             .geometry
             .queue_event(manual_frame.clone(), manual_epoch);
-        thread::sleep(Duration::from_millis(320));
+        wait_for_persisted_frame(&state, &settings_path, &manual_frame);
         assert_eq!(state.settings.get().frame, Some(manual_frame.clone()));
         assert_eq!(
             SettingsStore::load(Some(settings_path.clone())).get().frame,
@@ -5892,7 +5918,7 @@ mod tests {
         let (back_frame, back_epoch) = accept_user_window_event(&state, (historical, 2.0))
             .expect("manual return to historical geometry accepted");
         state.geometry.queue_event(back_frame.clone(), back_epoch);
-        thread::sleep(Duration::from_millis(320));
+        wait_for_persisted_frame(&state, &settings_path, &historical_frame);
         assert_eq!(state.settings.get().frame, Some(historical_frame.clone()));
         assert_eq!(
             SettingsStore::load(Some(settings_path)).get().frame,
@@ -6296,7 +6322,7 @@ mod tests {
         state
             .geometry
             .queue_event(historical_frame.clone(), historical_epoch);
-        thread::sleep(Duration::from_millis(320));
+        wait_for_persisted_frame(&state, &settings_path, &historical_frame);
         assert_eq!(
             SettingsStore::load(Some(settings_path)).get().frame,
             Some(historical_frame)
@@ -6714,7 +6740,7 @@ mod tests {
         state
             .geometry
             .queue_event(returned_frame.clone(), returned_epoch);
-        thread::sleep(Duration::from_millis(320));
+        wait_for_persisted_frame(&state, &settings_path, &returned_frame);
         assert_eq!(state.settings.get().frame, Some(returned_frame.clone()));
         assert_eq!(
             SettingsStore::load(Some(settings_path.clone())).get().frame,
@@ -6742,7 +6768,7 @@ mod tests {
         state
             .geometry
             .queue_event(returned_frame.clone(), returned_epoch);
-        thread::sleep(Duration::from_millis(320));
+        wait_for_persisted_frame(&state, &settings_path, &returned_frame);
         assert_eq!(state.settings.get().frame, Some(returned_frame.clone()));
         assert_eq!(
             SettingsStore::load(Some(settings_path)).get().frame,
@@ -6801,7 +6827,7 @@ mod tests {
         state
             .geometry
             .queue_event(manual_frame.clone(), manual_epoch);
-        thread::sleep(Duration::from_millis(320));
+        wait_for_persisted_frame(&state, &settings_path, &manual_frame);
         assert_eq!(state.settings.get().frame, Some(manual_frame.clone()));
         assert_eq!(
             SettingsStore::load(Some(settings_path.clone())).get().frame,
@@ -6840,7 +6866,7 @@ mod tests {
         state
             .geometry
             .queue_event(manual_frame.clone(), manual_epoch);
-        thread::sleep(Duration::from_millis(320));
+        wait_for_persisted_frame(&state, &settings_path, &manual_frame);
         assert_eq!(state.settings.get().frame, Some(manual_frame.clone()));
         assert_eq!(
             SettingsStore::load(Some(settings_path)).get().frame,
@@ -6938,7 +6964,7 @@ mod tests {
                 .is_none());
             state.geometry.sync_pending();
             assert_eq!(state.settings.get().frame, Some(b_frame.clone()));
-            thread::sleep(Duration::from_millis(320));
+            wait_for_persisted_frame(&state, &settings_path, &c_frame);
             assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
             assert_eq!(
                 SettingsStore::load(Some(settings_path)).get().frame,
@@ -7071,7 +7097,7 @@ mod tests {
             let (frame, token) = accept_user_window_event(&state, (direct, baseline_scale))
                 .expect("verified user gesture direct historical-axis return accepted");
             state.geometry.queue_event(frame.clone(), token);
-            thread::sleep(Duration::from_millis(320));
+            wait_for_persisted_frame(&state, &settings_path, &frame);
             assert_eq!(state.settings.get().frame, Some(frame.clone()));
             assert_eq!(
                 SettingsStore::load(Some(settings_path)).get().frame,
@@ -7138,7 +7164,7 @@ mod tests {
         state.geometry.queue_event(frame.clone(), token);
         state.geometry.sync_pending();
         assert_eq!(state.settings.get().frame, Some(current_frame));
-        thread::sleep(Duration::from_millis(320));
+        wait_for_persisted_frame(&state, &settings_path, &frame);
         assert_eq!(state.settings.get().frame, Some(frame.clone()));
         assert_eq!(
             SettingsStore::load(Some(settings_path)).get().frame,

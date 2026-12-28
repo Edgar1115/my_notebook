@@ -608,9 +608,9 @@ swift test
 
 | 验证项 | 平台与桌面环境 | 结果 | 证据 |
 | --- | --- | --- | --- |
-| 合法 C 已排队未落盘、磁盘仍 B 时注入 C 位置＋A 旧尺寸；延迟保存 | 本地自动化（macOS Apple Silicon） | **通过** | `queued_legal_move_c_survives_late_mixed_geometry_and_old_dpi`：`sync_pending` 同步点确认磁盘／内存仍 B；旧混合经生产事件入口被拒，未授权排队旧帧被淘汰，320ms 延迟后内存、`settings.json` 与重新加载均为 C |
+| 合法 C 已排队未落盘、磁盘仍 B 时注入 C 位置＋A 旧尺寸；延迟保存 | 本地自动化（macOS Apple Silicon） | **通过** | `queued_legal_move_c_survives_late_mixed_geometry_and_old_dpi`：`sync_pending` 同步点确认磁盘／内存仍 B；旧混合经生产事件入口被拒，未授权排队旧帧被淘汰，延迟到期后（轮询等待后台落盘）内存、`settings.json` 与重新加载均为 C |
 | 对称 A 旧位置＋C 尺寸、C 矩形＋旧 DPI；Flush、Stop 与关闭／退出同步刷新恰读旧混合帧 | 本地自动化（macOS Apple Silicon） | **通过** | 同上测试循环三类旧样本，分别验证延迟、`flush`、`shutdown`（Stop）与 `sync_persist_geometry_sample` 强制刷新后均保留 C |
-| 从已确认保存的原生 B 与事件移动保存的 C 出发，真实用户操作一次拖回历史位置／缩回历史尺寸 | 本地自动化（macOS Apple Silicon） | **通过** | `verified_user_gesture_saves_direct_historical_axis_from_native_and_moved_baselines`：B、C 两种基线 × 位置／尺寸两轴共 4 组均经生产入口在来源证据下接受，320ms 延迟后内存、落盘与重新加载正确 |
+| 从已确认保存的原生 B 与事件移动保存的 C 出发，真实用户操作一次拖回历史位置／缩回历史尺寸 | 本地自动化（macOS Apple Silicon） | **通过** | `verified_user_gesture_saves_direct_historical_axis_from_native_and_moved_baselines`：B、C 两种基线 × 位置／尺寸两轴共 4 组均经生产入口在来源证据下接受，延迟到期后（轮询等待后台落盘）内存、落盘与重新加载正确 |
 | 旧请求首次读回完成确认后重复完全相同读回，无新用户操作；相同矩形／DPI 在验证来源下正向保存 | 本地自动化（macOS Apple Silicon） | **通过** | `duplicate_old_readback_never_enqueues_without_user_source_but_verified_source_saves`：重复生产事件、严格校验与关闭／退出刷新均不入队且设置保持原值；同一矩形／DPI 开启验证用户来源后落盘 |
 | 保留 DPI 回归：同目标／容差重叠仅 DPI 2.0→1.5；有界失败与实际 DPI 成功 | 本地自动化（注入 IO，macOS Apple Silicon） | **通过** | `dpi_only_updates_do_not_confirm_same_or_overlapping_older_requests`、`activation_fails_when_only_dpi_changes_after_shared_target_newer_confirmation`、`dpi_only_update_does_not_confirm_older_request_but_later_evidence_saves_actual_dpi` 全部通过 |
 | 保留既有旧帧回归：C 已落盘后拒晚到旧帧、手动移开再返回、>300ms 生效、等待退出 | 本地自动化（macOS Apple Silicon） | **通过** | `partial_late_old_geometry_after_requests_completed_...`、`manual_move_away_and_back_...`、`activation_adoption_refuses_success_until_late_old_request_after_settle_cap_finishes` 等全部通过 |
