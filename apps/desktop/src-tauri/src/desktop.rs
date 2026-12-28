@@ -47,6 +47,7 @@ const MENU_ID_FONT_RESET: &str = "desktop-font-reset";
 
 const GEOMETRY_DEBOUNCE: Duration = Duration::from_millis(250);
 const GEOMETRY_CONFIRM_TIMEOUT: Duration = Duration::from_millis(450);
+const GEOMETRY_SUPERSEDED_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
 const GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const ACTIVATION_RECOVERY_TIMEOUT: Duration = Duration::from_millis(600);
 const TRAY_TOOLTIP: &str = "Desk Todo";
@@ -253,7 +254,9 @@ pub struct DesktopState {
     tray_pin_item: Mutex<Option<CheckMenuItem<Wry>>>,
     geometry: GeometrySaver,
     geometry_operation: Mutex<()>,
+    geometry_gate: Mutex<()>,
     geometry_generation: AtomicU64,
+    geometry_active_tasks: AtomicU64,
     activation_recovery_active: AtomicBool,
     geometry_event: (Mutex<u64>, Condvar),
     last_monitor_signature: Mutex<Option<Vec<MonitorSignature>>>,
@@ -283,7 +286,9 @@ impl DesktopState {
             tray_pin_item: Mutex::new(None),
             geometry,
             geometry_operation: Mutex::new(()),
+            geometry_gate: Mutex::new(()),
             geometry_generation: AtomicU64::new(0),
+            geometry_active_tasks: AtomicU64::new(0),
             activation_recovery_active: AtomicBool::new(false),
             geometry_event: (Mutex::new(0), Condvar::new()),
             last_monitor_signature: Mutex::new(None),
@@ -767,41 +772,181 @@ fn lock_geometry_operation(state: &Arc<DesktopState>) -> std::sync::MutexGuard<'
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Applies a geometry request and waits for the real readback off the UI
-/// thread. The caller must hold `geometry_operation`. A superseded generation
-/// aborts during the wait so an old target cannot outlive a newer restore.
-fn apply_and_confirm_rect_cancellable(
-    window: &WebviewWindow,
+/// Very short critical section serializing geometry generation changes with
+/// (a) the check before submitting a native window operation, (b) adopting
+/// confirmed actual geometry after activation, and (c) queueing a readback
+/// frame into the settings saver. Never held while waiting for OS geometry
+/// events or while flushing settings to disk.
+fn lock_geometry_gate(state: &Arc<DesktopState>) -> std::sync::MutexGuard<'_, ()> {
+    state
+        .geometry_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct GeometryTaskActivity {
+    state: Arc<DesktopState>,
+}
+
+impl Drop for GeometryTaskActivity {
+    fn drop(&mut self) {
+        self.state
+            .geometry_active_tasks
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Registers a geometry worker before it can submit any native operation so
+/// activation can tell whether older tasks are queued or in flight.
+fn register_geometry_task(state: &Arc<DesktopState>) -> (u64, GeometryTaskActivity) {
+    let _gate = lock_geometry_gate(state);
+    let generation = state.next_geometry_generation();
+    state.geometry_active_tasks.fetch_add(1, Ordering::SeqCst);
+    (
+        generation,
+        GeometryTaskActivity {
+            state: Arc::clone(state),
+        },
+    )
+}
+
+/// Applies a geometry request and confirms its actual readback off the UI
+/// thread. The caller must hold `geometry_operation`. The generation check
+/// and native submission are atomic with respect to activation adoption via
+/// `geometry_gate`; once a native request has been submitted, a superseded
+/// task stays on `geometry_operation` for a bounded settle window so a
+/// coordinating activation observes the final native effect before it reads
+/// and persists geometry. A superseded task never persists.
+fn apply_and_confirm_geometry_with<F, R>(
     state: &Arc<DesktopState>,
     desired: &PixelRect,
     generation: Option<u64>,
-) -> Option<GeometryOutcome> {
-    let apply = apply_rect_parts(window, desired);
-    let deadline = Instant::now() + GEOMETRY_CONFIRM_TIMEOUT;
+    apply: F,
+    mut read_actual: R,
+) -> Option<GeometryOutcome>
+where
+    F: FnOnce() -> GeometryApplyResult,
+    R: FnMut() -> Option<(PixelRect, f64)>,
+{
+    let apply = {
+        let _gate = lock_geometry_gate(state);
+        if state.quitting.load(Ordering::SeqCst)
+            || generation
+                .is_some_and(|generation| !state.is_current_geometry_generation(generation))
+        {
+            return None;
+        }
+        apply()
+    };
+    let submitted_at = Instant::now();
+    let deadline = submitted_at + GEOMETRY_CONFIRM_TIMEOUT;
+    let superseded_settle_deadline =
+        (submitted_at + GEOMETRY_SUPERSEDED_SETTLE_TIMEOUT).min(deadline);
     let mut confirmation =
         GeometryConfirmation::new(desired, apply, deadline, GEOMETRY_POLL_INTERVAL);
     loop {
-        if let Some(generation) = generation {
-            if !state.is_current_geometry_generation(generation)
-                || state.quitting.load(Ordering::SeqCst)
-            {
+        let now = Instant::now();
+        let current = generation
+            .map(|generation| state.is_current_geometry_generation(generation))
+            .unwrap_or(true)
+            && !state.quitting.load(Ordering::SeqCst);
+        if !current {
+            if now >= superseded_settle_deadline {
                 return None;
             }
+            match confirmation.poll(now, &mut read_actual) {
+                GeometryPoll::Ready(_) => return None,
+                GeometryPoll::Pending(duration) => {
+                    let remaining = superseded_settle_deadline.saturating_duration_since(now);
+                    state.wait_geometry_event(duration.min(remaining));
+                }
+            }
+            continue;
         }
-        match confirmation.poll(Instant::now(), &mut || current_rect(window)) {
+        match confirmation.poll(now, &mut read_actual) {
             GeometryPoll::Ready(outcome) => return Some(outcome),
             GeometryPoll::Pending(duration) => state.wait_geometry_event(duration),
         }
     }
 }
 
-fn persist_geometry_outcome(state: &Arc<DesktopState>, outcome: &GeometryOutcome) {
+fn apply_and_confirm_rect_cancellable(
+    window: &WebviewWindow,
+    state: &Arc<DesktopState>,
+    desired: &PixelRect,
+    generation: Option<u64>,
+) -> Option<GeometryOutcome> {
+    apply_and_confirm_geometry_with(
+        state,
+        desired,
+        generation,
+        || apply_rect_parts(window, desired),
+        || current_rect(window),
+    )
+}
+
+fn queue_geometry_frame_if_current(
+    state: &Arc<DesktopState>,
+    generation: Option<u64>,
+    frame: &WindowFrameState,
+) -> bool {
+    let _gate = lock_geometry_gate(state);
     if state.quitting.load(Ordering::SeqCst) {
+        return false;
+    }
+    if let Some(generation) = generation {
+        if !state.is_current_geometry_generation(generation) {
+            return false;
+        }
+    }
+    state.geometry.queue(frame.clone());
+    true
+}
+
+fn persist_geometry_outcome_if_current(
+    state: &Arc<DesktopState>,
+    generation: Option<u64>,
+    outcome: &GeometryOutcome,
+) {
+    let Some(frame) = outcome.frame.as_ref() else {
         return;
+    };
+    if queue_geometry_frame_if_current(state, generation, frame) {
+        state.geometry.flush();
     }
-    if let Some(frame) = outcome.frame.clone() {
-        state.geometry.flush_frame(frame);
+}
+
+#[cfg(test)]
+fn persist_geometry_outcome(state: &Arc<DesktopState>, outcome: &GeometryOutcome) {
+    persist_geometry_outcome_if_current(state, None, outcome);
+}
+
+/// Runs an older geometry task under `geometry_operation`. The generation
+/// check + submission live in `apply_and_confirm_geometry_with`; persistence
+/// is guarded by generation under `geometry_gate` so an activation that
+/// adopted newer actual geometry is never overwritten by a stale task.
+fn run_geometry_task_with<F, R>(
+    state: &Arc<DesktopState>,
+    desired: &PixelRect,
+    generation: u64,
+    apply: F,
+    read_actual: R,
+) -> Result<(), String>
+where
+    F: FnOnce() -> GeometryApplyResult,
+    R: FnMut() -> Option<(PixelRect, f64)>,
+{
+    let _serial = lock_geometry_operation(state);
+    if !state.is_current_geometry_generation(generation) || state.quitting.load(Ordering::SeqCst) {
+        return Ok(());
     }
+    let Some(outcome) =
+        apply_and_confirm_geometry_with(state, desired, Some(generation), apply, read_actual)
+    else {
+        return Ok(());
+    };
+    persist_geometry_outcome_if_current(state, Some(generation), &outcome);
+    outcome.error.map_or(Ok(()), Err)
 }
 
 /// Off-main-thread apply + bounded confirmation + persistence. Never call
@@ -812,19 +957,13 @@ fn apply_and_persist_rect_off_main(
     desired: &PixelRect,
     generation: u64,
 ) -> Result<(), String> {
-    let _serial = lock_geometry_operation(state);
-    if !state.is_current_geometry_generation(generation) || state.quitting.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    let Some(outcome) =
-        apply_and_confirm_rect_cancellable(window, state, desired, Some(generation))
-    else {
-        return Ok(());
-    };
-    if state.is_current_geometry_generation(generation) {
-        persist_geometry_outcome(state, &outcome);
-    }
-    outcome.error.map_or(Ok(()), Err)
+    run_geometry_task_with(
+        state,
+        desired,
+        generation,
+        || apply_rect_parts(window, desired),
+        || current_rect(window),
+    )
 }
 
 fn spawn_background_geometry(name: &'static str, job: impl FnOnce() + Send + 'static) {
@@ -839,10 +978,11 @@ fn spawn_apply_and_persist_rect(
     desired: PixelRect,
     context: &'static str,
 ) {
-    let generation = state.next_geometry_generation();
+    let (generation, activity) = register_geometry_task(state);
     let state = Arc::clone(state);
     let window = window.clone();
     spawn_background_geometry("desktodo-geometry-confirm", move || {
+        let _activity = activity;
         if let Err(error) = apply_and_persist_rect_off_main(&window, &state, &desired, generation) {
             if state.is_current_geometry_generation(generation) {
                 eprintln!("{context}：{error}");
@@ -1564,6 +1704,274 @@ impl Drop for ActivationRecoveryFlag {
     }
 }
 
+fn persist_activation_frame_if_current(
+    state: &Arc<DesktopState>,
+    generation: u64,
+    frame: WindowFrameState,
+) -> bool {
+    if queue_geometry_frame_if_current(state, Some(generation), &frame) {
+        state.geometry.flush();
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeometryAdoption {
+    Fast,
+    Coordinate(Option<u64>),
+}
+
+/// Synchronously makes older geometry tasks stale when no older task is
+/// executing or submitting a native operation. If the gate is busy or an old
+/// task is still registered, activation moves coordination to a background
+/// worker so the UI thread never waits for geometry operations.
+fn try_adopt_geometry_for_activation(
+    state: &Arc<DesktopState>,
+    queued_frame: Option<&WindowFrameState>,
+) -> GeometryAdoption {
+    let _gate = match state.geometry_gate.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return GeometryAdoption::Coordinate(None),
+    };
+    let generation = state.next_geometry_generation();
+    if state.geometry_active_tasks.load(Ordering::SeqCst) > 0 {
+        return GeometryAdoption::Coordinate(Some(generation));
+    }
+    if let Some(frame) = queued_frame {
+        if !state.quitting.load(Ordering::SeqCst) {
+            state.geometry.queue(frame.clone());
+        }
+    }
+    GeometryAdoption::Fast
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ActivationGeometryPlan {
+    /// Re-read actual geometry after older tasks settle and accept it only
+    /// when visible, not minimized and reachable; otherwise recover toward
+    /// the fallback target (or a computed work-area target).
+    AdoptActual { fallback_target: Option<PixelRect> },
+    /// Apply a single target after older tasks settle and confirm the actual
+    /// readback reaches it.
+    ApplyTarget { target: PixelRect },
+}
+
+trait ActivationGeometryIo {
+    fn read_actual(&mut self) -> Option<(PixelRect, f64)>;
+    fn is_visible(&mut self) -> bool;
+    fn is_minimized(&mut self) -> bool;
+    fn monitors(&mut self) -> (Vec<MonitorArea>, Option<usize>);
+    fn apply(&mut self, target: &PixelRect) -> GeometryApplyResult;
+}
+
+struct WindowActivationGeometryIo<'a> {
+    window: &'a WebviewWindow,
+}
+
+impl ActivationGeometryIo for WindowActivationGeometryIo<'_> {
+    fn read_actual(&mut self) -> Option<(PixelRect, f64)> {
+        current_rect(self.window)
+    }
+
+    fn is_visible(&mut self) -> bool {
+        self.window.is_visible().unwrap_or(false)
+    }
+
+    fn is_minimized(&mut self) -> bool {
+        self.window.is_minimized().unwrap_or(false)
+    }
+
+    fn monitors(&mut self) -> (Vec<MonitorArea>, Option<usize>) {
+        monitor_areas_with_primary(self.window)
+    }
+
+    fn apply(&mut self, target: &PixelRect) -> GeometryApplyResult {
+        apply_rect_parts(self.window, target)
+    }
+}
+
+/// Coordinates activation with geometry work that may already be queued or
+/// submitted to the native window system. Older workers hold
+/// `geometry_operation` until their bounded settle window completes; once it
+/// is acquired no older native request remains in flight, and only then may
+/// this worker adopt actual geometry or apply the one recovery target and
+/// persist the final actual readback/DPI.
+fn run_activation_geometry_coordination<I: ActivationGeometryIo>(
+    io: &mut I,
+    state: &Arc<DesktopState>,
+    adopted_generation: u64,
+    plan: ActivationGeometryPlan,
+    focused: bool,
+) -> ActivationResult {
+    let _flag = ActivationRecoveryFlag {
+        state: Arc::clone(state),
+    };
+    let deadline = Instant::now() + ACTIVATION_RECOVERY_TIMEOUT;
+    let mut apply_error: Option<String> = None;
+    let mut target_confirmation: Option<GeometryConfirmation> = None;
+    {
+        let _serial = lock_geometry_operation(state);
+        if state.quitting.load(Ordering::SeqCst) {
+            return Err("主实例正在退出".to_string());
+        }
+        match plan {
+            ActivationGeometryPlan::AdoptActual { fallback_target } => {
+                let visible = io.is_visible();
+                let minimized = io.is_minimized();
+                let geometry = io.read_actual();
+                let (monitors, primary) = io.monitors();
+                if let Some((rect, scale)) =
+                    geometry.filter(|(rect, scale)| valid_geometry_sample(rect, *scale))
+                {
+                    if visible && !minimized && best_monitor_index(rect, &monitors).is_some() {
+                        let frame = frame_for_rect(rect, scale);
+                        let _ =
+                            persist_activation_frame_if_current(state, adopted_generation, frame);
+                        return Ok(ActivationReport { focused });
+                    }
+                }
+                let target = fallback_target
+                    .filter(|rect| best_monitor_index(*rect, &monitors).is_some())
+                    .or_else(|| activation_recovery_target(geometry, &monitors, primary));
+                let Some(target) = target else {
+                    return Err(
+                        "主窗口未在时限内恢复到有效显示器工作区（无法确定有效的显示器工作区）"
+                            .to_string(),
+                    );
+                };
+                let _gate = lock_geometry_gate(state);
+                if state.is_current_geometry_generation(adopted_generation)
+                    && !state.quitting.load(Ordering::SeqCst)
+                {
+                    apply_error = io.apply(&target).combined_error();
+                }
+            }
+            ActivationGeometryPlan::ApplyTarget { target } => {
+                let _gate = lock_geometry_gate(state);
+                if state.is_current_geometry_generation(adopted_generation)
+                    && !state.quitting.load(Ordering::SeqCst)
+                {
+                    let apply_result = io.apply(&target);
+                    apply_error = apply_result.combined_error();
+                    target_confirmation = Some(GeometryConfirmation::new(
+                        &target,
+                        apply_result,
+                        deadline,
+                        GEOMETRY_POLL_INTERVAL,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(mut confirmation) = target_confirmation {
+        loop {
+            if state.quitting.load(Ordering::SeqCst) {
+                return Err("主实例正在退出".to_string());
+            }
+            match confirmation.poll(Instant::now(), &mut || io.read_actual()) {
+                GeometryPoll::Ready(outcome) => {
+                    if let Some(error) = outcome.error.as_deref() {
+                        return Err(format!("主窗口恢复位置未在时限内生效（{error}）"));
+                    }
+                    let visible = io.is_visible();
+                    let minimized = io.is_minimized();
+                    let Some((rect, scale)) = io
+                        .read_actual()
+                        .filter(|(rect, scale)| valid_geometry_sample(rect, *scale))
+                    else {
+                        return Err(
+                            "主窗口恢复位置未在时限内生效（无法读取窗口实际几何）".to_string()
+                        );
+                    };
+                    let (monitors, _) = io.monitors();
+                    if !visible || minimized || best_monitor_index(rect, &monitors).is_none() {
+                        return Err("主窗口未在时限内恢复到有效显示器工作区".to_string());
+                    }
+                    let _ = persist_activation_frame_if_current(
+                        state,
+                        adopted_generation,
+                        frame_for_rect(rect, scale),
+                    );
+                    return Ok(ActivationReport { focused });
+                }
+                GeometryPoll::Pending(duration) => state.wait_geometry_event(duration),
+            }
+        }
+    }
+    loop {
+        let now = Instant::now();
+        let visible = io.is_visible();
+        let minimized = io.is_minimized();
+        let geometry = io.read_actual();
+        let (monitors, _primary) = io.monitors();
+        match activation_reachability_poll(
+            now,
+            deadline,
+            GEOMETRY_POLL_INTERVAL,
+            geometry,
+            &monitors,
+            visible,
+            minimized,
+            state.quitting.load(Ordering::SeqCst),
+            apply_error.as_deref(),
+        ) {
+            ActivationWait::Pending(duration) => state.wait_geometry_event(duration),
+            ActivationWait::Ready(Ok(frame)) => {
+                let _ = persist_activation_frame_if_current(state, adopted_generation, frame);
+                return Ok(ActivationReport { focused });
+            }
+            ActivationWait::Ready(Err(error)) => return Err(error),
+        }
+    }
+}
+
+fn spawn_activation_geometry_coordination(
+    window: &WebviewWindow,
+    state: &Arc<DesktopState>,
+    generation: Option<u64>,
+    plan: ActivationGeometryPlan,
+    focused: bool,
+) -> Result<ActivationStart, String> {
+    state
+        .activation_recovery_active
+        .store(true, Ordering::SeqCst);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let worker_window = window.clone();
+    let worker_state = Arc::clone(state);
+    let spawn_result = thread::Builder::new()
+        .name("desktodo-activation-geometry".into())
+        .spawn(move || {
+            let adopted_generation = match generation {
+                Some(generation) => generation,
+                None => {
+                    let _gate = lock_geometry_gate(&worker_state);
+                    worker_state.next_geometry_generation()
+                }
+            };
+            let mut io = WindowActivationGeometryIo {
+                window: &worker_window,
+            };
+            let result = run_activation_geometry_coordination(
+                &mut io,
+                &worker_state,
+                adopted_generation,
+                plan,
+                focused,
+            );
+            let _ = result_tx.send(result);
+        });
+    if let Err(error) = spawn_result {
+        state
+            .activation_recovery_active
+            .store(false, Ordering::SeqCst);
+        return Err(format!("无法启动窗口几何协调任务：{error}"));
+    }
+    Ok(ActivationStart::Pending(result_rx))
+}
+
 /// Drives apply + bounded reachability confirmation on a background worker.
 /// The target is applied once under the geometry lock; only the actual
 /// readback frame is persisted after it becomes reachable and the generation
@@ -1583,6 +1991,7 @@ fn confirm_activation_recovery(
         if state.quitting.load(Ordering::SeqCst) {
             return Err("主实例正在退出".to_string());
         }
+        let _gate = lock_geometry_gate(state);
         if state.is_current_geometry_generation(generation) {
             apply_rect_parts(window, &target).combined_error()
         } else {
@@ -1612,11 +2021,7 @@ fn confirm_activation_recovery(
         ) {
             ActivationWait::Pending(duration) => state.wait_geometry_event(duration),
             ActivationWait::Ready(Ok(frame)) => {
-                if state.is_current_geometry_generation(generation)
-                    && !state.quitting.load(Ordering::SeqCst)
-                {
-                    state.geometry.flush_frame(frame);
-                }
+                let _ = persist_activation_frame_if_current(state, generation, frame);
                 return Ok(ActivationReport { focused });
             }
             ActivationWait::Ready(Err(error)) => return Err(error),
@@ -1701,31 +2106,67 @@ fn begin_main_window_activation_ready(app: &AppHandle) -> Result<ActivationStart
     let (monitors, primary) = monitor_areas_with_primary(&window);
     let target = match decide_post_show_activation(after_show, intended.get(), &monitors, primary) {
         PostShowActivation::Keep => {
+            if let Some(state) = &state {
+                if let GeometryAdoption::Coordinate(generation) =
+                    try_adopt_geometry_for_activation(state, None)
+                {
+                    let fallback_target = after_show.map(|(rect, _)| rect);
+                    return spawn_activation_geometry_coordination(
+                        &window,
+                        state,
+                        generation,
+                        ActivationGeometryPlan::AdoptActual { fallback_target },
+                        focused,
+                    );
+                }
+            }
             return Ok(ActivationStart::Ready(Ok(ActivationReport { focused })));
         }
         PostShowActivation::RestoreIntended(target) => {
-            // On-screen fast path: the pre-show frame was reachable. The
-            // compositor moved it during show, so restore that single
-            // reachable target asynchronously; the window is already in a
-            // valid work area while that bounded confirmation runs.
             if let Some(state) = &state {
-                spawn_apply_and_persist_rect(
-                    state,
-                    &window,
-                    target,
-                    "重新显示窗口后未能恢复原几何",
-                );
+                match try_adopt_geometry_for_activation(state, None) {
+                    GeometryAdoption::Fast => {
+                        // On-screen fast path: the pre-show frame was
+                        // reachable. Restore that single reachable target
+                        // asynchronously when no older task is pending.
+                        spawn_apply_and_persist_rect(
+                            state,
+                            &window,
+                            target,
+                            "重新显示窗口后未能恢复原几何",
+                        );
+                    }
+                    GeometryAdoption::Coordinate(generation) => {
+                        return spawn_activation_geometry_coordination(
+                            &window,
+                            state,
+                            generation,
+                            ActivationGeometryPlan::ApplyTarget { target },
+                            focused,
+                        );
+                    }
+                }
             }
             return Ok(ActivationStart::Ready(Ok(ActivationReport { focused })));
         }
         PostShowActivation::PersistActual(frame) => {
             // The pre-show frame was stale/off-screen but the platform moved
             // the window into a valid work area on show (or the DPI changed).
-            // Accept and persist the actual readback instead of old
-            // coordinates.
+            // Invalidate older geometry tasks before accepting the actual
+            // readback; if any are queued/submitted, coordinate on a worker.
             if let Some(state) = &state {
-                if !state.quitting.load(Ordering::SeqCst) {
-                    state.geometry.queue(frame);
+                match try_adopt_geometry_for_activation(state, Some(&frame)) {
+                    GeometryAdoption::Fast => {}
+                    GeometryAdoption::Coordinate(generation) => {
+                        let fallback_target = after_show.map(|(rect, _)| rect);
+                        return spawn_activation_geometry_coordination(
+                            &window,
+                            state,
+                            generation,
+                            ActivationGeometryPlan::AdoptActual { fallback_target },
+                            focused,
+                        );
+                    }
                 }
             }
             return Ok(ActivationStart::Ready(Ok(ActivationReport { focused })));
@@ -1885,7 +2326,7 @@ fn perform_reset_window_size(
     window: &WebviewWindow,
     state: &Arc<DesktopState>,
 ) -> Result<(), String> {
-    let generation = state.next_geometry_generation();
+    let (generation, _activity) = register_geometry_task(state);
     let _serial = lock_geometry_operation(state);
     if !state.is_current_geometry_generation(generation) {
         return Err("窗口几何操作已被更新的请求取代".to_string());
@@ -1904,9 +2345,7 @@ fn perform_reset_window_size(
     else {
         return Err("窗口几何操作已被更新的请求取代".to_string());
     };
-    if state.is_current_geometry_generation(generation) {
-        persist_geometry_outcome(state, &outcome);
-    }
+    persist_geometry_outcome_if_current(state, Some(generation), &outcome);
     outcome.error.map_or(Ok(()), Err)
 }
 
@@ -1948,7 +2387,7 @@ fn perform_reset_window_position(
     window: &WebviewWindow,
     state: &Arc<DesktopState>,
 ) -> Result<(), String> {
-    let generation = state.next_geometry_generation();
+    let (generation, _activity) = register_geometry_task(state);
     let _serial = lock_geometry_operation(state);
     if !state.is_current_geometry_generation(generation) {
         return Err("窗口几何操作已被更新的请求取代".to_string());
@@ -1961,9 +2400,7 @@ fn perform_reset_window_position(
         else {
             return Err("窗口几何操作已被更新的请求取代".to_string());
         };
-        if state.is_current_geometry_generation(generation) {
-            persist_geometry_outcome(state, &outcome);
-        }
+        persist_geometry_outcome_if_current(state, Some(generation), &outcome);
         return outcome.error.map_or(Ok(()), Err);
     }
     window
@@ -1982,10 +2419,9 @@ fn perform_reset_window_position(
     };
     match sample {
         Some((rect, scale)) => {
-            if state.is_current_geometry_generation(generation)
-                && !state.quitting.load(Ordering::SeqCst)
-            {
-                state.geometry.flush_frame(frame_for_rect(rect, scale));
+            let frame = frame_for_rect(rect, scale);
+            if queue_geometry_frame_if_current(state, Some(generation), &frame) {
+                state.geometry.flush();
             }
             Ok(())
         }
@@ -3351,5 +3787,340 @@ mod tests {
             assert!(state.activation_recovery_active.load(Ordering::SeqCst));
         }
         assert!(!state.activation_recovery_active.load(Ordering::SeqCst));
+    }
+    #[derive(Clone)]
+    struct TestGeometryState {
+        rect: PixelRect,
+        scale: f64,
+        visible: bool,
+        minimized: bool,
+        monitors: Vec<MonitorArea>,
+        primary: Option<usize>,
+        apply_scale: f64,
+        applied: Vec<PixelRect>,
+    }
+
+    impl TestGeometryState {
+        fn new(rect: PixelRect, scale: f64) -> Self {
+            Self {
+                rect,
+                scale,
+                visible: true,
+                minimized: false,
+                monitors: vec![MonitorArea::new(0.0, 0.0, 1440.0, 900.0, 2.0)],
+                primary: Some(0),
+                apply_scale: 1.5,
+                applied: Vec::new(),
+            }
+        }
+    }
+
+    struct TestActivationIo<'a> {
+        window: &'a Arc<Mutex<TestGeometryState>>,
+        apply_gate: Option<mpsc::Receiver<()>>,
+        apply_entered: Option<mpsc::Sender<()>>,
+    }
+
+    impl<'a> TestActivationIo<'a> {
+        fn new(window: &'a Arc<Mutex<TestGeometryState>>) -> Self {
+            Self {
+                window,
+                apply_gate: None,
+                apply_entered: None,
+            }
+        }
+    }
+
+    impl ActivationGeometryIo for TestActivationIo<'_> {
+        fn read_actual(&mut self) -> Option<(PixelRect, f64)> {
+            let window = self.window.lock().unwrap();
+            Some((window.rect, window.scale))
+        }
+
+        fn is_visible(&mut self) -> bool {
+            self.window.lock().unwrap().visible
+        }
+
+        fn is_minimized(&mut self) -> bool {
+            self.window.lock().unwrap().minimized
+        }
+
+        fn monitors(&mut self) -> (Vec<MonitorArea>, Option<usize>) {
+            let window = self.window.lock().unwrap();
+            (window.monitors.clone(), window.primary)
+        }
+
+        fn apply(&mut self, target: &PixelRect) -> GeometryApplyResult {
+            if let Some(entered) = self.apply_entered.take() {
+                let _ = entered.send(());
+            }
+            if let Some(gate) = self.apply_gate.take() {
+                let _ = gate.recv();
+            }
+            let mut window = self.window.lock().unwrap();
+            let scale = window.apply_scale;
+            window.applied.push(*target);
+            window.rect = *target;
+            window.scale = scale;
+            GeometryApplyResult::default()
+        }
+    }
+
+    #[test]
+    fn activation_adoption_invalidates_queued_old_task_before_it_applies_or_persists() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        let safe_rect = PixelRect {
+            x: 120.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let old_target = PixelRect {
+            x: 6000.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let initial = frame_for_rect(
+            PixelRect {
+                x: 40.0,
+                y: 40.0,
+                width: 700.0,
+                height: 900.0,
+            },
+            2.0,
+        );
+        state.geometry.flush_frame(initial.clone());
+        let shared = Arc::new(Mutex::new(TestGeometryState::new(safe_rect, 2.0)));
+        let old_applied = Arc::new(AtomicBool::new(false));
+        let (old_generation, old_activity) = register_geometry_task(&state);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (start_tx, start_rx) = mpsc::sync_channel::<()>(0);
+        let old_state = Arc::clone(&state);
+        let old_window = Arc::clone(&shared);
+        let old_flag = Arc::clone(&old_applied);
+        let (old_done_tx, old_done_rx) = mpsc::channel();
+        let old_handle = thread::spawn(move || {
+            let _activity = old_activity;
+            ready_tx.send(()).unwrap();
+            let _ = start_rx.recv();
+            let result = run_geometry_task_with(
+                &old_state,
+                &old_target,
+                old_generation,
+                || {
+                    old_flag.store(true, Ordering::SeqCst);
+                    GeometryApplyResult::default()
+                },
+                || {
+                    let window = old_window.lock().unwrap();
+                    Some((window.rect, window.scale))
+                },
+            );
+            let _ = old_done_tx.send(result);
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The old task is queued and paused before submission. Activation
+        // adopts the system-restored actual geometry and invalidates it.
+        let GeometryAdoption::Coordinate(Some(adopted_generation)) =
+            try_adopt_geometry_for_activation(&state, None)
+        else {
+            panic!("active old task must move activation adoption to coordination");
+        };
+        let mut io = TestActivationIo::new(&shared);
+        let result = run_activation_geometry_coordination(
+            &mut io,
+            &state,
+            adopted_generation,
+            ActivationGeometryPlan::AdoptActual {
+                fallback_target: Some(safe_rect),
+            },
+            true,
+        );
+        assert_eq!(result, Ok(ActivationReport { focused: true }));
+        let actual_frame = frame_for_rect(safe_rect, 2.0);
+        assert_eq!(state.settings.get().frame, Some(actual_frame.clone()));
+
+        // Release the old task now; it must observe the newer generation
+        // before submission and never apply or persist its stale target.
+        start_tx.send(()).unwrap();
+        assert_eq!(
+            old_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ok(())
+        );
+        old_handle.join().unwrap();
+        assert!(!old_applied.load(Ordering::SeqCst));
+        assert!(shared.lock().unwrap().applied.is_empty());
+        assert_eq!(shared.lock().unwrap().rect, safe_rect);
+        assert_eq!(state.settings.get().frame, Some(actual_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(actual_frame)
+        );
+    }
+
+    #[test]
+    fn activation_adoption_waits_for_submitted_old_request_and_persists_final_actual_dpi() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let state = DesktopState::new(Some(settings_path.clone()), None, None);
+        let safe_rect = PixelRect {
+            x: 120.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let old_target = PixelRect {
+            x: 6000.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let initial = frame_for_rect(
+            PixelRect {
+                x: 40.0,
+                y: 40.0,
+                width: 700.0,
+                height: 900.0,
+            },
+            2.0,
+        );
+        state.geometry.flush_frame(initial.clone());
+        let shared = Arc::new(Mutex::new(TestGeometryState::new(safe_rect, 2.0)));
+        let (old_generation, old_activity) = register_geometry_task(&state);
+        let (apply_started_tx, apply_started_rx) = mpsc::channel();
+        let (old_done_tx, old_done_rx) = mpsc::channel();
+        let old_state = Arc::clone(&state);
+        let old_window = Arc::clone(&shared);
+        let old_apply_count = Arc::new(AtomicU64::new(0));
+        let old_count = Arc::clone(&old_apply_count);
+        let old_handle = thread::spawn(move || {
+            let _activity = old_activity;
+            let result = run_geometry_task_with(
+                &old_state,
+                &old_target,
+                old_generation,
+                || {
+                    old_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = apply_started_tx.send(());
+                    GeometryApplyResult::default()
+                },
+                || {
+                    let window = old_window.lock().unwrap();
+                    Some((window.rect, window.scale))
+                },
+            );
+            let _ = old_done_tx.send(result);
+        });
+        apply_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old task native request submitted");
+        let adopted_generation = match try_adopt_geometry_for_activation(&state, None) {
+            GeometryAdoption::Coordinate(Some(generation)) => generation,
+            GeometryAdoption::Coordinate(None) => {
+                let _gate = lock_geometry_gate(&state);
+                state.next_geometry_generation()
+            }
+            GeometryAdoption::Fast => {
+                panic!("submitted old task must move activation adoption to coordination")
+            }
+        };
+        let (apply_entered_tx, apply_entered_rx) = mpsc::channel();
+        let (apply_release_tx, apply_release_rx) = mpsc::channel::<()>();
+        let coordinator_state = Arc::clone(&state);
+        let coordinator_window = Arc::clone(&shared);
+        let (result_tx, result_rx) = mpsc::channel();
+        let coordinator_handle = thread::spawn(move || {
+            let mut io = TestActivationIo {
+                window: &coordinator_window,
+                apply_gate: Some(apply_release_rx),
+                apply_entered: Some(apply_entered_tx),
+            };
+            let result = run_activation_geometry_coordination(
+                &mut io,
+                &coordinator_state,
+                adopted_generation,
+                ActivationGeometryPlan::AdoptActual {
+                    fallback_target: Some(safe_rect),
+                },
+                true,
+            );
+            let _ = result_tx.send(result);
+        });
+
+        // The old native request is still submitted/in flight; no success
+        // acknowledgement may be produced yet.
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            result_rx.try_recv().is_err(),
+            "activation ack must wait for the old native operation to settle"
+        );
+
+        // Deliver the late native event for the old target and its old DPI.
+        let late_event_at = Instant::now();
+        {
+            let mut window = shared.lock().unwrap();
+            window.rect = old_target;
+            window.scale = 1.0;
+        }
+        state.notify_geometry_event();
+
+        apply_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coordinator reaches its final fallback apply");
+        assert_eq!(
+            old_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ok(())
+        );
+        old_handle.join().unwrap();
+        assert_eq!(old_apply_count.load(Ordering::SeqCst), 1);
+
+        // The stale task must not have persisted the late old frame; the
+        // coordinator is paused before applying the restored work-area target.
+        assert_eq!(state.settings.get().frame, Some(initial.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path.clone())).get().frame,
+            Some(initial.clone())
+        );
+
+        apply_release_tx.send(()).unwrap();
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coordinator result");
+        assert_eq!(result, Ok(ActivationReport { focused: true }));
+        assert!(
+            Instant::now() >= late_event_at,
+            "ack must not precede the final reachability confirmation after the late event"
+        );
+        coordinator_handle.join().unwrap();
+
+        let final_frame = frame_for_rect(safe_rect, 1.5);
+        assert_eq!(state.settings.get().frame, Some(final_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(final_frame)
+        );
+        let final_window = shared.lock().unwrap();
+        assert_eq!(final_window.rect, safe_rect);
+        assert_eq!(final_window.scale, 1.5);
+        assert_eq!(final_window.applied, vec![safe_rect]);
+    }
+
+    #[test]
+    fn activation_adoption_does_not_block_ui_while_old_geometry_gate_is_held() {
+        let state = DesktopState::new(None, None, None);
+        let (_, activity) = register_geometry_task(&state);
+        let gate = lock_geometry_gate(&state);
+        let started = Instant::now();
+        let adoption = try_adopt_geometry_for_activation(&state, None);
+        assert_eq!(adoption, GeometryAdoption::Coordinate(None));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "main-thread adoption must not wait for a busy geometry gate"
+        );
+        drop(gate);
+        drop(activity);
     }
 }

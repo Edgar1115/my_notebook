@@ -1,6 +1,6 @@
 use desktodo_storage_json::DataMode;
 use std::collections::VecDeque;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -149,20 +149,22 @@ pub(crate) fn directory_path_is_outside_preview(path: &Path, preview_root: &Path
     !is_same_or_inside(&path_key(path), &path_key(preview_root))
 }
 
-/// Linux/Windows WebView default user-data roots, chosen before the main
+/// Linux/Windows/macOS WebView storage policy roots, chosen before the main
 /// WebView is created. Writable modes keep the platform default unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WebViewPlatform {
-    WindowsLinux,
+    Windows,
+    Linux,
     MacOs,
 }
 
-pub(crate) const CURRENT_WEBVIEW_PLATFORM: WebViewPlatform =
-    if cfg!(any(target_os = "windows", target_os = "linux")) {
-        WebViewPlatform::WindowsLinux
-    } else {
-        WebViewPlatform::MacOs
-    };
+pub(crate) const CURRENT_WEBVIEW_PLATFORM: WebViewPlatform = if cfg!(target_os = "windows") {
+    WebViewPlatform::Windows
+} else if cfg!(target_os = "linux") {
+    WebViewPlatform::Linux
+} else {
+    WebViewPlatform::MacOs
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WebViewStoragePlan {
@@ -172,15 +174,17 @@ pub(crate) enum WebViewStoragePlan {
     /// or cache is created for a read-only preview.
     IncognitoDefault,
     /// Windows/Linux read-only previews explicitly place the WebView profile
-    /// outside the preview tree and run in private/incognito mode.
+    /// outside the preview tree and run in private/incognito mode. On Windows
+    /// this path is the final effective directory after WebView2 environment
+    /// variable and registry policy overrides.
     Explicit {
         data_directory: PathBuf,
         incognito: bool,
     },
 }
 
-fn preview_scope_hash(preview_root: &Path) -> String {
-    let hash = fnv1a64(path_key(preview_root).as_bytes());
+fn preview_scope_hash(preview_key: &str) -> String {
+    let hash = fnv1a64(preview_key.as_bytes());
     format!("{hash:016x}")
 }
 
@@ -189,11 +193,13 @@ fn preview_scope_hash(preview_root: &Path) -> String {
 /// chosen root, so a candidate that contains the preview is just as unsafe
 /// as one contained by the preview. The final path is resolved through all
 /// existing symlinks and aliases before this check.
-fn webview_candidate_is_safe(candidate: &Path, preview_root: &Path) -> bool {
-    let candidate_key = path_key(candidate);
-    let preview_key = path_key(preview_root);
-    if is_same_or_inside(&candidate_key, &preview_key)
-        || is_same_or_inside(&preview_key, &candidate_key)
+fn webview_candidate_is_safe_with_keys(
+    candidate: &Path,
+    candidate_key: &str,
+    preview_key: &str,
+) -> bool {
+    if is_same_or_inside(candidate_key, preview_key)
+        || is_same_or_inside(preview_key, candidate_key)
     {
         return false;
     }
@@ -207,15 +213,450 @@ fn webview_candidate_is_safe(candidate: &Path, preview_root: &Path) -> bool {
     }
 }
 
-/// Resolves the WebView storage plan before any window/WebView is created.
-/// Pure inspection: it never creates directories or marker files.
-pub(crate) fn resolve_webview_storage_plan(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WindowsRegistryRoot {
+    Hklm,
+    Hkcu,
+}
+
+impl WindowsRegistryRoot {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hklm => "HKLM",
+            Self::Hkcu => "HKCU",
+        }
+    }
+}
+
+/// Injectable access to the inputs WebView2 uses to replace the
+/// `userDataFolder` passed to `CreateCoreWebView2EnvironmentWithOptions`.
+/// Production uses the Windows environment and registry; tests inject
+/// deterministic configurations without touching the host environment.
+pub(crate) trait WindowsWebView2OverrideSource {
+    fn env(&self, name: &str) -> Option<OsString>;
+    fn registry_user_data_folder(
+        &self,
+        root: WindowsRegistryRoot,
+        app_id: &str,
+    ) -> Result<Option<OsString>, String>;
+    fn aumid(&self) -> Option<String>;
+    fn exe_name(&self) -> Option<String>;
+    fn exe_dir(&self) -> Option<PathBuf>;
+    fn path_key(&self, path: &Path) -> String {
+        path_key(path)
+    }
+}
+
+const WEBVIEW2_OVERRIDE_ENV_VARS: [&str; 5] = [
+    "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+    "WEBVIEW2_USER_DATA_FOLDER",
+    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+    "WEBVIEW2_CHANNEL_SEARCH_KIND",
+    "WEBVIEW2_RELEASE_CHANNELS",
+];
+const WEBVIEW2_USER_DATA_FOLDER_ENV: &str = "WEBVIEW2_USER_DATA_FOLDER";
+const WEBVIEW2_USER_DATA_FOLDER_POLICY: &str =
+    r"Software\Policies\Microsoft\Edge\WebView2\UserDataFolder";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WindowsEffectiveOverride {
+    path: PathBuf,
+    source: String,
+}
+
+fn raw_windows_drive_absolute(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn raw_windows_drive_relative(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || !(bytes[2] == b'\\' || bytes[2] == b'/'))
+}
+
+fn raw_windows_unc_absolute(raw: &str) -> bool {
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+/// Resolves an override path the same way WebView2 interprets a relative
+/// `userDataFolder` (relative to the compiled executable directory). A
+/// drive-relative or root-relative Windows path is ambiguous before launch
+/// and is rejected as unconfirmed.
+fn resolve_windows_override_path(
+    raw: &OsStr,
+    source: &dyn WindowsWebView2OverrideSource,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let text = raw.to_string_lossy();
+    if text.is_empty() {
+        return Err(format!("无法确认 WebView2 实际数据目录：{label} 为空"));
+    }
+    if text.contains('\0') {
+        return Err(format!(
+            "无法确认 WebView2 实际数据目录：{label} 包含非法空字符"
+        ));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() || raw_windows_drive_absolute(&text) || raw_windows_unc_absolute(&text) {
+        return Ok(path.to_path_buf());
+    }
+    if raw_windows_drive_relative(&text) || text.starts_with('\\') || text.starts_with('/') {
+        return Err(format!(
+            "无法确认 WebView2 实际数据目录：{label} 不是可确定的绝对路径"
+        ));
+    }
+    let Some(exe_dir) = source.exe_dir().filter(|dir| dir.is_absolute()) else {
+        return Err(format!(
+            "无法确认 WebView2 实际数据目录：{label} 为相对路径且无法确定程序目录"
+        ));
+    };
+    Ok(exe_dir.join(path))
+}
+
+/// Pure Windows path identity key used by injected tests (and structural
+/// validation): resolves `\\?\` aliases, mixed separators, `.`/`..`, volume
+/// roots, UNC roots, trailing separators and case. Host filesystem aliases
+/// (junctions/symlinks/8.3 names) are resolved by `path_key` in production.
+#[cfg(test)]
+pub(crate) fn windows_path_key(path: &Path) -> Result<String, String> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("Windows 路径为空或包含非法空字符".to_string());
+    }
+    let mut normalized = raw.replace('/', "\\");
+    if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            normalized = format!(r"\\{}", &rest[4..]);
+        } else if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            normalized = rest.to_string();
+        } else {
+            return Err("不支持的 Windows 设备路径".to_string());
+        }
+    } else if normalized.starts_with(r"\\.") {
+        return Err("不支持的 Windows 设备路径".to_string());
+    }
+    let (root, tail): (String, &str) = if let Some(rest) = normalized.strip_prefix(r"\\") {
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if server.is_empty() || share.is_empty() {
+            return Err("无法确认 UNC 共享根".to_string());
+        }
+        (
+            format!("//{}/{}", server.to_lowercase(), share.to_lowercase()),
+            parts.next().unwrap_or(""),
+        )
+    } else if normalized.len() >= 3
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+        && normalized.as_bytes()[2] == b'\\'
+    {
+        let drive = (normalized.as_bytes()[0] as char).to_ascii_lowercase();
+        (format!("{drive}:"), &normalized[3..])
+    } else if normalized.len() == 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+    {
+        return Err("Windows 驱动器相对路径无法确认".to_string());
+    } else {
+        return Err("不是绝对的 Windows 路径".to_string());
+    };
+    let mut components: Vec<String> = Vec::new();
+    for part in tail.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            other => components.push(other.to_lowercase()),
+        }
+    }
+    let mut key = root;
+    key.push('/');
+    if !components.is_empty() {
+        key.push_str(&components.join("/"));
+    }
+    Ok(key)
+}
+
+fn lookup_windows_webview2_override(
+    source: &dyn WindowsWebView2OverrideSource,
+) -> Result<Option<WindowsEffectiveOverride>, String> {
+    let mut any_env_override = false;
+    let mut user_data_env: Option<OsString> = None;
+    for name in WEBVIEW2_OVERRIDE_ENV_VARS {
+        if let Some(value) = source.env(name).filter(|value| !value.is_empty()) {
+            any_env_override = true;
+            if name == WEBVIEW2_USER_DATA_FOLDER_ENV {
+                user_data_env = Some(value);
+            }
+        }
+    }
+    if any_env_override {
+        // WebView2 checks the override environment variables first and only
+        // examines the registry when none of them exist.
+        return match user_data_env {
+            Some(value) => {
+                let label = format!("环境变量 {WEBVIEW2_USER_DATA_FOLDER_ENV}");
+                Ok(Some(WindowsEffectiveOverride {
+                    path: resolve_windows_override_path(&value, source, &label)?,
+                    source: label,
+                }))
+            }
+            None => Ok(None),
+        };
+    }
+
+    let mut app_ids: Vec<String> = Vec::new();
+    if let Some(aumid) = source.aumid().filter(|value| !value.is_empty()) {
+        app_ids.push(aumid);
+    }
+    let exe_name = source
+        .exe_name()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "无法确认 WebView2 实际数据目录：无法确定当前进程可执行文件名以判定适用策略".to_string()
+        })?;
+    if !app_ids
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&exe_name))
+    {
+        app_ids.push(exe_name);
+    }
+
+    // Root precedence HKLM then HKCU; within each root the explicit
+    // Application User Model ID is checked before the executable name. The
+    // wildcard "*" value cannot be used for UserDataFolder.
+    for root in [WindowsRegistryRoot::Hklm, WindowsRegistryRoot::Hkcu] {
+        for app_id in &app_ids {
+            let label = format!(
+                "策略 {}\\{} [{}]",
+                root.label(),
+                WEBVIEW2_USER_DATA_FOLDER_POLICY,
+                app_id
+            );
+            match source.registry_user_data_folder(root, app_id) {
+                Ok(Some(value)) => {
+                    if value.is_empty() {
+                        return Err(format!("无法确认 WebView2 实际数据目录：{label} 的值为空"));
+                    }
+                    return Ok(Some(WindowsEffectiveOverride {
+                        path: resolve_windows_override_path(&value, source, &label)?,
+                        source: label,
+                    }));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "无法确认 WebView2 实际数据目录：读取 {label} 失败（{error}）"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn windows_override_is_safe(
+    path: &Path,
+    preview_root: &Path,
+    source: &dyn WindowsWebView2OverrideSource,
+) -> bool {
+    webview_candidate_is_safe_with_keys(
+        path,
+        &source.path_key(path),
+        &source.path_key(preview_root),
+    )
+}
+
+#[cfg(target_os = "windows")]
+struct SystemWindowsWebView2OverrideSource;
+
+#[cfg(target_os = "windows")]
+impl WindowsWebView2OverrideSource for SystemWindowsWebView2OverrideSource {
+    fn env(&self, name: &str) -> Option<OsString> {
+        std::env::var_os(name).filter(|value| !value.is_empty())
+    }
+
+    fn registry_user_data_folder(
+        &self,
+        root: WindowsRegistryRoot,
+        app_id: &str,
+    ) -> Result<Option<OsString>, String> {
+        windows_registry_user_data_folder(root, app_id)
+    }
+
+    fn aumid(&self) -> Option<String> {
+        windows_current_process_aumid()
+    }
+
+    fn exe_name(&self) -> Option<String> {
+        std::env::current_exe()
+            .ok()?
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    fn exe_dir(&self) -> Option<PathBuf> {
+        std::env::current_exe()
+            .ok()?
+            .parent()
+            .map(Path::to_path_buf)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_registry_user_data_folder(
+    root: WindowsRegistryRoot,
+    app_id: &str,
+) -> Result<Option<OsString>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    type Hkey = *mut core::ffi::c_void;
+    const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002usize as Hkey;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_size: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    struct KeyGuard(Hkey);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn wide_null(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let root_hkey = match root {
+        WindowsRegistryRoot::Hklm => HKEY_LOCAL_MACHINE,
+        WindowsRegistryRoot::Hkcu => HKEY_CURRENT_USER,
+    };
+    let subkey = wide_null(WEBVIEW2_USER_DATA_FOLDER_POLICY);
+    let mut hkey: Hkey = std::ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(root_hkey, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegOpenKeyExW 返回 {status}"));
+    }
+    let _guard = KeyGuard(hkey);
+    let value_name = wide_null(app_id);
+    let mut value_type = 0u32;
+    let mut data_size = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut data_size,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegQueryValueExW 返回 {status}"));
+    }
+    if value_type != REG_SZ {
+        return Err(format!("策略值类型 {value_type} 不是 REG_SZ"));
+    }
+    if data_size > 4 * 1024 * 1024 {
+        return Err("策略值过大".to_string());
+    }
+    let mut buffer = vec![0u16; (data_size as usize).div_ceil(2) + 1];
+    let mut actual_size = (buffer.len() * 2) as u32;
+    let mut actual_type = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut actual_type,
+            buffer.as_mut_ptr() as *mut u8,
+            &mut actual_size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegQueryValueExW 读取数据返回 {status}"));
+    }
+    if actual_type != REG_SZ {
+        return Err(format!("策略值类型 {actual_type} 不是 REG_SZ"));
+    }
+    let units = (actual_size as usize / 2).min(buffer.len());
+    let slice = &buffer[..units];
+    let end = slice.iter().position(|&ch| ch == 0).unwrap_or(slice.len());
+    Ok(Some(OsString::from_wide(&slice[..end])))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_current_process_aumid() -> Option<String> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn GetCurrentProcessExplicitAppUserModelID(app_id: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(ptr: *mut core::ffi::c_void);
+    }
+    let mut pointer: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { GetCurrentProcessExplicitAppUserModelID(&mut pointer) };
+    if hr < 0 || pointer.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *pointer.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(pointer, len);
+        let result = String::from_utf16_lossy(slice);
+        CoTaskMemFree(pointer as *mut core::ffi::c_void);
+        Some(result)
+    }
+}
+
+fn resolve_webview_storage_plan_impl(
     read_only: bool,
     preview_scope: Option<&Path>,
     platform: WebViewPlatform,
     default_app_local_data_dir: Option<&Path>,
     private_root: &Path,
     temp_root: &Path,
+    windows_overrides: Option<&dyn WindowsWebView2OverrideSource>,
 ) -> Result<WebViewStoragePlan, String> {
     if !read_only {
         return Ok(WebViewStoragePlan::Default);
@@ -225,8 +666,40 @@ pub(crate) fn resolve_webview_storage_plan(
     };
     match platform {
         WebViewPlatform::MacOs => Ok(WebViewStoragePlan::IncognitoDefault),
-        WebViewPlatform::WindowsLinux => {
-            let hash = preview_scope_hash(preview);
+        WebViewPlatform::Linux | WebViewPlatform::Windows => {
+            let preview_key = windows_overrides
+                .map(|source| source.path_key(preview))
+                .unwrap_or_else(|| path_key(preview));
+            let hash = preview_scope_hash(&preview_key);
+            let candidate_is_safe = |candidate: &Path| match windows_overrides {
+                Some(source) => webview_candidate_is_safe_with_keys(
+                    candidate,
+                    &source.path_key(candidate),
+                    &preview_key,
+                ),
+                None => webview_candidate_is_safe_with_keys(
+                    candidate,
+                    &path_key(candidate),
+                    &preview_key,
+                ),
+            };
+            if platform == WebViewPlatform::Windows {
+                if let Some(source) = windows_overrides {
+                    if let Some(effective) = lookup_windows_webview2_override(source)? {
+                        if !windows_override_is_safe(&effective.path, preview, source) {
+                            return Err(format!(
+                                "只读预览无法安全创建 WebView：WebView2 实际生效的数据目录位于预览范围内或不可用（{}：{}）",
+                                effective.source,
+                                effective.path.display()
+                            ));
+                        }
+                        return Ok(WebViewStoragePlan::Explicit {
+                            data_directory: effective.path,
+                            incognito: true,
+                        });
+                    }
+                }
+            }
             let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
             if let Some(default_dir) = default_app_local_data_dir {
                 candidates.push(("平台默认目录", default_dir.to_path_buf()));
@@ -244,7 +717,7 @@ pub(crate) fn resolve_webview_storage_plan(
                     .join(format!("preview-{hash}")),
             ));
             for (_, candidate) in &candidates {
-                if webview_candidate_is_safe(candidate, preview) {
+                if candidate_is_safe(candidate) {
                     return Ok(WebViewStoragePlan::Explicit {
                         data_directory: candidate.clone(),
                         incognito: true,
@@ -261,6 +734,57 @@ pub(crate) fn resolve_webview_storage_plan(
             ))
         }
     }
+}
+
+/// Resolves the WebView storage plan before any window/WebView is created.
+/// Pure inspection: it never creates directories or marker files.
+pub(crate) fn resolve_webview_storage_plan(
+    read_only: bool,
+    preview_scope: Option<&Path>,
+    platform: WebViewPlatform,
+    default_app_local_data_dir: Option<&Path>,
+    private_root: &Path,
+    temp_root: &Path,
+) -> Result<WebViewStoragePlan, String> {
+    #[cfg(target_os = "windows")]
+    let system_source =
+        (platform == WebViewPlatform::Windows).then_some(SystemWindowsWebView2OverrideSource);
+    #[cfg(target_os = "windows")]
+    let source: Option<&dyn WindowsWebView2OverrideSource> = system_source
+        .as_ref()
+        .map(|source| source as &dyn WindowsWebView2OverrideSource);
+    #[cfg(not(target_os = "windows"))]
+    let source: Option<&dyn WindowsWebView2OverrideSource> = None;
+    resolve_webview_storage_plan_impl(
+        read_only,
+        preview_scope,
+        platform,
+        default_app_local_data_dir,
+        private_root,
+        temp_root,
+        source,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_webview_storage_plan_with_overrides(
+    read_only: bool,
+    preview_scope: Option<&Path>,
+    platform: WebViewPlatform,
+    default_app_local_data_dir: Option<&Path>,
+    private_root: &Path,
+    temp_root: &Path,
+    windows_overrides: Option<&dyn WindowsWebView2OverrideSource>,
+) -> Result<WebViewStoragePlan, String> {
+    resolve_webview_storage_plan_impl(
+        read_only,
+        preview_scope,
+        platform,
+        default_app_local_data_dir,
+        private_root,
+        temp_root,
+        windows_overrides,
+    )
 }
 
 /// Settings writes must judge the directory that actually holds the temporary
@@ -1051,7 +1575,7 @@ mod tests {
         let plan = resolve_webview_storage_plan(
             true,
             Some(&preview),
-            WebViewPlatform::WindowsLinux,
+            WebViewPlatform::Linux,
             Some(&default_dir),
             &private_root,
             &temp_root,
@@ -1106,7 +1630,7 @@ mod tests {
         let plan = resolve_webview_storage_plan(
             true,
             Some(&preview),
-            WebViewPlatform::WindowsLinux,
+            WebViewPlatform::Linux,
             Some(&default_dir),
             &private_root,
             &temp_root,
@@ -1129,7 +1653,7 @@ mod tests {
             let linked = resolve_webview_storage_plan(
                 true,
                 Some(&preview),
-                WebViewPlatform::WindowsLinux,
+                WebViewPlatform::Linux,
                 Some(&linked_default),
                 &private_root,
                 &temp_root,
@@ -1153,7 +1677,7 @@ mod tests {
             let aliased = resolve_webview_storage_plan(
                 true,
                 Some(&preview_alias),
-                WebViewPlatform::WindowsLinux,
+                WebViewPlatform::Linux,
                 Some(&default_dir),
                 &private_root,
                 &temp_root,
@@ -1164,7 +1688,7 @@ mod tests {
                 resolve_webview_storage_plan(
                     true,
                     Some(&preview),
-                    WebViewPlatform::WindowsLinux,
+                    WebViewPlatform::Linux,
                     Some(&default_dir),
                     &private_root,
                     &temp_root,
@@ -1196,7 +1720,7 @@ mod tests {
         let error = resolve_webview_storage_plan(
             true,
             Some(&root),
-            WebViewPlatform::WindowsLinux,
+            WebViewPlatform::Linux,
             Some(&default_dir),
             &private_root,
             &temp_root,
@@ -1218,7 +1742,7 @@ mod tests {
         let writable = resolve_webview_storage_plan(
             false,
             None,
-            WebViewPlatform::WindowsLinux,
+            WebViewPlatform::Linux,
             Some(&root),
             &root,
             &root,
@@ -1238,5 +1762,512 @@ mod tests {
         .unwrap();
         assert_eq!(mac, WebViewStoragePlan::IncognitoDefault);
         fs::remove_dir_all(root).ok();
+    }
+    fn snapshot_tree(root: &Path) -> Vec<(String, String)> {
+        fn walk(root: &Path, current: &Path, out: &mut Vec<(String, String)>) {
+            let mut entries: Vec<_> = fs::read_dir(current)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                if metadata.file_type().is_symlink() {
+                    out.push((rel, format!("link:{:?}", fs::read_link(&path).unwrap())));
+                } else if metadata.is_dir() {
+                    out.push((rel, "dir".to_string()));
+                    walk(root, &path, out);
+                } else {
+                    out.push((rel, format!("file:{:?}", fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[derive(Default)]
+    struct MockWindowsOverrides {
+        env: Vec<(String, OsString)>,
+        registry: Vec<(
+            WindowsRegistryRoot,
+            String,
+            Result<Option<OsString>, String>,
+        )>,
+        aumid: Option<String>,
+        exe_name: Option<String>,
+        exe_dir: Option<PathBuf>,
+        aliases: Vec<(PathBuf, PathBuf)>,
+    }
+
+    impl MockWindowsOverrides {
+        fn new(root: &Path) -> Self {
+            Self {
+                exe_name: Some("desktodo-desktop.exe".to_string()),
+                exe_dir: Some(root.to_path_buf()),
+                ..Self::default()
+            }
+        }
+
+        fn env(mut self, name: &str, value: impl Into<OsString>) -> Self {
+            self.env.push((name.to_string(), value.into()));
+            self
+        }
+
+        fn registry(
+            mut self,
+            root: WindowsRegistryRoot,
+            app_id: &str,
+            value: Result<Option<OsString>, String>,
+        ) -> Self {
+            self.registry.push((root, app_id.to_string(), value));
+            self
+        }
+
+        fn alias(mut self, from: &Path, to: &Path) -> Self {
+            self.aliases.push((from.to_path_buf(), to.to_path_buf()));
+            self
+        }
+    }
+
+    impl WindowsWebView2OverrideSource for MockWindowsOverrides {
+        fn env(&self, name: &str) -> Option<OsString> {
+            self.env
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        }
+
+        fn registry_user_data_folder(
+            &self,
+            root: WindowsRegistryRoot,
+            app_id: &str,
+        ) -> Result<Option<OsString>, String> {
+            self.registry
+                .iter()
+                .find(|(entry_root, entry_app_id, _)| {
+                    *entry_root == root && entry_app_id.eq_ignore_ascii_case(app_id)
+                })
+                .map(|(_, _, value)| value.clone())
+                .unwrap_or(Ok(None))
+        }
+
+        fn aumid(&self) -> Option<String> {
+            self.aumid.clone()
+        }
+
+        fn exe_name(&self) -> Option<String> {
+            self.exe_name.clone()
+        }
+
+        fn exe_dir(&self) -> Option<PathBuf> {
+            self.exe_dir.clone()
+        }
+
+        fn path_key(&self, path: &Path) -> String {
+            if let Some((_, target)) = self.aliases.iter().find(|(from, _)| from == path) {
+                return self.path_key(target);
+            }
+            let raw = path.to_string_lossy();
+            if raw.contains('\\') || raw.as_bytes().get(1) == Some(&b':') {
+                return windows_path_key(path).unwrap_or_else(|_| raw.to_lowercase());
+            }
+            path_key(path)
+        }
+    }
+
+    #[test]
+    fn windows_readonly_webview2_accepts_safe_env_override_and_keeps_preview_untouched() {
+        let root = temp_root("win-webview-env-safe");
+        let preview = root.join("preview");
+        fs::create_dir_all(&preview).unwrap();
+        fs::write(preview.join("marker.txt"), b"marker").unwrap();
+        let default_dir = preview
+            .join("home")
+            .join("AppData")
+            .join("Local")
+            .join("com.desktodo.tauri");
+        let private_root = root.join("private");
+        let temp_root = root.join("temp");
+        let before = snapshot_tree(&preview);
+
+        let source = MockWindowsOverrides::new(&root);
+        let plan = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap();
+        let WebViewStoragePlan::Explicit {
+            data_directory,
+            incognito,
+        } = plan
+        else {
+            panic!("expected explicit Windows WebView storage");
+        };
+        assert!(incognito);
+        assert!(!default_dir.exists());
+        assert!(!data_directory.exists());
+        assert_ne!(data_directory, default_dir);
+        assert_eq!(snapshot_tree(&preview), before);
+
+        let safe_override = root.join("override-safe");
+        let source = MockWindowsOverrides::new(&root)
+            .env("WEBVIEW2_USER_DATA_FOLDER", safe_override.as_os_str());
+        let plan = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            WebViewStoragePlan::Explicit {
+                data_directory: safe_override.clone(),
+                incognito: true
+            }
+        );
+        assert!(
+            !safe_override.exists(),
+            "resolving must not create the override directory"
+        );
+        assert_eq!(snapshot_tree(&preview), before);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn windows_readonly_webview2_rejects_unsafe_direct_and_aliased_overrides_before_writes() {
+        let root = temp_root("win-webview-override-unsafe");
+        let preview = root.join("preview");
+        fs::create_dir_all(&preview).unwrap();
+        fs::write(preview.join("marker.txt"), b"marker").unwrap();
+        let default_dir = preview
+            .join("home")
+            .join("AppData")
+            .join("Local")
+            .join("com.desktodo.tauri");
+        let private_root = root.join("private");
+        let temp_root = root.join("temp");
+        let before = snapshot_tree(&preview);
+
+        let direct = preview.join("cache").join("webview2");
+        let source =
+            MockWindowsOverrides::new(&root).env("WEBVIEW2_USER_DATA_FOLDER", direct.as_os_str());
+        let error = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap_err();
+        assert!(error.contains("只读预览无法安全创建 WebView"), "{error}");
+        assert!(error.contains("实际生效的数据目录"), "{error}");
+        assert!(!direct.exists());
+        assert!(!default_dir.exists());
+        assert_eq!(snapshot_tree(&preview), before);
+
+        let alias = root.join("safe-looking-alias");
+        let source = MockWindowsOverrides::new(&root)
+            .alias(&alias, &direct)
+            .env("WEBVIEW2_USER_DATA_FOLDER", alias.as_os_str());
+        let error = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap_err();
+        assert!(error.contains("只读预览无法安全创建 WebView"), "{error}");
+        assert!(!alias.exists());
+        assert_eq!(snapshot_tree(&preview), before);
+
+        let source =
+            MockWindowsOverrides::new(&root).env("WEBVIEW2_USER_DATA_FOLDER", root.as_os_str());
+        let error = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap_err();
+        assert!(error.contains("只读预览无法安全创建 WebView"), "{error}");
+        assert_eq!(snapshot_tree(&preview), before);
+        assert!(!default_dir.exists());
+        assert!(!root.join("webview-readonly").exists());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn windows_readonly_webview2_applies_policy_priority_and_unconfirmed_failure() {
+        let root = temp_root("win-webview-policy");
+        let preview = root.join("preview");
+        fs::create_dir_all(&preview).unwrap();
+        fs::write(preview.join("marker.txt"), b"marker").unwrap();
+        let default_dir = preview
+            .join("home")
+            .join("AppData")
+            .join("Local")
+            .join("com.desktodo.tauri");
+        let private_root = root.join("private");
+        let temp_root = root.join("temp");
+        let before = snapshot_tree(&preview);
+        let safe_env = root.join("env-safe");
+        let unsafe_policy = preview.join("policy-unsafe");
+        let safe_policy = root.join("policy-safe");
+        let alias_unsafe = root.join("policy-alias-unsafe");
+
+        let source = MockWindowsOverrides::new(&root)
+            .env("WEBVIEW2_USER_DATA_FOLDER", safe_env.as_os_str())
+            .registry(
+                WindowsRegistryRoot::Hklm,
+                "desktodo-desktop.exe",
+                Ok(Some(unsafe_policy.as_os_str().to_os_string())),
+            );
+        let plan = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            WebViewStoragePlan::Explicit {
+                data_directory: safe_env.clone(),
+                incognito: true
+            }
+        );
+        assert_eq!(snapshot_tree(&preview), before);
+
+        let unsafe_env = preview.join("env-unsafe");
+        let source = MockWindowsOverrides::new(&root)
+            .env("WEBVIEW2_USER_DATA_FOLDER", unsafe_env.as_os_str())
+            .registry(
+                WindowsRegistryRoot::Hklm,
+                "desktodo-desktop.exe",
+                Ok(Some(safe_policy.as_os_str().to_os_string())),
+            );
+        let error = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap_err();
+        assert!(error.contains("只读预览无法安全创建 WebView"), "{error}");
+        assert!(!unsafe_env.exists());
+        assert_eq!(snapshot_tree(&preview), before);
+
+        let mut source = MockWindowsOverrides::new(&root);
+        source.aumid = Some("DeskTodo.Test.AppId".to_string());
+        source.registry.push((
+            WindowsRegistryRoot::Hklm,
+            "DeskTodo.Test.AppId".to_string(),
+            Ok(Some(safe_policy.as_os_str().to_os_string())),
+        ));
+        source.registry.push((
+            WindowsRegistryRoot::Hklm,
+            "desktodo-desktop.exe".to_string(),
+            Ok(Some(unsafe_policy.as_os_str().to_os_string())),
+        ));
+        let plan = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            WebViewStoragePlan::Explicit {
+                data_directory: safe_policy.clone(),
+                incognito: true
+            }
+        );
+
+        let mut source = MockWindowsOverrides::new(&root);
+        source.aumid = Some("DeskTodo.Test.AppId".to_string());
+        source.registry.push((
+            WindowsRegistryRoot::Hklm,
+            "desktodo-desktop.exe".to_string(),
+            Ok(Some(unsafe_policy.as_os_str().to_os_string())),
+        ));
+        source.registry.push((
+            WindowsRegistryRoot::Hkcu,
+            "DeskTodo.Test.AppId".to_string(),
+            Ok(Some(safe_policy.as_os_str().to_os_string())),
+        ));
+        let error = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap_err();
+        assert!(error.contains("只读预览无法安全创建 WebView"), "{error}");
+        assert_eq!(snapshot_tree(&preview), before);
+
+        let source = MockWindowsOverrides::new(&root)
+            .alias(&alias_unsafe, &unsafe_policy)
+            .registry(
+                WindowsRegistryRoot::Hklm,
+                "desktodo-desktop.exe",
+                Ok(Some(alias_unsafe.as_os_str().to_os_string())),
+            );
+        let error = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap_err();
+        assert!(error.contains("只读预览无法安全创建 WebView"), "{error}");
+        assert_eq!(snapshot_tree(&preview), before);
+
+        let source = MockWindowsOverrides::new(&root).registry(
+            WindowsRegistryRoot::Hklm,
+            "*",
+            Ok(Some(unsafe_policy.as_os_str().to_os_string())),
+        );
+        let plan = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap();
+        let WebViewStoragePlan::Explicit { data_directory, .. } = plan else {
+            panic!("expected explicit candidate when wildcard-only policy is ignored");
+        };
+        assert_ne!(data_directory, unsafe_policy);
+        assert_eq!(snapshot_tree(&preview), before);
+
+        let source = MockWindowsOverrides::new(&root).registry(
+            WindowsRegistryRoot::Hklm,
+            "desktodo-desktop.exe",
+            Err("Access is denied".to_string()),
+        );
+        let error = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap_err();
+        assert!(error.contains("无法确认 WebView2 实际数据目录"), "{error}");
+        assert_eq!(snapshot_tree(&preview), before);
+        assert!(!unsafe_policy.exists());
+        assert!(!safe_policy.exists());
+        assert!(!default_dir.exists());
+
+        let source = MockWindowsOverrides::new(&root)
+            .env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu")
+            .registry(
+                WindowsRegistryRoot::Hklm,
+                "desktodo-desktop.exe",
+                Ok(Some(unsafe_policy.as_os_str().to_os_string())),
+            );
+        let plan = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &temp_root,
+            Some(&source),
+        )
+        .unwrap();
+        let WebViewStoragePlan::Explicit { data_directory, .. } = plan else {
+            panic!("expected explicit candidate when registry is skipped");
+        };
+        assert_ne!(data_directory, unsafe_policy);
+        assert!(!default_dir.exists());
+        assert_eq!(snapshot_tree(&preview), before);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn windows_webview2_path_key_handles_volume_roots_case_and_aliases() {
+        assert_eq!(windows_path_key(Path::new(r"C:\")).unwrap(), "c:/");
+        assert_eq!(
+            windows_path_key(Path::new(r"C:\Preview\Sub")).unwrap(),
+            "c:/preview/sub"
+        );
+        assert_eq!(
+            windows_path_key(Path::new(r"c:/PREVIEW/./Sub/..")).unwrap(),
+            "c:/preview"
+        );
+        assert_eq!(
+            windows_path_key(Path::new(r"\\?\C:\Preview\Sub")).unwrap(),
+            "c:/preview/sub"
+        );
+        assert_eq!(
+            windows_path_key(Path::new(r"\\?\UNC\Server\Share\Preview")).unwrap(),
+            "//server/share/preview"
+        );
+        assert_eq!(
+            windows_path_key(Path::new(r"\\Server\Share\Preview\Sub")).unwrap(),
+            "//server/share/preview/sub"
+        );
+        assert_eq!(
+            windows_path_key(Path::new(r"C:\..\..\Preview")).unwrap(),
+            "c:/preview"
+        );
+        assert!(is_same_or_inside(
+            &windows_path_key(Path::new(r"c:\preview\cache")).unwrap(),
+            &windows_path_key(Path::new(r"C:\")).unwrap()
+        ));
+        assert!(is_same_or_inside(
+            &windows_path_key(Path::new(r"C:\Preview")).unwrap(),
+            &windows_path_key(Path::new(r"\\?\C:\")).unwrap()
+        ));
+        assert!(windows_path_key(Path::new("C:relative")).is_err());
+        assert!(windows_path_key(Path::new(r"\root-relative")).is_err());
+        assert!(windows_path_key(Path::new(r"\\.\pipe\desktodo")).is_err());
     }
 }

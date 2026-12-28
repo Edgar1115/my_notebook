@@ -569,7 +569,7 @@ mod tests {
         let webview = adapters::paths::resolve_webview_storage_plan(
             true,
             Some(preview),
-            adapters::paths::WebViewPlatform::WindowsLinux,
+            adapters::paths::WebViewPlatform::Linux,
             Some(&default_webview),
             &root.join("private-webview"),
             &root.join("temp-webview"),
@@ -768,7 +768,7 @@ mod tests {
         let error = adapters::paths::resolve_webview_storage_plan(
             true,
             Some(&preview),
-            adapters::paths::WebViewPlatform::WindowsLinux,
+            adapters::paths::WebViewPlatform::Linux,
             Some(&default_webview),
             &preview.join("private-webview"),
             &preview.join("temp-webview"),
