@@ -114,8 +114,73 @@ fn normalize_path(path: &Path) -> PathBuf {
     resolved
 }
 
-pub(crate) fn path_key(path: &Path) -> String {
-    let normalized = normalize_path(path);
+/// Resolves a host path left-to-right like `normalize_path`, but refuses to
+/// guess when an existing component cannot be inspected or canonicalized.
+/// Missing components are retained lexically so a not-yet-created final
+/// directory still receives a deterministic identity.
+fn normalize_host_path_checked(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("无法确定当前目录：{error}"))?
+            .join(path)
+    };
+    let mut steps = VecDeque::new();
+    push_steps(&mut steps, &absolute);
+    let mut resolved = PathBuf::new();
+    let mut rooted = false;
+    let mut symlink_hops = 0usize;
+    while let Some(step) = steps.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => resolved.push(prefix),
+            PathStep::Root => {
+                resolved.push(Component::RootDir.as_os_str());
+                rooted = true;
+            }
+            PathStep::Parent => {
+                if rooted {
+                    let _ = resolved.pop();
+                } else {
+                    resolved.push("..");
+                }
+            }
+            PathStep::Normal(part) => {
+                let candidate = resolved.join(&part);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        if symlink_hops >= 40 {
+                            return Err(format!("符号链接层级过深：{}", candidate.display()));
+                        }
+                        symlink_hops += 1;
+                        let target = fs::read_link(&candidate)
+                            .map_err(|error| format!("无法读取符号链接目标：{error}"))?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                            rooted = false;
+                        }
+                        push_steps(&mut steps, &target);
+                    }
+                    Ok(_) => {
+                        let canonical = fs::canonicalize(&candidate)
+                            .map_err(|error| format!("无法确认路径身份：{error}"))?;
+                        resolved = canonical;
+                        rooted = resolved.has_root();
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        resolved.push(part);
+                    }
+                    Err(error) => {
+                        return Err(format!("无法读取路径组件：{error}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn host_path_key_from_normalized(normalized: &Path) -> String {
     let mut text = normalized.to_string_lossy().replace('\\', "/");
     if let Some(stripped) = text.strip_prefix("//?/") {
         text = stripped.to_string();
@@ -132,6 +197,39 @@ pub(crate) fn path_key(path: &Path) -> String {
     text
 }
 
+fn legacy_path_key(path: &Path) -> String {
+    let normalized = normalize_path(path);
+    #[cfg(target_os = "windows")]
+    if let Ok(key) = windows_path_key(&normalized) {
+        return key;
+    }
+    host_path_key_from_normalized(&normalized)
+}
+
+/// Production path identity. On Windows both ordinary and extended UNC paths
+/// are resolved through the filesystem (for aliases/short names existing on
+/// disk) and then normalized by the same lexical Windows identity function
+/// used for missing trailing components, volume/share roots and casing. The
+/// checked variant rejects paths whose identity cannot be confirmed; callers
+/// deciding whether a WebView may write use that variant and fail closed.
+fn path_key_checked(path: &Path) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_path_key(path)?;
+        let normalized = normalize_host_path_checked(path)?;
+        windows_path_key(&normalized)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let normalized = normalize_host_path_checked(path)?;
+        Ok(host_path_key_from_normalized(&normalized))
+    }
+}
+
+pub(crate) fn path_key(path: &Path) -> String {
+    path_key_checked(path).unwrap_or_else(|_| legacy_path_key(path))
+}
+
 pub(crate) fn is_same_or_inside(candidate: &str, protected: &str) -> bool {
     if candidate == protected {
         return true;
@@ -146,7 +244,10 @@ pub(crate) fn is_same_or_inside(candidate: &str, protected: &str) -> bool {
 }
 
 pub(crate) fn directory_path_is_outside_preview(path: &Path, preview_root: &Path) -> bool {
-    !is_same_or_inside(&path_key(path), &path_key(preview_root))
+    match (path_key_checked(path), path_key_checked(preview_root)) {
+        (Ok(path_key), Ok(preview_key)) => !is_same_or_inside(&path_key, &preview_key),
+        _ => false,
+    }
 }
 
 /// Linux/Windows/macOS WebView storage policy roots, chosen before the main
@@ -242,8 +343,8 @@ pub(crate) trait WindowsWebView2OverrideSource {
     fn aumid(&self) -> Option<String>;
     fn exe_name(&self) -> Option<String>;
     fn exe_dir(&self) -> Option<PathBuf>;
-    fn path_key(&self, path: &Path) -> String {
-        path_key(path)
+    fn path_key(&self, path: &Path) -> Result<String, String> {
+        path_key_checked(path)
     }
 }
 
@@ -319,11 +420,12 @@ fn resolve_windows_override_path(
     Ok(exe_dir.join(path))
 }
 
-/// Pure Windows path identity key used by injected tests (and structural
-/// validation): resolves `\\?\` aliases, mixed separators, `.`/`..`, volume
-/// roots, UNC roots, trailing separators and case. Host filesystem aliases
-/// (junctions/symlinks/8.3 names) are resolved by `path_key` in production.
-#[cfg(test)]
+/// Lexical Windows path identity used by production Windows path validation
+/// and injected tests: resolves extended `\\?\` aliases, mixed separators,
+/// `.`/`..`, volume roots, ordinary/extended UNC roots, trailing separators
+/// and case. Existing filesystem aliases (junctions, symlinks, 8.3 names) are
+/// resolved first by `normalize_host_path_checked` in production.
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) fn windows_path_key(path: &Path) -> Result<String, String> {
     let raw = path.to_string_lossy();
     if raw.is_empty() || raw.contains('\0') {
@@ -467,12 +569,14 @@ fn windows_override_is_safe(
     path: &Path,
     preview_root: &Path,
     source: &dyn WindowsWebView2OverrideSource,
-) -> bool {
-    webview_candidate_is_safe_with_keys(
+) -> Result<bool, String> {
+    let candidate_key = source.path_key(path)?;
+    let preview_key = source.path_key(preview_root)?;
+    Ok(webview_candidate_is_safe_with_keys(
         path,
-        &source.path_key(path),
-        &source.path_key(preview_root),
-    )
+        &candidate_key,
+        &preview_key,
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -518,8 +622,11 @@ fn windows_registry_user_data_folder(
 ) -> Result<Option<OsString>, String> {
     use std::os::windows::ffi::OsStringExt;
     type Hkey = *mut core::ffi::c_void;
-    const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002usize as Hkey;
-    const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
+    // WinSDK defines predefined HKEYs as `(HKEY)(ULONG_PTR)(LONG)0x8000000x`,
+    // which sign-extends the 32-bit constant to 0xFFFF_FFFF_8000_000x on
+    // 64-bit Windows. Zero-extension produces an invalid handle there.
+    const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002u32 as i32 as isize as Hkey;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize as Hkey;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const KEY_READ: u32 = 0x20019;
@@ -667,26 +774,37 @@ fn resolve_webview_storage_plan_impl(
     match platform {
         WebViewPlatform::MacOs => Ok(WebViewStoragePlan::IncognitoDefault),
         WebViewPlatform::Linux | WebViewPlatform::Windows => {
-            let preview_key = windows_overrides
-                .map(|source| source.path_key(preview))
-                .unwrap_or_else(|| path_key(preview));
+            let preview_key = match windows_overrides {
+                Some(source) => source.path_key(preview),
+                None => path_key_checked(preview),
+            }
+            .map_err(|error| {
+                format!("只读预览无法安全创建 WebView：无法确认预览目录路径身份（{error}）")
+            })?;
             let hash = preview_scope_hash(&preview_key);
-            let candidate_is_safe = |candidate: &Path| match windows_overrides {
-                Some(source) => webview_candidate_is_safe_with_keys(
+            let candidate_is_safe = |candidate: &Path| -> Result<bool, String> {
+                let candidate_key = match windows_overrides {
+                    Some(source) => source.path_key(candidate)?,
+                    None => path_key_checked(candidate)?,
+                };
+                Ok(webview_candidate_is_safe_with_keys(
                     candidate,
-                    &source.path_key(candidate),
+                    &candidate_key,
                     &preview_key,
-                ),
-                None => webview_candidate_is_safe_with_keys(
-                    candidate,
-                    &path_key(candidate),
-                    &preview_key,
-                ),
+                ))
             };
             if platform == WebViewPlatform::Windows {
                 if let Some(source) = windows_overrides {
                     if let Some(effective) = lookup_windows_webview2_override(source)? {
-                        if !windows_override_is_safe(&effective.path, preview, source) {
+                        let safe = windows_override_is_safe(&effective.path, preview, source)
+                            .map_err(|error| {
+                                format!(
+                                    "只读预览无法安全创建 WebView：无法确认 WebView2 实际生效的数据目录路径身份（{}：{}；{error}）",
+                                    effective.source,
+                                    effective.path.display()
+                                )
+                            })?;
+                        if !safe {
                             return Err(format!(
                                 "只读预览无法安全创建 WebView：WebView2 实际生效的数据目录位于预览范围内或不可用（{}：{}）",
                                 effective.source,
@@ -717,7 +835,13 @@ fn resolve_webview_storage_plan_impl(
                     .join(format!("preview-{hash}")),
             ));
             for (_, candidate) in &candidates {
-                if candidate_is_safe(candidate) {
+                let safe = candidate_is_safe(candidate).map_err(|error| {
+                    format!(
+                        "只读预览无法安全创建 WebView：无法确认 WebView 数据目录路径身份（{}；{error}）",
+                        candidate.display()
+                    )
+                })?;
+                if safe {
                     return Ok(WebViewStoragePlan::Explicit {
                         data_directory: candidate.clone(),
                         incognito: true,
@@ -806,9 +930,16 @@ pub(crate) fn settings_path_is_outside_preview(path: &Path, preview_root: &Path)
     let Some(parent) = absolute.parent() else {
         return false;
     };
-    let resolved_parent = normalize_path(parent);
-    let parent_key = path_key(&resolved_parent);
-    let preview_key = path_key(preview_root);
+    let resolved_parent = match normalize_host_path_checked(parent) {
+        Ok(parent) => parent,
+        Err(_) => return false,
+    };
+    let (Ok(parent_key), Ok(preview_key)) = (
+        path_key_checked(&resolved_parent),
+        path_key_checked(preview_root),
+    ) else {
+        return false;
+    };
     if is_same_or_inside(&parent_key, &preview_key) {
         return false;
     }
@@ -866,9 +997,11 @@ fn protected_test_directories(app_data_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn ensure_safe_test_directory(directory: &Path, app_data_dir: &Path) -> Result<(), String> {
-    let candidate = path_key(directory);
+    let candidate = path_key_checked(directory)
+        .map_err(|error| format!("无法确认 test 数据目录路径身份：{error}"))?;
     for protected in protected_test_directories(app_data_dir) {
-        let protected_key = path_key(&protected);
+        let protected_key = path_key_checked(&protected)
+            .map_err(|error| format!("无法确认受保护数据目录路径身份：{error}"))?;
         if is_same_or_inside(&candidate, &protected_key) {
             return Err(format!(
                 "test 模式数据目录不得指向 Swift 或 Tauri 数据目录：{}",
@@ -911,7 +1044,7 @@ fn choose_readonly_settings_path(
     preview_dir: &Path,
     fallback_roots: &[PathBuf],
 ) -> Option<PathBuf> {
-    let preview_key = path_key(preview_dir);
+    let preview_key = path_key_checked(preview_dir).ok()?;
     let hash = fnv1a64(preview_key.as_bytes());
     let file_name = format!("readonly-preview-settings-{hash:016x}.json");
     let mut candidates = vec![app_data_dir.join(&file_name)];
@@ -1871,15 +2004,15 @@ mod tests {
             self.exe_dir.clone()
         }
 
-        fn path_key(&self, path: &Path) -> String {
+        fn path_key(&self, path: &Path) -> Result<String, String> {
             if let Some((_, target)) = self.aliases.iter().find(|(from, _)| from == path) {
                 return self.path_key(target);
             }
             let raw = path.to_string_lossy();
             if raw.contains('\\') || raw.as_bytes().get(1) == Some(&b':') {
-                return windows_path_key(path).unwrap_or_else(|_| raw.to_lowercase());
+                return windows_path_key(path);
             }
-            path_key(path)
+            path_key_checked(path)
         }
     }
 
@@ -2232,6 +2365,129 @@ mod tests {
     }
 
     #[test]
+    fn windows_readonly_webview2_unifies_unc_and_extended_unc_aliases_before_writes() {
+        let preview = PathBuf::from(r"\\Server\Share");
+        let default_dir = PathBuf::from(r"\\Server\Share\AppData\Local\com.desktodo.tauri");
+        let private_root = PathBuf::from(r"C:\SafePrivate");
+        let fallback_temp_root = PathBuf::from(r"C:\SafeTemp");
+
+        let reject = |source: MockWindowsOverrides, preview: &Path| {
+            let error = resolve_webview_storage_plan_with_overrides(
+                true,
+                Some(preview),
+                WebViewPlatform::Windows,
+                Some(&default_dir),
+                &private_root,
+                &fallback_temp_root,
+                Some(&source),
+            )
+            .unwrap_err();
+            assert!(error.contains("只读预览无法安全创建 WebView"), "{error}");
+            assert!(error.contains("实际生效的数据目录"), "{error}");
+        };
+
+        // Ordinary UNC and extended UNC spelling of the same share root.
+        reject(
+            MockWindowsOverrides::new(Path::new(r"C:\Program"))
+                .env("WEBVIEW2_USER_DATA_FOLDER", r"\\?\UNC\server\share"),
+            &preview,
+        );
+        // Missing trailing components under the shared preview root.
+        reject(
+            MockWindowsOverrides::new(Path::new(r"C:\Program")).env(
+                "WEBVIEW2_USER_DATA_FOLDER",
+                r"\\?\UNC\SERVER\SHARE\Preview\missing\cache",
+            ),
+            &preview,
+        );
+        // Existing-looking deeper path whose alias resolves into the preview.
+        let alias = PathBuf::from(r"\\?\UNC\looks-safe\share\data");
+        let aliased_target = PathBuf::from(r"\\Server\Share\Existing\cache");
+        reject(
+            MockWindowsOverrides::new(Path::new(r"C:\Program"))
+                .alias(&alias, &aliased_target)
+                .env("WEBVIEW2_USER_DATA_FOLDER", alias.as_os_str()),
+            &preview,
+        );
+        // The preview is inside the effective override: bidirectional
+        // containment must reject the parent cover as well.
+        reject(
+            MockWindowsOverrides::new(Path::new(r"C:\Program"))
+                .env("WEBVIEW2_USER_DATA_FOLDER", r"\\?\UNC\SERVER\SHARE"),
+            Path::new(r"\\server\share\preview\child"),
+        );
+        // Policy values use the same UNC identity logic.
+        reject(
+            MockWindowsOverrides::new(Path::new(r"C:\Program")).registry(
+                WindowsRegistryRoot::Hkcu,
+                "desktodo-desktop.exe",
+                Ok(Some(OsString::from(r"\\?\UNC\server\SHARE\Preview\cache"))),
+            ),
+            &preview,
+        );
+        // Device paths cannot be identified and fail before window creation.
+        let error = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(Path::new(r"\\.\pipe\desktodo-preview")),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &fallback_temp_root,
+            Some(&MockWindowsOverrides::new(Path::new(r"C:\Program"))),
+        )
+        .unwrap_err();
+        assert!(error.contains("无法确认预览目录路径身份"), "{error}");
+
+        // An independent UNC location is disjoint in both directions.
+        let safe_unc =
+            windows_path_key(Path::new(r"\\?\UNC\OtherServer\OtherShare\WebViewData")).unwrap();
+        let preview_key = windows_path_key(&preview).unwrap();
+        assert!(!is_same_or_inside(&safe_unc, &preview_key));
+        assert!(!is_same_or_inside(&preview_key, &safe_unc));
+
+        // A safe override outside the preview remains accepted. Use a real
+        // local temporary path here so filesystem metadata checks do not
+        // touch a network share while running on Windows CI.
+        let local_root = temp_root("win-webview-unc-safe");
+        let safe = local_root.join("webview-data");
+        let plan = resolve_webview_storage_plan_with_overrides(
+            true,
+            Some(&preview),
+            WebViewPlatform::Windows,
+            Some(&default_dir),
+            &private_root,
+            &fallback_temp_root,
+            Some(
+                &MockWindowsOverrides::new(&local_root)
+                    .env("WEBVIEW2_USER_DATA_FOLDER", safe.as_os_str()),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            WebViewStoragePlan::Explicit {
+                data_directory: safe,
+                incognito: true,
+            }
+        );
+        fs::remove_dir_all(local_root).ok();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_registry_ffi_reads_both_predefined_roots_and_distinguishes_missing() {
+        let missing_app = "DeskTodo.Validation.NonExistent.7C3F5A1E";
+        assert_eq!(
+            windows_registry_user_data_folder(WindowsRegistryRoot::Hklm, missing_app),
+            Ok::<Option<OsString>, String>(None)
+        );
+        assert_eq!(
+            windows_registry_user_data_folder(WindowsRegistryRoot::Hkcu, missing_app),
+            Ok::<Option<OsString>, String>(None)
+        );
+    }
+
+    #[test]
     fn windows_webview2_path_key_handles_volume_roots_case_and_aliases() {
         assert_eq!(windows_path_key(Path::new(r"C:\")).unwrap(), "c:/");
         assert_eq!(
@@ -2255,6 +2511,34 @@ mod tests {
             "//server/share/preview/sub"
         );
         assert_eq!(
+            windows_path_key(Path::new(r"\\Server\Share")).unwrap(),
+            "//server/share/"
+        );
+        assert_eq!(
+            windows_path_key(Path::new(r"\\?\UNC\server\share")).unwrap(),
+            "//server/share/"
+        );
+        assert_eq!(
+            windows_path_key(Path::new(r"\\?\UNC\SERVER\SHARE\Preview\Missing\Tail")).unwrap(),
+            "//server/share/preview/missing/tail"
+        );
+        assert_eq!(
+            windows_path_key(Path::new(r"\\server\share\..\..\Preview")).unwrap(),
+            "//server/share/preview"
+        );
+        assert!(is_same_or_inside(
+            &windows_path_key(Path::new(r"\\?\UNC\server\SHARE\Preview\Missing")).unwrap(),
+            &windows_path_key(Path::new(r"\\Server\Share")).unwrap()
+        ));
+        assert!(is_same_or_inside(
+            &windows_path_key(Path::new(r"\\?\UNC\server\share\Preview\Child")).unwrap(),
+            &windows_path_key(Path::new(r"\\Server\Share\Preview")).unwrap()
+        ));
+        assert!(!is_same_or_inside(
+            &windows_path_key(Path::new(r"\\Server\Share\Preview")).unwrap(),
+            &windows_path_key(Path::new(r"\\?\UNC\server\share\Preview\Child")).unwrap()
+        ));
+        assert_eq!(
             windows_path_key(Path::new(r"C:\..\..\Preview")).unwrap(),
             "c:/preview"
         );
@@ -2269,5 +2553,8 @@ mod tests {
         assert!(windows_path_key(Path::new("C:relative")).is_err());
         assert!(windows_path_key(Path::new(r"\root-relative")).is_err());
         assert!(windows_path_key(Path::new(r"\\.\pipe\desktodo")).is_err());
+        assert!(windows_path_key(Path::new(r"\\?\PIPE\desktodo")).is_err());
+        assert!(windows_path_key(Path::new(r"\\server")).is_err());
+        assert!(windows_path_key(Path::new(r"\\?\UNC\server")).is_err());
     }
 }

@@ -151,6 +151,7 @@
 - **阶段 2.6 第二轮收尾**：只读预览在没有安全运行目录时返回 `Claim::SkippedPreview` 并继续打开（设置路径独立选择，安全时树外持久化、全覆盖时仅内存）；`JournalSession::open_with_instance_wait` 有界等待日记锁，`InstanceGuard::begin_exit`/`response_gate` 将退出状态与 `ok` 回执串行化，退出先到时次实例接手、持续失败退出码 1；几何确认改为非阻塞 `GeometryConfirmation`/`ActualReadbackConfirmation` 状态机，由后台 worker 驱动，重置命令、菜单/托盘与启动/显示恢复不在 GTK 主线程阻塞等待。详见 6.2.4 与 README「阶段 2.6 第二轮收尾（三项 P1）」。
 - **阶段 2.6 第三轮收尾（`90232b4` 基线，两项 P1）**：主窗口声明 `create: false`，`.setup` 在创建 WebView 前解析数据模式、预览范围与 WebView 存储策略；只读预览在 Windows/Linux 选择经过双向包含/别名检查的安全显式目录并启用 incognito，所有候选被覆盖时在窗口/写入前失败；macOS 使用 nonPersistent incognito。激活改为主线程快速阶段 + 离屏后台有界恢复确认：屏内窗口保留快速路径（含预显示可达 frame 的异步恢复），过期离屏坐标不再重投，只有可见、未最小化且实际读回几何进入当前显示器可用工作区才回执成功，几何代次取消过期任务并只保存实际读回/DPI。详见 6.2.5 与 README「阶段 2.6 第三轮收尾（两项 P1）」。
 - **阶段 2.6 第四轮收尾（`a0109ba` 基线，两项 P1）**：Windows 只读预览在创建 WebView2 前按 Runtime 优先级解析 `WEBVIEW2_USER_DATA_FOLDER` 与适用的 HKLM/HKCU 策略（AUMID 后 exe 名），对实际生效目录执行卷根/大小写/别名/双向包含校验，安全覆盖直接使用，重叠或无法确认时在建窗与写入前拒绝且不修改用户环境/策略；Linux、macOS 与可写模式保持原有行为。几何同步引入 `geometry_gate` 与活跃任务计数：快速激活以非阻塞方式采纳实际几何并使旧代次失效，已提交旧任务在有界 settle 内释放且不再持久化，必要时由后台协调线程等待旧请求、重新确认可达性并只保存实际读回 frame/DPI。详见 6.2.6 与 README「阶段 2.6 第四轮收尾（两项 P1）」。
+- **阶段 2.6 第五轮收尾（`f82e2c9` 基线，两项 P1）**：Windows 预定义注册表句柄按 WinSDK 在 64 位符号扩展；生产 `path_key_checked` 以共享 Windows 词法键和严格宿主规范化统一普通/扩展 UNC、共享根、缺失尾段、大小写与目录别名，并在路径身份无法确认时于创建 WebView2 前拒绝且失败关闭。几何提交新增原生请求跟踪器，旧 worker 到达 300ms 等待上限退出不等于旧请求已确认；后台激活协调在 600ms 内等待请求被实际读回匹配、同步取消或后续已确认操作覆盖，否则明确失败且不落盘。详见 6.2.7 与 README「阶段 2.6 第五轮收尾（两项 P1）」。
 
 ## 2. 数据兼容方案
 
@@ -489,6 +490,29 @@ swift test
 
 - **未解决问题/限制**：Windows 真实 WebView2 与真实环境变量/注册表策略、Linux 桌面会话、macOS Intel 真机与需要辅助功能/屏幕录制授权的鼠标/托盘/物理快捷键仍未执行；ACL、路径别名、文件替换仍是 Windows 正式分发门槛；Windows FFI 首次编译以推送后 CI 为准。当前停在阶段 2.6 等待复审，阶段 3、打包、发布与合并 `main` 待用户另行批准。
 
+### 6.2.7 阶段 2.6 第五轮收尾（两项 P1，本地 macOS Apple Silicon 已实际执行；CI 以推送后记录为准）
+
+- **范围与基线**：以 `codex/cross-platform-ui` 的 `f82e2c9347d503b33cd95fd7ae16efc3cb8a636a` 为基线，仅处理 P1-1（Windows 注册表句柄与生产 UNC 路径校验）与 P1-2（旧原生几何请求未确认时不能激活成功）；保持 JSON v1、Swift 实现、真实 Swift 用户数据、`main`、阶段 3/打包/发布不变，不引入新依赖。验证使用 `fixtures/`、`/tmp/desktodo-25-smoke` harness 与独立临时目录 `/tmp/desktodo-32-final/*`。
+- **P1-1 句柄与 UNC 路径身份**：`adapters/paths.rs` 中 `HKEY_LOCAL_MACHINE`/`HKEY_CURRENT_USER` 改为 `0x8000_0002u32 as i32 as isize as Hkey` / `0x8000_0001u32 as i32 as isize as Hkey`，符合 WinSDK `(HKEY)(ULONG_PTR)(LONG)0x8000000x` 的 64 位符号扩展；只读 FFI 与覆盖优先级保持不变。`path_key_checked` 在 Windows 先调用共享的 `windows_path_key` 做绝对路径形式校验，再通过 `normalize_host_path_checked` 逐组件解析已有符号链接/junction/canonical path，随后再次以同一 Windows 词法键规范化：普通 `\\server\share` 与扩展 `\\?\UNC\server\share`（共享根、已存在子目录、缺失末级、大小写、别名）得到同一身份；设备路径、不完整 UNC、相对/根相对/驱动器相对、读取或规范化失败返回错误。`resolve_webview_storage_plan` 对预览键、覆盖路径和所有候选使用 checked 结果，任一无法确认或落入/包含预览树都在创建 WebView2 前返回明确错误；`windows_override_is_safe`、`directory_path_is_outside_preview`、设置与 test 保护判定均失败关闭；可写模式、Linux 与 macOS 原有行为不变。回归：`windows_readonly_webview2_unifies_unc_and_extended_unc_aliases_before_writes`、`windows_registry_ffi_reads_both_predefined_roots_and_distinguishes_missing`（Windows-only，由 Windows CI 实跑）、扩展 `windows_webview2_path_key_handles_volume_roots_case_and_aliases`，并保留既有注入配置测试。
+- **P1-2 原生请求确认状态机**：`desktop.rs` 新增 `NativeGeometryRequestTracker`/`PendingNativeGeometryRequest` 与 `DesktopState::native_geometry_requests`。在 `geometry_gate` 内提交原生操作后登记带期望轴的请求；读回样本匹配期望轴才将对应请求及更早请求移除（后续已确认操作覆盖旧请求），同步取消（无期望轴）不登记；旧 worker 在 300ms `GEOMETRY_SUPERSEDED_SETTLE_TIMEOUT` 后退出但未匹配时不删除挂起请求。`try_adopt_geometry_for_activation` 将未确认请求与活跃任务一并视为需要后台协调；`wait_for_pending_native_geometry_requests` 在 `ACTIVATION_RECOVERY_TIMEOUT=600ms` 内等待事件并重读，只有挂起请求清空且未超过期限才允许 `AdoptActual`（直接采纳或单一 fallback 恢复）或 `ApplyTarget`；短暂屏内坐标不会清除挂起请求，期限耗尽是明确 `Err` 且不保存。`run_activation_geometry_coordination`/`confirm_activation_recovery` 自身恢复请求同样登记并在成功确认后完成；退出轮询、UI 非阻塞、实际 frame/DPI 持久化与代次门控保持。回归：`activation_adoption_refuses_success_until_late_old_request_after_settle_cap_finishes`、`activation_adoption_fails_if_old_request_never_confirms_and_late_event_keeps_settings`，以及既有五项激活 adoption/确认测试和离屏/隐藏/最小化/退出交接测试。
+- **自动化结果**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets` 通过，本地 Rust **184** 项（`desktodo-contracts` 9、`desktodo-core` 17、`desktodo-storage-json` 39、`desktodo-desktop` 119；0 failed/ignored；Windows-only 单测本地未编译，Windows CI 结果以推送后记录为准）；前端 `tsc --noEmit`、Vitest **83** 项、Vite 生产构建通过；Swift 原实现未改动，`swift test` **49** 项、`.build/debug/DeskTodo --self-test` **351** 项通过。
+
+| 验证项 | 平台与桌面环境 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| 生产 UNC/扩展 UNC 路径身份、别名、缺失尾段、双向包含与无法确认拒绝（注入配置） | 本地自动化（macOS Apple Silicon 交叉验证共享词法键）；Windows CI 编译 | **通过（注入单测）** | `windows_readonly_webview2_unifies_unc_and_extended_unc_aliases_before_writes`、`windows_webview2_path_key_handles_volume_roots_case_and_aliases`：共享根/子目录/缺失尾段/大小写/别名重叠均拒绝，独立路径接受，设备路径无法确认；前后目录树快照不变 |
+| 真实 FFI HKLM/HKCU 读取与缺失策略区分 | Windows CI 运行器（自动化，非人工实机） | **以推送后 CI 为准** | `windows_registry_ffi_reads_both_predefined_roots_and_distinguishes_missing`：使用真实 `advapi32` FFI 对两个预定义根读取唯一 AppId，确认返回 `Ok(None)` 而非无效句柄错误 |
+| 真实 Windows WebView2 无/安全/不安全覆盖、真实 HKLM/HKCU 策略、真实 UNC 共享、ACL/路径别名/文件替换 | Windows 10/11 普通账户桌面会话 | **未执行** | 无 Windows 真机；按 README 第五轮步骤记录实际生效目录、目录树/哈希/链接目标与零写入证据；ACL/别名/文件替换为正式分发门槛 |
+| 旧请求在 300ms 等待上限之后才生效，短暂屏内不得成功，最终按实际几何/DPI 成功 | 本地自动化（注入 IO，macOS Apple Silicon） | **通过** | `activation_adoption_refuses_success_until_late_old_request_after_settle_cap_finishes`：旧 worker 到达 300ms 上限退出后窗口仍屏内但结果未返回、未落盘；晚到旧目标与 `@1.0` 生效后经恢复仅保存实际 safe frame `@1.5`，applied 仅 `[safe_rect]` |
+| 旧请求始终未确认，窗口短暂可达必须有界失败；失败后晚到旧事件不覆盖设置 | 本地自动化（注入 IO，macOS Apple Silicon） | **通过** | `activation_adoption_fails_if_old_request_never_confirms_and_late_event_keeps_settings`：约 600ms 内返回含「旧的窗口几何请求」错误，内存与落盘设置均保持 initial；交付晚到旧事件后设置仍为 initial |
+| 已有激活路径回归：未提交旧任务取消、已提交旧请求及时完成、UI 不阻塞 | 本地自动化（macOS Apple Silicon） | **通过** | `activation_adoption_invalidates_queued_old_task_before_it_applies_or_persists`、`activation_adoption_waits_for_submitted_old_request_and_persists_final_actual_dpi`、`activation_adoption_does_not_block_ui_while_old_geometry_gate_is_held` 及既有离屏/隐藏/最小化/退出测试 |
+| 只读预览默认缺失/内存恢复/树外设置重启 | macOS Apple Silicon 桌面会话，真实 Tauri WebView | **通过** | `/tmp/desktodo-32-final/p1_1_absent_default`、`p1_1_restart_memory`、`p1_1_safe_settings`：默认目录不存在，树 6 项前后/重启一致，外观 1.25/dark/frame `(3032,116,752,1240,@2)` 保存并重启恢复，日志「只读预览 WebView 使用非持久化存储」 |
+| 隐藏后重复启动、3 轮重复启动、退出后立即启动、持续拒绝激活 | macOS Apple Silicon 桌面会话，真实 Tauri WebView | **通过** | `/tmp/desktodo-32-final/duplicate_primary`（exit 0，1109ms，outer `(3032,116)`、inner `752×1240`、frame `@2`）；`review27_duplicate_batch`（305/251/249ms exit 0）；`p1_2_exit_restart`（A/B exit 0，锁 acquirable，仅剩解锁 `.lock`）；`p1_2_continuous_failure`（3349ms exit 1，139 次合法帧被拒） |
+| 真实鼠标最小化恢复、物理拔屏后再次启动、跨 DPI 拖动、托盘点击、物理快捷键 | macOS Apple Silicon 桌面会话 | **未执行** | 本机无辅助功能/屏幕事件权限；最小化/离屏路径由自动化测试与隐藏入口覆盖 |
+| Linux 真实 WebKitGTK 零写入、外观面板/原生菜单重置、无托盘任务栏恢复、最小化与拔屏重复启动 | Linux 图形桌面会话 | **未执行** | 无 Linux 桌面会话；CI 仅自动化/构建证据 |
+| macOS Intel 真机项 | macOS Intel 桌面会话 | **未执行** | 本机仅 Apple Silicon；CI 仅自动化/构建证据 |
+
+- **未解决问题/限制**：Windows 真实 WebView2/策略/UNC/ACL 与 Linux 桌面、macOS Intel、需辅助功能授权的交互仍未执行；ACL、路径别名、文件替换是正式分发门槛；当前停在阶段 2.6 等待复审，阶段 3、打包、发布与合并 `main` 待用户另行批准。
+
 ### 6.3 界面验收清单
 
 - 保留日记、月日志、未来日志、合集、索引；页面内标签切换不弹多余窗口。
@@ -543,7 +567,7 @@ pnpm --filter desktop-sticky-note tauri:build:debug
 - `macos-15-intel`（Intel 运行器；Apple Silicon 运行器暂不可用，相关结果待验收、不标记通过）：Swift build/test/self-test + Rust workspace 测试 + React 测试/构建 + Tauri debug 构建。
 - `windows-latest`：Rust workspace 测试 + React 测试/构建 + Tauri debug 构建（真实桌面托盘/快捷键/多显示器/DPI 交互待人工验收）。
 - `ubuntu-latest`：安装 WebKitGTK 4.1 等依赖后运行 Rust workspace 测试 + React 测试/构建 + Tauri debug 构建（真实桌面托盘/快捷键/多显示器/DPI 交互与无托盘降级待人工验收）。
-- 本地开发会话仅能直接运行 macOS 命令；远程运行器结果以 GitHub Actions 实际记录为准，本地不将未执行的平台标记为通过。阶段 2.5/2.6 的真实窗口冒烟仅在本地 macOS 执行，未作为三平台桌面交互验收；平台专属 UI 冒烟、托盘/快捷键/多显示器/DPI 自动交互保留后续真实桌面人工验收（步骤见 README 与 6.2.3）。阶段 2.6 第四轮收尾后的本地自动化结果：Rust 181 项（desktop 116）、Vitest 83 项、Swift 49/self-test 351；三平台 CI 以推送后 GitHub Actions 记录为准。
+- 本地开发会话仅能直接运行 macOS 命令；远程运行器结果以 GitHub Actions 实际记录为准，本地不将未执行的平台标记为通过。阶段 2.5/2.6 的真实窗口冒烟仅在本地 macOS 执行，未作为三平台桌面交互验收；平台专属 UI 冒烟、托盘/快捷键/多显示器/DPI 自动交互保留后续真实桌面人工验收（步骤见 README 与 6.2.3）。阶段 2.6 第五轮收尾后的本地自动化结果：Rust 184 项（desktop 119，另有 Windows-only FFI 单测由 Windows CI 执行）、Vitest 83 项、Swift 49/self-test 351；三平台 CI 以推送后 GitHub Actions 记录为准。
 
 ## 7. 潜在风险
 
