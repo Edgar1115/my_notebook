@@ -4883,6 +4883,16 @@ mod tests {
         }
     }
 
+    fn wait_for_pending_native_geometry_requests(state: &DesktopState) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.has_pending_native_geometry_requests() {
+            if Instant::now() >= deadline {
+                panic!("expected the recovery geometry request to be registered as pending");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[derive(Clone)]
     struct TestGeometryState {
         rect: PixelRect,
@@ -5570,6 +5580,7 @@ mod tests {
         applied_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("recovery request submitted");
+        wait_for_pending_native_geometry_requests(&state);
         assert_eq!(*applied.lock().unwrap(), vec![target]);
         assert!(state.has_pending_native_geometry_requests());
 
@@ -5671,6 +5682,7 @@ mod tests {
         applied_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("recovery request submitted");
+        wait_for_pending_native_geometry_requests(&state);
         // The window stays at another reachable frame B, while A never
         // produces confirming readback or cancellation evidence.
         {
@@ -6059,7 +6071,9 @@ mod tests {
             true,
         );
         assert_eq!(result, Ok(ActivationReport { focused: true }));
-        assert!(started.elapsed() < Duration::from_millis(200));
+        // Allow slow CI scheduling around the short worker/setup path while
+        // still catching a 600ms pending-request wait.
+        assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(
             state.settings.get().frame,
             Some(frame_for_rect(reachable, 2.0))
