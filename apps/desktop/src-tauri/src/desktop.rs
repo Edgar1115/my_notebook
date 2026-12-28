@@ -54,6 +54,7 @@ const RECOVERY_REQUEST_UNCONFIRMED: &str = "主窗口恢复请求未在时限内
 const GEOMETRY_GRANT_MARKER: u64 = 1 << 63;
 const GEOMETRY_EPOCH_MASK: u64 = 0x7fff_ffff;
 const GEOMETRY_SERIAL_MASK: u64 = 0xffff_ffff;
+const USER_WINDOW_GESTURE_DENIED_CAPACITY: usize = 32;
 const TRAY_TOOLTIP: &str = "Desk Todo";
 const TRAY_TOOLTIP_PINNED: &str = "Desk Todo · 已置顶";
 
@@ -449,24 +450,51 @@ impl UserWindowGestureMatch {
     }
 }
 
-/// Native-input evidence for one drag or resize of the main window. The
-/// active phase only trusts frames matching the latest geometry reported by
-/// that window's own move/resize notifications. The completed phase keeps at
-/// most one final frame so a Moved/Resized event delivered after mouse-up can
-/// still save it; that final authorization is consumed once and never comes
-/// from global mouse state or another window.
+/// How a main-window frame notification was attributed by the macOS layer.
+/// Only frames observed while AppKit's current event is a left-mouse drag for
+/// this window carry user-gesture evidence; programmatic frame updates and
+/// backing-property notifications never authorize geometry by themselves.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserWindowGestureFrameSource {
+    UserDragInput,
+    ProgrammaticWindowUpdate,
+}
+
+/// The native hook that ended an active gesture. Each hook can only end the
+/// corresponding operation; none of them grants a final frame from the
+/// geometry snapshot read at release time.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserWindowGestureEndSource {
+    MouseRelease,
+    LiveResizeEnd,
+    ReleaseFallback,
+}
+
+/// Native-input evidence for one drag or resize of the main window. Only
+/// frames attributed to the actual drag/resize input of this window become
+/// gesture evidence. Releasing the mouse, ending live resize, or the fallback
+/// release check closes the gesture but never promotes the snapshot read at
+/// that instant into a final frame. The completed phase keeps at most one
+/// final frame already observed during this gesture so a Moved/Resized event
+/// delivered after mouse-up can still save it; that authorization is consumed
+/// once. Cancellation, replacement, a new native request, or recovery also
+/// records residual frames as denied so they cannot later pass as novel strict
+/// events.
 #[cfg(any(test, target_os = "macos"))]
 #[derive(Default)]
 struct UserWindowGestureTracker {
     main_window_number: Option<isize>,
     active: Option<ActiveUserWindowGesture>,
     completed: Option<CompletedUserWindowGesture>,
+    denied_frames: Vec<(PixelRect, f64)>,
 }
 
 #[cfg(any(test, target_os = "macos"))]
 struct ActiveUserWindowGesture {
     kind: UserWindowGestureKind,
-    latest_frame: Option<(PixelRect, f64)>,
+    latest_verified_frame: Option<(PixelRect, f64)>,
     last_authorized_frame: Option<(PixelRect, f64)>,
 }
 
@@ -485,23 +513,63 @@ impl UserWindowGestureTracker {
         }
     }
 
+    fn deny_frame(&mut self, sample: (PixelRect, f64)) {
+        if self
+            .denied_frames
+            .iter()
+            .any(|denied| observations_equal(*denied, sample))
+        {
+            return;
+        }
+        self.denied_frames.push(sample);
+        while self.denied_frames.len() > USER_WINDOW_GESTURE_DENIED_CAPACITY {
+            self.denied_frames.remove(0);
+        }
+    }
+
+    fn deny_active_and_completed(&mut self) {
+        if let Some(active) = self.active.take() {
+            if let Some(frame) = active.latest_verified_frame {
+                self.deny_frame(frame);
+            }
+            if let Some(frame) = active.last_authorized_frame {
+                self.deny_frame(frame);
+            }
+        }
+        if let Some(completed) = self.completed.take() {
+            self.deny_frame(completed.final_frame);
+        }
+    }
+
     fn begin(&mut self, window_number: isize, kind: UserWindowGestureKind) {
         if self.main_window_number != Some(window_number) {
             return;
         }
-        self.completed = None;
-        match &mut self.active {
-            Some(active) if active.kind != kind => {
+        if let Some(completed) = self.completed.take() {
+            self.deny_frame(completed.final_frame);
+        }
+        if let Some(active) = self.active.as_mut() {
+            if active.kind != kind {
+                // A live resize starts while a move notification sequence may
+                // still be active; keep the evidence already observed for the
+                // same physical gesture.
                 active.kind = kind;
-            }
-            _ => {
-                self.active = Some(ActiveUserWindowGesture {
-                    kind,
-                    latest_frame: None,
-                    last_authorized_frame: None,
-                });
+                return;
             }
         }
+        if let Some(active) = self.active.take() {
+            if let Some(frame) = active.latest_verified_frame {
+                self.deny_frame(frame);
+            }
+            if let Some(frame) = active.last_authorized_frame {
+                self.deny_frame(frame);
+            }
+        }
+        self.active = Some(ActiveUserWindowGesture {
+            kind,
+            latest_verified_frame: None,
+            last_authorized_frame: None,
+        });
     }
 
     fn has_active_for(&self, window_number: isize) -> bool {
@@ -512,56 +580,120 @@ impl UserWindowGestureTracker {
         self.active.is_some()
     }
 
-    fn note_frame(&mut self, window_number: isize, sample: (PixelRect, f64)) {
+    fn note_frame(
+        &mut self,
+        window_number: isize,
+        sample: (PixelRect, f64),
+        source: UserWindowGestureFrameSource,
+    ) {
         if self.main_window_number != Some(window_number) {
             return;
         }
-        if let Some(active) = &mut self.active {
-            active.latest_frame = Some(sample);
+        match source {
+            UserWindowGestureFrameSource::UserDragInput => {
+                if let Some(active) = &mut self.active {
+                    active.latest_verified_frame = Some(sample);
+                }
+            }
+            UserWindowGestureFrameSource::ProgrammaticWindowUpdate => {
+                // Programmatic updates never refresh the gesture frame. During
+                // an active or completed gesture, remember a differing sample
+                // as denied so its readback cannot later become authorized.
+                if self.active.is_some() || self.completed.is_some() {
+                    let matches_active = self
+                        .active
+                        .as_ref()
+                        .and_then(|active| active.latest_verified_frame)
+                        .is_some_and(|frame| observations_equal(frame, sample));
+                    let matches_completed = self
+                        .completed
+                        .as_ref()
+                        .is_some_and(|completed| observations_equal(completed.final_frame, sample));
+                    if !matches_active && !matches_completed {
+                        self.deny_frame(sample);
+                    }
+                }
+            }
         }
     }
 
-    fn finish(&mut self, active: ActiveUserWindowGesture, final_frame: (PixelRect, f64)) {
-        if active
-            .last_authorized_frame
-            .is_some_and(|last| observations_equal(last, final_frame))
-        {
-            // The final geometry was already accepted while the gesture was
-            // active, so no post-release authorization should remain.
-            self.completed = None;
-        } else {
-            self.completed = Some(CompletedUserWindowGesture { final_frame });
+    fn finish(
+        &mut self,
+        active: ActiveUserWindowGesture,
+        release_sample: Option<(PixelRect, f64)>,
+    ) {
+        // The snapshot read when the gesture ends is never a final frame of
+        // its own. A differing release snapshot is recorded as denied so a
+        // later readback of that stale mix cannot pass as a novel strict event.
+        if let Some(release_sample) = release_sample {
+            let matches_verified = active
+                .latest_verified_frame
+                .is_some_and(|frame| observations_equal(frame, release_sample));
+            if !matches_verified {
+                self.deny_frame(release_sample);
+            }
+        }
+        match active.latest_verified_frame {
+            Some(final_frame)
+                if active
+                    .last_authorized_frame
+                    .is_some_and(|last| observations_equal(last, final_frame)) =>
+            {
+                // The final frame already observed during this gesture was
+                // accepted while active, so no post-release authorization
+                // should remain.
+                self.completed = None;
+            }
+            Some(final_frame) => {
+                self.completed = Some(CompletedUserWindowGesture { final_frame });
+            }
+            None => {
+                // No frame was attributed to real drag/resize input during
+                // this gesture, so there is no final frame to authorize.
+                self.completed = None;
+            }
         }
     }
 
-    fn complete(&mut self, window_number: isize, final_frame: (PixelRect, f64)) {
+    fn complete(
+        &mut self,
+        window_number: isize,
+        source: UserWindowGestureEndSource,
+        release_sample: Option<(PixelRect, f64)>,
+    ) {
         if self.main_window_number != Some(window_number) {
             return;
         }
-        let Some(active) = self.active.take() else {
+        let Some(active) = self.active.as_ref() else {
             return;
         };
-        self.finish(active, final_frame);
-    }
-
-    fn complete_resize(&mut self, window_number: isize, final_frame: (PixelRect, f64)) {
-        if self.main_window_number != Some(window_number) {
-            return;
-        }
-        if !self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.kind == UserWindowGestureKind::Resize)
+        if source == UserWindowGestureEndSource::LiveResizeEnd
+            && active.kind != UserWindowGestureKind::Resize
         {
             return;
         }
-        self.complete(window_number, final_frame);
+        let active = self
+            .active
+            .take()
+            .expect("active gesture was checked immediately above");
+        self.finish(active, release_sample);
+    }
+
+    fn cancel(&mut self, window_number: isize) {
+        if self.main_window_number != Some(window_number) {
+            return;
+        }
+        self.deny_active_and_completed();
+    }
+
+    fn clear_authorization(&mut self) {
+        self.deny_active_and_completed();
     }
 
     fn match_sample(&self, sample: (PixelRect, f64)) -> UserWindowGestureMatch {
         if let Some(active) = &self.active {
             let matches_latest = active
-                .latest_frame
+                .latest_verified_frame
                 .is_some_and(|latest| observations_equal(latest, sample));
             return if matches_latest {
                 UserWindowGestureMatch::Active
@@ -576,13 +708,20 @@ impl UserWindowGestureTracker {
                 UserWindowGestureMatch::Conflict
             };
         }
+        if self
+            .denied_frames
+            .iter()
+            .any(|denied| observations_equal(*denied, sample))
+        {
+            return UserWindowGestureMatch::Conflict;
+        }
         UserWindowGestureMatch::None
     }
 
     fn mark_authorized(&mut self, sample: (PixelRect, f64)) {
         if let Some(active) = &mut self.active {
             if active
-                .latest_frame
+                .latest_verified_frame
                 .is_some_and(|latest| observations_equal(latest, sample))
             {
                 active.last_authorized_frame = Some(sample);
@@ -753,35 +892,85 @@ impl DesktopState {
         &self,
         window_number: isize,
         sample: (PixelRect, f64),
+        source: UserWindowGestureFrameSource,
     ) {
         self.user_window_gesture
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .note_frame(window_number, sample);
+            .note_frame(window_number, sample, source);
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn complete_user_window_gesture_from(
+        &self,
+        window_number: isize,
+        source: UserWindowGestureEndSource,
+        release_sample: Option<(PixelRect, f64)>,
+    ) {
+        self.user_window_gesture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .complete(window_number, source, release_sample);
     }
 
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn complete_user_window_gesture(
         &self,
         window_number: isize,
-        final_sample: (PixelRect, f64),
+        release_sample: Option<(PixelRect, f64)>,
     ) {
-        self.user_window_gesture
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .complete(window_number, final_sample);
+        self.complete_user_window_gesture_from(
+            window_number,
+            UserWindowGestureEndSource::MouseRelease,
+            release_sample,
+        );
     }
 
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn complete_user_window_resize_gesture(
         &self,
         window_number: isize,
-        final_sample: (PixelRect, f64),
+        release_sample: Option<(PixelRect, f64)>,
     ) {
+        self.complete_user_window_gesture_from(
+            window_number,
+            UserWindowGestureEndSource::LiveResizeEnd,
+            release_sample,
+        );
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn complete_user_window_gesture_fallback(
+        &self,
+        window_number: isize,
+        release_sample: Option<(PixelRect, f64)>,
+    ) {
+        self.complete_user_window_gesture_from(
+            window_number,
+            UserWindowGestureEndSource::ReleaseFallback,
+            release_sample,
+        );
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn cancel_user_window_gesture(&self, window_number: isize) {
         self.user_window_gesture
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .complete_resize(window_number, final_sample);
+            .cancel(window_number);
+    }
+
+    /// Clear any gesture-derived authorization left by the previous operation
+    /// when a new native request or recovery begins. Residual frames stay
+    /// denied so they cannot be re-admitted as novel strict events.
+    fn clear_user_window_gesture_authorization(&self) {
+        #[cfg(any(test, target_os = "macos"))]
+        {
+            self.user_window_gesture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear_authorization();
+        }
     }
 
     fn user_geometry_gesture_match(&self, sample: (PixelRect, f64)) -> UserWindowGestureMatch {
@@ -875,6 +1064,9 @@ impl DesktopState {
         if !apply.expects_any() {
             return None;
         }
+        // A new native geometry request starts a new operation; discard any
+        // final-frame authorization left by an earlier user gesture.
+        self.clear_user_window_gesture_authorization();
         let mut tracker = self
             .native_geometry_requests
             .lock()
@@ -2671,6 +2863,7 @@ fn try_adopt_geometry_for_activation(
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            state.clear_user_window_gesture_authorization();
             state.invalidate_geometry_event_frames();
             return GeometryAdoption::Coordinate(None);
         }
@@ -2679,6 +2872,7 @@ fn try_adopt_geometry_for_activation(
     if state.geometry_active_tasks.load(Ordering::SeqCst) > 0
         || state.has_pending_native_geometry_requests()
     {
+        state.clear_user_window_gesture_authorization();
         state.invalidate_geometry_event_frames();
         return GeometryAdoption::Coordinate(Some(generation));
     }
@@ -2786,6 +2980,7 @@ fn run_activation_geometry_coordination<I: ActivationGeometryIo>(
     plan: ActivationGeometryPlan,
     focused: bool,
 ) -> ActivationResult {
+    state.clear_user_window_gesture_authorization();
     let _flag = ActivationRecoveryFlag {
         state: Arc::clone(state),
     };
@@ -2943,6 +3138,7 @@ fn spawn_activation_geometry_coordination(
     plan: ActivationGeometryPlan,
     focused: bool,
 ) -> Result<ActivationStart, String> {
+    state.clear_user_window_gesture_authorization();
     state
         .activation_recovery_active
         .store(true, Ordering::SeqCst);
@@ -2995,6 +3191,7 @@ fn confirm_activation_recovery(
     generation: u64,
     focused: bool,
 ) -> ActivationResult {
+    state.clear_user_window_gesture_authorization();
     let _flag = ActivationRecoveryFlag {
         state: Arc::clone(state),
     };
@@ -3208,6 +3405,7 @@ fn begin_main_window_activation_ready(app: &AppHandle) -> Result<ActivationStart
     let Some(state) = state else {
         return Err("桌面状态尚未就绪，无法确认窗口恢复".to_string());
     };
+    state.clear_user_window_gesture_authorization();
     let generation = state.next_geometry_generation();
     state
         .activation_recovery_active
@@ -4833,9 +5031,13 @@ mod tests {
         sample: (PixelRect, f64),
     ) -> Option<(WindowFrameState, u64)> {
         state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, UserWindowGestureKind::Move);
-        state.note_user_window_gesture_frame(TEST_MAIN_WINDOW_NUMBER, sample);
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            sample,
+            UserWindowGestureFrameSource::UserDragInput,
+        );
         let result = state.validated_window_event_geometry(Some(sample));
-        state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, sample);
+        state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, Some(sample));
         result
     }
 
@@ -4846,13 +5048,29 @@ mod tests {
         final_sample: (PixelRect, f64),
     ) {
         state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, kind);
-        state.note_user_window_gesture_frame(TEST_MAIN_WINDOW_NUMBER, live_frame);
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            live_frame,
+            UserWindowGestureFrameSource::UserDragInput,
+        );
+        // The last real drag/resize notification of the operation arrives
+        // before release; the corresponding Tao Moved/Resized readback may be
+        // delivered only after mouse-up. The release snapshot matches it, but
+        // does not create the final-frame evidence by itself.
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            final_sample,
+            UserWindowGestureFrameSource::UserDragInput,
+        );
         match kind {
             UserWindowGestureKind::Resize => {
-                state.complete_user_window_resize_gesture(TEST_MAIN_WINDOW_NUMBER, final_sample);
+                state.complete_user_window_resize_gesture(
+                    TEST_MAIN_WINDOW_NUMBER,
+                    Some(final_sample),
+                );
             }
             UserWindowGestureKind::Move => {
-                state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, final_sample);
+                state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, Some(final_sample));
             }
         }
     }
@@ -7505,7 +7723,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_legal_move_c_survives_late_mixed_geometry_during_active_main_gesture() {
+    fn queued_legal_move_c_survives_programmatic_main_notifications_during_active_gesture() {
         let directory = tempfile::tempdir().unwrap();
         let old_target = PixelRect {
             x: 6000.0,
@@ -7564,7 +7782,11 @@ mod tests {
             assert!(!state.is_native_geometry_request_pending(newer_request));
             state.geometry.flush_frame(b_frame.clone());
             state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, kind);
-            state.note_user_window_gesture_frame(TEST_MAIN_WINDOW_NUMBER, (moved_c, 1.5));
+            state.note_user_window_gesture_frame(
+                TEST_MAIN_WINDOW_NUMBER,
+                (moved_c, 1.5),
+                UserWindowGestureFrameSource::UserDragInput,
+            );
             assert!(state.has_active_user_window_gesture());
             assert!(state.has_active_user_window_gesture_for(TEST_MAIN_WINDOW_NUMBER));
             let (frame, token) = state
@@ -7600,6 +7822,15 @@ mod tests {
                 state
                     .geometry
                     .queue_event(frame_for_rect(sample.0, sample.1), stale_epoch);
+                // Same main-window native notification path: a programmatic
+                // update posts DidMove/DidResize/DPI with no drag input, then
+                // its readback arrives. It must neither update the active
+                // gesture frame nor evict queued C.
+                state.note_user_window_gesture_frame(
+                    TEST_MAIN_WINDOW_NUMBER,
+                    sample,
+                    UserWindowGestureFrameSource::ProgrammaticWindowUpdate,
+                );
                 assert!(state
                     .validated_window_event_geometry(Some(sample))
                     .is_none());
@@ -7625,6 +7856,15 @@ mod tests {
                 state
                     .geometry
                     .queue_event(frame_for_rect(sample.0, sample.1), stale_epoch);
+                // Same main-window native notification path: a programmatic
+                // update posts DidMove/DidResize/DPI with no drag input, then
+                // its readback arrives. It must neither update the active
+                // gesture frame nor evict queued C.
+                state.note_user_window_gesture_frame(
+                    TEST_MAIN_WINDOW_NUMBER,
+                    sample,
+                    UserWindowGestureFrameSource::ProgrammaticWindowUpdate,
+                );
                 assert!(state
                     .validated_window_event_geometry(Some(sample))
                     .is_none());
@@ -7644,6 +7884,15 @@ mod tests {
                 state
                     .geometry
                     .queue_event(frame_for_rect(sample.0, sample.1), stale_epoch);
+                // Same main-window native notification path: a programmatic
+                // update posts DidMove/DidResize/DPI with no drag input, then
+                // its readback arrives. It must neither update the active
+                // gesture frame nor evict queued C.
+                state.note_user_window_gesture_frame(
+                    TEST_MAIN_WINDOW_NUMBER,
+                    sample,
+                    UserWindowGestureFrameSource::ProgrammaticWindowUpdate,
+                );
                 assert!(state
                     .validated_window_event_geometry(Some(sample))
                     .is_none());
@@ -7664,6 +7913,11 @@ mod tests {
                 state
                     .geometry
                     .queue_event(frame_for_rect(sample.0, sample.1), stale_epoch);
+                state.note_user_window_gesture_frame(
+                    TEST_MAIN_WINDOW_NUMBER,
+                    sample,
+                    UserWindowGestureFrameSource::ProgrammaticWindowUpdate,
+                );
                 sync_persist_geometry_sample(&state, Some(sample));
                 assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
                 assert_eq!(
@@ -7671,6 +7925,46 @@ mod tests {
                     Some(c_frame.clone())
                 );
             }
+            // Positive control: after a programmatic notification and old
+            // readback are rejected, a later frame attributed to this
+            // window's real drag/resize input is still accepted and saved.
+            let (state, settings_path) = setup(format!("active-followup-{kind_name}.json"), kind);
+            let old_sample = partial_samples[0];
+            state.note_user_window_gesture_frame(
+                TEST_MAIN_WINDOW_NUMBER,
+                old_sample,
+                UserWindowGestureFrameSource::ProgrammaticWindowUpdate,
+            );
+            assert!(state
+                .validated_window_event_geometry(Some(old_sample))
+                .is_none());
+            let followup = (
+                PixelRect {
+                    x: 520.0,
+                    y: 300.0,
+                    width: 900.0,
+                    height: 1040.0,
+                },
+                1.75_f64,
+            );
+            state.note_user_window_gesture_frame(
+                TEST_MAIN_WINDOW_NUMBER,
+                followup,
+                UserWindowGestureFrameSource::UserDragInput,
+            );
+            let (followup_frame, followup_token) = state
+                .validated_window_event_geometry(Some(followup))
+                .expect("later real user gesture frame accepted");
+            assert_eq!(followup_frame, frame_for_rect(followup.0, followup.1));
+            state
+                .geometry
+                .queue_event(followup_frame.clone(), followup_token);
+            state.geometry.flush();
+            assert_eq!(state.settings.get().frame, Some(followup_frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path)).get().frame,
+                Some(followup_frame)
+            );
         }
     }
 
@@ -7720,10 +8014,14 @@ mod tests {
         // neither arms the main window nor authorizes its old readback.
         let other_window = TEST_MAIN_WINDOW_NUMBER + 1;
         state.begin_user_window_gesture(other_window, UserWindowGestureKind::Move);
-        state.note_user_window_gesture_frame(other_window, (moved_c, 1.5));
+        state.note_user_window_gesture_frame(
+            other_window,
+            (moved_c, 1.5),
+            UserWindowGestureFrameSource::UserDragInput,
+        );
         assert!(!state.has_active_user_window_gesture());
         assert!(!state.has_active_user_window_gesture_for(TEST_MAIN_WINDOW_NUMBER));
-        state.complete_user_window_gesture(other_window, (moved_c, 1.5));
+        state.complete_user_window_gesture(other_window, Some((moved_c, 1.5)));
         assert!(state
             .validated_window_event_geometry(Some((historical, 1.0)))
             .is_none());
@@ -7742,9 +8040,17 @@ mod tests {
         assert!(state
             .validated_window_event_geometry(Some((moved_c, 1.5)))
             .is_none());
-        state.note_user_window_gesture_frame(TEST_MAIN_WINDOW_NUMBER, (moved_c, 1.5));
-        state.note_user_window_gesture_frame(other_window, (historical, 1.0));
-        state.complete_user_window_gesture(other_window, (historical, 1.0));
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            (moved_c, 1.5),
+            UserWindowGestureFrameSource::UserDragInput,
+        );
+        state.note_user_window_gesture_frame(
+            other_window,
+            (historical, 1.0),
+            UserWindowGestureFrameSource::UserDragInput,
+        );
+        state.complete_user_window_gesture(other_window, Some((historical, 1.0)));
         assert!(state.has_active_user_window_gesture());
 
         // Old native readbacks overlapping the active drag (full old target,
@@ -7812,7 +8118,7 @@ mod tests {
             SettingsStore::load(Some(settings_path.clone())).get().frame,
             Some(c_frame.clone())
         );
-        state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, (moved_c, 1.5));
+        state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, Some((moved_c, 1.5)));
         assert!(!state.has_active_user_window_gesture());
         // The confirmed old request and the consumed current gesture cannot
         // authorize repeated identical native readbacks.
@@ -7841,7 +8147,11 @@ mod tests {
         };
         let resized_frame = frame_for_rect(resized, 1.5);
         state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, UserWindowGestureKind::Resize);
-        state.note_user_window_gesture_frame(TEST_MAIN_WINDOW_NUMBER, (resized, 1.5));
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            (resized, 1.5),
+            UserWindowGestureFrameSource::UserDragInput,
+        );
         assert!(state.has_active_user_window_gesture_for(TEST_MAIN_WINDOW_NUMBER));
         for sample in [
             (historical, 1.0),
@@ -7868,7 +8178,7 @@ mod tests {
         state.geometry.queue_event(frame, token);
         state.geometry.sync_pending();
         assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
-        state.complete_user_window_resize_gesture(TEST_MAIN_WINDOW_NUMBER, (resized, 1.5));
+        state.complete_user_window_resize_gesture(TEST_MAIN_WINDOW_NUMBER, Some((resized, 1.5)));
         assert!(!state.has_active_user_window_gesture());
         state.geometry.flush();
         assert_eq!(state.settings.get().frame, Some(resized_frame.clone()));
@@ -8083,6 +8393,314 @@ mod tests {
         assert_eq!(
             SettingsStore::load(Some(settings_path)).get().frame,
             Some(expected)
+        );
+    }
+
+    #[test]
+    fn release_hooks_never_promote_old_mixed_snapshot_and_queued_c_survives_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_target = PixelRect {
+            x: 6000.0,
+            y: 100.0,
+            width: 700.0,
+            height: 900.0,
+        };
+        let native_b = PixelRect {
+            x: 180.0,
+            y: 140.0,
+            width: 760.0,
+            height: 940.0,
+        };
+        let moved_c = PixelRect {
+            x: 420.0,
+            y: 280.0,
+            width: 820.0,
+            height: 980.0,
+        };
+        let b_frame = frame_for_rect(native_b, 2.0);
+        let c_frame = frame_for_rect(moved_c, 1.5);
+        let old_mixed_samples = [
+            (
+                PixelRect {
+                    x: moved_c.x,
+                    y: moved_c.y,
+                    width: old_target.width,
+                    height: old_target.height,
+                },
+                1.5,
+            ),
+            (
+                PixelRect {
+                    x: old_target.x,
+                    y: old_target.y,
+                    width: moved_c.width,
+                    height: moved_c.height,
+                },
+                1.5,
+            ),
+            (moved_c, 1.0),
+        ];
+
+        let setup = |name: String, kind: UserWindowGestureKind| {
+            let settings_path = directory.path().join(name);
+            let state = DesktopState::new(Some(settings_path.clone()), None, None);
+            let old_request = state
+                .register_native_geometry_request(&old_target, &GeometryApplyResult::default())
+                .unwrap();
+            let newer_request = state
+                .register_native_geometry_request(&native_b, &GeometryApplyResult::default())
+                .unwrap();
+            assert!(state.resolve_native_geometry_requests(Some((old_target, 1.0))));
+            assert!(state.resolve_native_geometry_requests(Some((native_b, 2.0))));
+            assert!(!state.is_native_geometry_request_pending(old_request));
+            assert!(!state.is_native_geometry_request_pending(newer_request));
+            state.geometry.flush_frame(b_frame.clone());
+            state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, kind);
+            state.note_user_window_gesture_frame(
+                TEST_MAIN_WINDOW_NUMBER,
+                (moved_c, 1.5),
+                UserWindowGestureFrameSource::UserDragInput,
+            );
+            let (frame, token) = state
+                .validated_window_event_geometry(Some((moved_c, 1.5)))
+                .expect("active main-window C accepted through production event entry");
+            state.geometry.queue_event(frame, token);
+            state.geometry.sync_pending();
+            assert_eq!(state.settings.get().frame, Some(b_frame.clone()));
+            assert_eq!(
+                SettingsStore::load(Some(settings_path.clone())).get().frame,
+                Some(b_frame.clone())
+            );
+            (state, settings_path)
+        };
+
+        for (hook, kind, hook_name) in [
+            (
+                UserWindowGestureEndSource::MouseRelease,
+                UserWindowGestureKind::Move,
+                "mouse-release",
+            ),
+            (
+                UserWindowGestureEndSource::LiveResizeEnd,
+                UserWindowGestureKind::Resize,
+                "live-resize-end",
+            ),
+            (
+                UserWindowGestureEndSource::ReleaseFallback,
+                UserWindowGestureKind::Resize,
+                "release-fallback",
+            ),
+        ] {
+            for (index, release_sample) in old_mixed_samples.iter().copied().enumerate() {
+                let (state, settings_path) =
+                    setup(format!("release-old-mixed-{hook_name}-{index}.json"), kind);
+                // The release hook happens to read an old mixed frame (C
+                // position + old size, old position + C size, or C rect + old
+                // DPI). Ending the gesture must not promote that snapshot.
+                match hook {
+                    UserWindowGestureEndSource::MouseRelease => state.complete_user_window_gesture(
+                        TEST_MAIN_WINDOW_NUMBER,
+                        Some(release_sample),
+                    ),
+                    UserWindowGestureEndSource::LiveResizeEnd => state
+                        .complete_user_window_resize_gesture(
+                            TEST_MAIN_WINDOW_NUMBER,
+                            Some(release_sample),
+                        ),
+                    UserWindowGestureEndSource::ReleaseFallback => state
+                        .complete_user_window_gesture_fallback(
+                            TEST_MAIN_WINDOW_NUMBER,
+                            Some(release_sample),
+                        ),
+                }
+                assert!(!state.has_active_user_window_gesture());
+                assert!(state
+                    .validated_event_geometry(Some(release_sample))
+                    .is_none());
+                assert!(state
+                    .validated_window_event_geometry(Some(release_sample))
+                    .is_none());
+                // Close/exit synchronous refresh reads the same old mixed
+                // snapshot, rejects it, flushes from the queue, and keeps C.
+                sync_persist_geometry_sample(&state, Some(release_sample));
+                assert_eq!(state.settings.get().frame, Some(c_frame.clone()));
+                assert_eq!(
+                    SettingsStore::load(Some(settings_path)).get().frame,
+                    Some(c_frame.clone())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_replacement_request_and_recovery_clear_residual_gesture_authorization() {
+        let directory = tempfile::tempdir().unwrap();
+        let baseline = PixelRect {
+            x: 180.0,
+            y: 140.0,
+            width: 760.0,
+            height: 940.0,
+        };
+        let baseline_frame = frame_for_rect(baseline, 2.0);
+        let residual = PixelRect {
+            x: 420.0,
+            y: 280.0,
+            width: 820.0,
+            height: 980.0,
+        };
+        let residual_sample = (residual, 1.5);
+        let new_rect = PixelRect {
+            x: 300.0,
+            y: 220.0,
+            width: 800.0,
+            height: 960.0,
+        };
+
+        let fresh_state = |name: &str| {
+            let settings_path = directory.path().join(name);
+            let state = DesktopState::new(Some(settings_path.clone()), None, None);
+            state.geometry.flush_frame(baseline_frame.clone());
+            (state, settings_path)
+        };
+
+        // Active gesture cancelled before any readback: its latest observed
+        // frame is denied and can never become a strict or production frame.
+        let (state, settings_path) = fresh_state("cancel-active.json");
+        state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, UserWindowGestureKind::Move);
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            residual_sample,
+            UserWindowGestureFrameSource::UserDragInput,
+        );
+        state.cancel_user_window_gesture(TEST_MAIN_WINDOW_NUMBER);
+        assert!(!state.has_active_user_window_gesture());
+        assert!(state
+            .validated_window_event_geometry(Some(residual_sample))
+            .is_none());
+        assert!(state
+            .validated_event_geometry(Some(residual_sample))
+            .is_none());
+        sync_persist_geometry_sample(&state, Some(residual_sample));
+        assert_eq!(state.settings.get().frame, Some(baseline_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(baseline_frame.clone())
+        );
+
+        // A completed gesture left an unconsumed final-frame authorization;
+        // cancelling clears and denies that residual final frame too.
+        let (state, settings_path) = fresh_state("cancel-completed.json");
+        state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, UserWindowGestureKind::Move);
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            residual_sample,
+            UserWindowGestureFrameSource::UserDragInput,
+        );
+        state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, Some(residual_sample));
+        state.cancel_user_window_gesture(TEST_MAIN_WINDOW_NUMBER);
+        assert!(state
+            .validated_window_event_geometry(Some(residual_sample))
+            .is_none());
+        assert!(state
+            .validated_event_geometry(Some(residual_sample))
+            .is_none());
+        sync_persist_geometry_sample(&state, Some(residual_sample));
+        assert_eq!(state.settings.get().frame, Some(baseline_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(baseline_frame.clone())
+        );
+
+        // A replacement gesture of the same kind denies the old operation's
+        // frame while keeping the new gesture active for fresh input.
+        let (state, settings_path) = fresh_state("replace-active.json");
+        state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, UserWindowGestureKind::Move);
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            residual_sample,
+            UserWindowGestureFrameSource::UserDragInput,
+        );
+        state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, UserWindowGestureKind::Move);
+        assert!(state.has_active_user_window_gesture());
+        assert!(state
+            .validated_window_event_geometry(Some(residual_sample))
+            .is_none());
+        assert!(state
+            .validated_event_geometry(Some(residual_sample))
+            .is_none());
+        sync_persist_geometry_sample(&state, Some(residual_sample));
+        assert_eq!(state.settings.get().frame, Some(baseline_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(baseline_frame.clone())
+        );
+
+        // Starting a new native request clears the previous gesture's
+        // unconsumed final grant. Even after D is confirmed and saved, the
+        // old gesture frame A delivered again cannot enter the queue or
+        // overwrite D.
+        let (state, settings_path) = fresh_state("new-request.json");
+        state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, UserWindowGestureKind::Move);
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            residual_sample,
+            UserWindowGestureFrameSource::UserDragInput,
+        );
+        state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, Some(residual_sample));
+        let request = state
+            .register_native_geometry_request(&new_rect, &GeometryApplyResult::default())
+            .expect("new native geometry request registered");
+        assert!(state.resolve_native_geometry_requests(Some((new_rect, 1.25))));
+        assert!(!state.is_native_geometry_request_pending(request));
+        let new_frame = frame_for_rect(new_rect, 1.25);
+        state.queue_geometry_frame_and_flush(new_frame.clone());
+        assert_eq!(state.settings.get().frame, Some(new_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path.clone())).get().frame,
+            Some(new_frame.clone())
+        );
+        assert!(state
+            .validated_window_event_geometry(Some(residual_sample))
+            .is_none());
+        assert!(state
+            .validated_event_geometry(Some(residual_sample))
+            .is_none());
+        sync_persist_geometry_sample(&state, Some(residual_sample));
+        thread::sleep(Duration::from_millis(320));
+        state.geometry.sync_pending();
+        assert_eq!(state.settings.get().frame, Some(new_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(new_frame.clone())
+        );
+
+        // Recovery start (activation adoption forced into coordination)
+        // clears the same residual authorization as well.
+        let (state, settings_path) = fresh_state("recovery-start.json");
+        state.begin_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, UserWindowGestureKind::Move);
+        state.note_user_window_gesture_frame(
+            TEST_MAIN_WINDOW_NUMBER,
+            residual_sample,
+            UserWindowGestureFrameSource::UserDragInput,
+        );
+        state.complete_user_window_gesture(TEST_MAIN_WINDOW_NUMBER, Some(residual_sample));
+        let gate = lock_geometry_gate(&state);
+        assert_eq!(
+            try_adopt_geometry_for_activation(&state, None),
+            GeometryAdoption::Coordinate(None)
+        );
+        drop(gate);
+        assert!(state
+            .validated_window_event_geometry(Some(residual_sample))
+            .is_none());
+        assert!(state
+            .validated_event_geometry(Some(residual_sample))
+            .is_none());
+        sync_persist_geometry_sample(&state, Some(residual_sample));
+        assert_eq!(state.settings.get().frame, Some(baseline_frame.clone()));
+        assert_eq!(
+            SettingsStore::load(Some(settings_path)).get().frame,
+            Some(baseline_frame.clone())
         );
     }
 }
