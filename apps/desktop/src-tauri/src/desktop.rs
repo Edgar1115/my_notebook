@@ -5101,6 +5101,7 @@ mod tests {
 
     struct TestActivationIo<'a> {
         window: &'a Arc<Mutex<TestGeometryState>>,
+        read_observed: Option<mpsc::Sender<PixelRect>>,
         apply_gate: Option<mpsc::Receiver<()>>,
         apply_entered: Option<mpsc::Sender<()>>,
     }
@@ -5109,6 +5110,7 @@ mod tests {
         fn new(window: &'a Arc<Mutex<TestGeometryState>>) -> Self {
             Self {
                 window,
+                read_observed: None,
                 apply_gate: None,
                 apply_entered: None,
             }
@@ -5118,6 +5120,9 @@ mod tests {
     impl ActivationGeometryIo for TestActivationIo<'_> {
         fn read_actual(&mut self) -> Option<(PixelRect, f64)> {
             let window = self.window.lock().unwrap();
+            if let Some(observed) = &self.read_observed {
+                let _ = observed.send(window.rect);
+            }
             Some((window.rect, window.scale))
         }
 
@@ -5351,6 +5356,7 @@ mod tests {
         let coordinator_handle = thread::spawn(move || {
             let mut io = TestActivationIo {
                 window: &coordinator_window,
+                read_observed: None,
                 apply_gate: Some(apply_release_rx),
                 apply_entered: Some(apply_entered_tx),
             };
@@ -5504,6 +5510,18 @@ mod tests {
             }
             GeometryAdoption::Fast => panic!("submitted old task must coordinate"),
         };
+
+        // Let the old worker reach its settle cap before starting the
+        // coordinator's separate deadline. Worker exit leaves the native
+        // request pending even though the current frame is reachable.
+        assert_eq!(
+            old_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ok(())
+        );
+        old_handle.join().unwrap();
+        assert!(state.has_pending_native_geometry_requests());
+
+        let (read_observed_tx, read_observed_rx) = mpsc::channel();
         let (apply_entered_tx, apply_entered_rx) = mpsc::channel();
         let (apply_release_tx, apply_release_rx) = mpsc::channel::<()>();
         let coordinator_state = Arc::clone(&state);
@@ -5512,6 +5530,7 @@ mod tests {
         let coordinator_handle = thread::spawn(move || {
             let mut io = TestActivationIo {
                 window: &coordinator_window,
+                read_observed: Some(read_observed_tx),
                 apply_gate: Some(apply_release_rx),
                 apply_entered: Some(apply_entered_tx),
             };
@@ -5527,16 +5546,18 @@ mod tests {
             let _ = result_tx.send(result);
         });
 
-        // The old worker exits at its 300 ms wait cap without confirming the
-        // native request. The window is still visible and reachable here.
+        // Observe repeated reachable readbacks before releasing the old effect.
+        for _ in 0..2 {
+            assert_eq!(
+                read_observed_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap(),
+                safe_rect
+            );
+        }
         assert_eq!(
-            old_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Ok(())
-        );
-        old_handle.join().unwrap();
-        thread::sleep(Duration::from_millis(60));
-        assert!(
-            result_rx.try_recv().is_err(),
+            result_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
             "old worker exit at the settle cap must not permit activation success"
         );
         assert_eq!(state.settings.get().frame, Some(initial.clone()));
@@ -5553,8 +5574,9 @@ mod tests {
         apply_entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("coordinator recovers only after the old effect is confirmed");
-        assert!(
-            result_rx.try_recv().is_err(),
+        assert_eq!(
+            result_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
             "activation ack must wait for final recovery confirmation"
         );
         assert_eq!(state.settings.get().frame, Some(initial.clone()));
