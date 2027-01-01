@@ -657,6 +657,28 @@ swift test
   - P1-2-4：保留并全部通过 `dpi_only_updates_do_not_confirm_same_or_overlapping_older_requests`、`activation_fails_when_only_dpi_changes_after_shared_target_newer_confirmation`、`dpi_only_update_does_not_confirm_older_request_but_later_evidence_saves_actual_dpi`。
 - **实机与隔离启动**：本轮未执行 Apple Silicon 实机交互（按要求等独立复审通过后由用户配合）；五项验收保持待验：真实鼠标一次拖回历史位置、一次缩回历史尺寸；最小化后重复启动；物理拔屏后恢复；不同 backing scale 显示器间跨 DPI 拖动；托盘点击与现有快捷键。隔离启动：`pnpm --filter desktop-sticky-note tauri:build:debug` 后以 `HOME=/tmp/desktodo-r12-isolated/home TMPDIR=/tmp/desktodo-r12-isolated/tmp DESKTODO_TAURI_MODE=test DESKTODO_TAURI_DATA_DIR=/tmp/desktodo-r12-isolated/data ./target/debug/desktodo-desktop`（数据目录仅放 `fixtures/` 副本），不读写真实 Swift 数据。macOS Intel 保持 CI 已通过、真机待验；Windows/Linux 未改不验收；停在阶段 2.6 等独立复审，阶段 3、打包、发布与合并 `main` 待另行批准。
 
+### 6.2.15 阶段 2.6 macOS 实机收尾
+
+本次在 Apple M4 arm64、macOS 26.7.2（25G332）上使用本地 Tauri debug 构建、独立 `HOME`／`TMPDIR` 和 fixture 日记数据测试。屏幕为 Mi Monitor（1920 × 1080 点）和内建 Retina（1470 × 956 点），backing scale 均为 `2.0`。下表窗口位置和尺寸使用屏幕点，`settings.json` 帧使用物理像素。
+
+Mac 修复与回归测试提交为 `f6890429e2bbba7c0794b0187d5b93bdd3df2221`。远程构建结果见该提交的 [GitHub Checks](https://github.com/Edgar1115/my_notebook/commit/f6890429e2bbba7c0794b0187d5b93bdd3df2221/checks)。
+
+macOS 主窗口移动从本次标题栏按下或 AppKit 的移动开始通知建立跟踪，再用同一次 Quartz 按下、拖动与释放序列，以及跟随指针的窗口帧验证移动。松手后的 Tauri 读回若早于对应的原生几何通知，会等待可验证的最终帧，旧快照保持拒绝。新的手势、几何请求和快速激活会清理上一轮授权。实时缩放继续用 AppKit 的拖动事件和抓取边缘校验。
+
+本地验证包括格式检查、Rust workspace **217 项通过**（desktop **152 项**）、Clippy、前端 TypeScript/Vite 构建和 Apple Silicon Tauri debug 构建。回归覆盖松手后原生移动、提前读回、旧快照、快速激活后的旧授权、历史尺寸和仅 DPI 变化。
+
+| Apple Silicon 实机项 | 结果 | 记录 |
+| --- | --- | --- |
+| 一次拖回历史位置 | **通过** | 修复前实际拖回 `(1516, 58)`，设置与重启仍为移开后的 `(489, 78)`。修复版从 `(780, 246)` 拖回 `(1515, 59)`，距历史位置每轴 1 点（2 物理像素，在容差内）。尺寸保持 376 × 504，保存帧为 `(3030, 118, 752, 1008, @2)`。正常退出与重启均读回该帧，实际窗口一致。原始记录 `position-restart.json`。 |
+| 一次缩回历史尺寸 | **通过（上一版真机，本次回归通过）** | 高度从 833 缩回 619，历史高度为 620，相差 1 点。位置 `(489, 78)`、宽度 376 保持不变，保存帧为 `(978, 156, 752, 1238, @2)`，正常重启一致。原始记录 `size-restart.json`。 |
+| 鼠标最小化后重复启动 | **通过** | 实际点击黄色按钮后，在同一隔离目录启动次进程，316 ms 后退出码为 0。同一主窗口恢复可见，位置 `(1515, 59)` 和尺寸 376 × 504 保持一致。原始记录 `minimize-relaunch.json`。 |
+| 物理拔屏后恢复 | **通过** | 隔离版正常退出后物理拔掉 Mi Monitor，系统仅剩内屏。原窗口位置已离屏。启动后窗口完整落在内屏 `(1066, 61)`，尺寸 376 × 620，保存帧为 `(2132, 122, 752, 1240, @2)`。再次正常重启后实际窗口与保存帧一致。原始记录 `unplug-recovery.json`。 |
+| 托盘隐藏与显示 | **通过** | 内屏菜单栏空间不足，接回外屏后鼠标点击「隐藏窗口」和「显示窗口」。同一进程持续运行，窗口恢复到隐藏前的 `(532, 164)`、978 × 779，设置文件中的帧保持一致。原始记录 `tray-roundtrip.json`。 |
+| 物理键盘 `⌘W` | **通过** | 按键后窗口隐藏，进程继续运行。再次启动次进程返回 0，原窗口恢复到 `(532, 164)`、978 × 779，设置文件中的帧保持一致。原始记录 `shortcut-command-w.json`。 |
+| 跨物理 DPI 拖动 | **待验** | 两块屏幕的 backing scale 都是 `2.0`。使用不同 backing scale 的屏幕时，验证松手后实际位置、尺寸、DPI、落盘与重启读回。 |
+
+窗口可见性和屏幕点坐标取自系统窗口列表，持久化帧取自隔离目录的 `settings.json`。以上关键读数保存在本节，原始 JSON 文件来自临时测试目录。Intel Mac 真机仍待验。Windows 和 Linux 的实机状态沿用此前记录，阶段 3 等待单独批准。
+
 ### 6.3 界面验收清单
 
 - 保留日记、月日志、未来日志、合集、索引；页面内标签切换不弹多余窗口。

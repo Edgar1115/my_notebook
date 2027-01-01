@@ -391,6 +391,12 @@ pnpm --filter desktop-sticky-note tauri:build:debug
   ```
 - **Apple Silicon 实机验收**：本轮按指示未执行真实鼠标/托盘/物理按键/物理拔屏或实机恢复操作，五项（历史位置与历史尺寸拖回、最小化后重复启动、物理拔屏恢复、跨物理 DPI、托盘与物理快捷键）保持 **待验**，等独立代码复审通过后由用户配合执行；当前环境仍为 Apple M4 arm64、macOS 26.7.2（25G332），两块显示器 backing scale 均为 2.0。macOS Intel 保持 CI 通过、真机待验；Windows/Linux 本轮未改不验收。交付后停在阶段 2.6 等待独立复审，阶段 3、打包、发布与合并 `main` 待用户另行批准。
 
+### 阶段 2.6 macOS 实机收尾
+
+Apple Silicon 隔离版已验证拖回历史位置、缩回历史尺寸、鼠标最小化后重复启动、物理拔屏恢复、托盘隐藏与显示、物理键盘 `⌘W`。跨 DPI 拖动待验，两块实测屏幕的 backing scale 均为 `2.0`。详细结果见 [macOS 修复与实机记录](docs/cross-platform-architecture.md#6215-阶段-26-macos-实机收尾)。
+
+本次验收限 macOS。Intel Mac 真机、Windows 和 Linux 实机结果沿用现有待验状态，阶段 3 等待单独批准。
+
 ### 功能对照矩阵（原 Swift 基准 → Tauri 实现）
 
 | 功能 | Tauri 实现与验证（自动化 + 真实 WebView） | 状态 |
