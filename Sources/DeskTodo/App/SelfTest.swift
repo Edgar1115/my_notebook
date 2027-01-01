@@ -878,8 +878,9 @@ final class SelfTestRunner {
         )
         expectPageLayoutOK("月日志视图（月历、记录区、反思区）布局不重叠不溢出")
 
-        // Calendar jump to a daily log and return.
-        let targetDay = today.adding(days: -1, calendar: calendar)
+        // Jump to a different day in the displayed month, then return.
+        let dayOffset = today.day == 1 ? 1 : -1
+        let targetDay = today.adding(days: dayOffset, calendar: calendar)
         if let rect = monthly.debugCalendarView.debugDayRect(for: targetDay) {
             expect(rect.minX >= 0 && rect.maxX <= monthly.debugCalendarView.bounds.width + 0.5 && rect.maxY <= monthly.debugCalendarView.bounds.height + 0.5, "月历日期格均在日历视图内")
         } else {
