@@ -2652,7 +2652,8 @@ button:disabled {
   color: var(--ink-secondary);
 }
 
-.appearance-select {
+.appearance-field .editorial-select {
+  flex: 1 1 auto;
   width: 100%;
 }
 

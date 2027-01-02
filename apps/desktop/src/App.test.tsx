@@ -475,6 +475,11 @@ async function renderApp(bridge = makeBridge()) {
   return bridge;
 }
 
+function chooseAppearanceMode(dialog: HTMLElement, optionName: string) {
+  fireEvent.click(within(dialog).getByRole("combobox", { name: "外观模式" }));
+  fireEvent.click(screen.getByRole("option", { name: optionName }));
+}
+
 describe("stage 2.1 main window and journal shell", () => {
   it("renders the compact masthead, primary and secondary navigation in one window", async () => {
     const bridge = makeBridge();
@@ -4752,17 +4757,13 @@ describe("stage 2.5 desktop interaction: appearance, pin, tray commands and shor
       appearance: null,
     });
 
-    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
-      target: { value: "system" },
-    });
+    chooseAppearanceMode(dialog, "跟随系统");
     expect(document.documentElement.dataset.appearance).toBe("system");
     expect(bridge.updateAppearance).toHaveBeenLastCalledWith({
       fontScale: null,
       appearance: "system",
     });
-    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
-      target: { value: "dark" },
-    });
+    chooseAppearanceMode(dialog, "深色");
     expect(document.documentElement.dataset.appearance).toBe("dark");
   });
 
@@ -5407,9 +5408,7 @@ describe("stage 2.6 review regressions: settings events and cross-field appearan
     fireEvent.change(within(dialog).getByRole("slider", { name: "字体大小" }), {
       target: { value: "125" },
     });
-    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
-      target: { value: "dark" },
-    });
+    chooseAppearanceMode(dialog, "深色");
     expect(document.documentElement.style.getPropertyValue("--font-scale")).toBe("1.25");
     expect(document.documentElement.dataset.appearance).toBe("dark");
 
@@ -5444,9 +5443,7 @@ describe("stage 2.6 review regressions: settings events and cross-field appearan
 
     fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
     const dialog = screen.getByRole("dialog", { name: "外观设置" });
-    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
-      target: { value: "system" },
-    });
+    chooseAppearanceMode(dialog, "跟随系统");
     fireEvent.change(within(dialog).getByRole("slider", { name: "字体大小" }), {
       target: { value: "150" },
     });
@@ -5485,9 +5482,7 @@ describe("stage 2.6 review regressions: settings events and cross-field appearan
     fireEvent.change(within(dialog).getByRole("slider", { name: "字体大小" }), {
       target: { value: "125" },
     });
-    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
-      target: { value: "dark" },
-    });
+    chooseAppearanceMode(dialog, "深色");
 
     await act(async () => {
       fontRequest.reject(new Error("字体保存失败"));
@@ -5520,12 +5515,8 @@ describe("stage 2.6 review regressions: settings events and cross-field appearan
 
     fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
     const dialog = screen.getByRole("dialog", { name: "外观设置" });
-    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
-      target: { value: "system" },
-    });
-    fireEvent.change(within(dialog).getByLabelText("外观模式"), {
-      target: { value: "dark" },
-    });
+    chooseAppearanceMode(dialog, "跟随系统");
+    chooseAppearanceMode(dialog, "深色");
     await act(async () => {
       second.resolve(desktopView({ revision: 2, appearance: "dark" }));
     });

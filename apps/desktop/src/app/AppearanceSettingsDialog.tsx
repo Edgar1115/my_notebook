@@ -6,6 +6,13 @@ import {
   type AppearanceMode,
   type AppearanceSettings,
 } from "./appearance";
+import { EditorialSelect, type EditorialSelectOption } from "./EditorialSelect";
+
+const APPEARANCE_MODE_OPTIONS: EditorialSelectOption[] = [
+  { value: "paper", label: "纸面" },
+  { value: "system", label: "跟随系统" },
+  { value: "dark", label: "深色" },
+];
 
 export interface AppearanceSettingsDialogProps {
   appearance: AppearanceSettings;
@@ -119,18 +126,14 @@ export function AppearanceSettingsDialog({
           <label htmlFor={modeId} className="appearance-label">
             外观模式
           </label>
-          <select
+          <EditorialSelect
             id={modeId}
-            className="date-picker appearance-select"
+            label="外观模式"
+            menuHeading="外观索引 · EDITIONS"
             value={appearance.mode}
-            onChange={(event) =>
-              onModeChange(event.target.value as AppearanceMode)
-            }
-          >
-            <option value="paper">纸面</option>
-            <option value="system">跟随系统</option>
-            <option value="dark">深色</option>
-          </select>
+            options={APPEARANCE_MODE_OPTIONS}
+            onChange={(value) => onModeChange(value as AppearanceMode)}
+          />
         </div>
 
         <div className="appearance-actions">
