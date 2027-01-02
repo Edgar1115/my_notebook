@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import type { JournalCollection, JournalEntryKind } from "@desktodo/contracts";
+import { EditorialSelect, type EditorialSelectOption } from "../../app/EditorialSelect";
 import type { RapidDraft } from "../../app/uiState";
 import type { EventOption } from "./eventOptions";
 import type { RapidLogSubmission } from "./types";
@@ -98,6 +99,23 @@ export function RapidLogPanel({
     eventOptions.some((option) => option.id === draft.eventId)
       ? draft.eventId
       : null;
+  const collectionOptions: EditorialSelectOption[] = [
+    { value: "", label: "不加入合集" },
+    ...selectableCollections.map((collection) => ({
+      value: collection.id,
+      label: collection.name,
+    })),
+    ...(onCreateCollection
+      ? [{ value: "__create__", label: "＋ 新建合集", tone: "create" as const }]
+      : []),
+  ];
+  const eventSelectOptions: EditorialSelectOption[] = [
+    { value: "", label: "不归属事件" },
+    ...eventOptions.map((option) => ({
+      value: option.id,
+      label: option.title,
+    })),
+  ];
 
   useEffect(() => {
     if (focusSignal === undefined || focusSignal <= 0) return;
@@ -161,6 +179,18 @@ export function RapidLogPanel({
     void submitDraft();
   }
 
+  function handleCollectionSelect(value: string) {
+    if (value === "__create__") {
+      setCreatingCollection(true);
+      setNewCollectionName("");
+      setCreateError(null);
+      return;
+    }
+    setCreatingCollection(false);
+    setCreateError(null);
+    onDraftChange({ collectionId: value || null });
+  }
+
   return (
     <section className="rapid-panel" aria-label="快速记录">
       <p className="rapid-kicker" aria-hidden="true">
@@ -205,58 +235,34 @@ export function RapidLogPanel({
       <div className="rapid-picker-row">
         <div className="rapid-picker">
           <label htmlFor={collectionSelectId}>合集</label>
-          <select
+          <EditorialSelect
             id={collectionSelectId}
-            className="date-picker rapid-select"
-            aria-label="条目合集"
+            label="条目合集"
+            menuHeading="合集索引 · COLLECTIONS"
             value={
               creatingCollection
                 ? "__create__"
                 : (selectedCollectionId ?? "")
             }
+            options={collectionOptions}
             disabled={controlsDisabled}
-            onChange={(event) => {
-              const value = event.target.value;
-              if (value === "__create__") {
-                setCreatingCollection(true);
-                setNewCollectionName("");
-                setCreateError(null);
-                return;
-              }
-              setCreatingCollection(false);
-              setCreateError(null);
-              onDraftChange({ collectionId: value || null });
-            }}
-          >
-            <option value="">不加入合集</option>
-            {selectableCollections.map((collection) => (
-              <option key={collection.id} value={collection.id}>
-                {collection.name}
-              </option>
-            ))}
-            {onCreateCollection ? <option value="__create__">＋ 新建合集</option> : null}
-          </select>
+            onChange={handleCollectionSelect}
+          />
         </div>
         {kind === "task" ? (
           <div className="rapid-picker">
             <label htmlFor={eventSelectId}>归属事件</label>
-            <select
+            <EditorialSelect
               id={eventSelectId}
-              className="date-picker rapid-select"
-              aria-label="归属事件"
+              label="归属事件"
+              menuHeading="事件索引 · EVENTS"
               value={selectedEventId ?? ""}
+              options={eventSelectOptions}
               disabled={controlsDisabled}
-              onChange={(event) =>
-                onDraftChange({ eventId: event.target.value || null })
+              onChange={(value) =>
+                onDraftChange({ eventId: value || null })
               }
-            >
-              <option value="">不归属事件</option>
-              {eventOptions.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.title}
-                </option>
-              ))}
-            </select>
+            />
           </div>
         ) : null}
       </div>

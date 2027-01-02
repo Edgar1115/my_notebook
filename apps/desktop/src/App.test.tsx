@@ -3781,24 +3781,40 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     bridge.addRapidEntry.mockResolvedValueOnce({ ...initial, revision: 9 });
     await renderApp(bridge);
 
-    const collectionSelect = screen.getByLabelText("条目合集") as HTMLSelectElement;
-    const optionTexts = within(collectionSelect)
-      .getAllByRole("option")
-      .map((option) => option.textContent);
-    expect(optionTexts).toContain("不加入合集");
-    expect(optionTexts).toContain("项目");
-    expect(optionTexts).toContain("＋ 新建合集");
-    expect(optionTexts).not.toContain("旧项目");
+    const collectionSelect = screen.getByRole("combobox", { name: "条目合集" });
+    expect(collectionSelect.textContent).toContain("不加入合集");
+    fireEvent.click(collectionSelect);
+    expect(collectionSelect.getAttribute("aria-expanded")).toBe("true");
+    const collectionList = screen.getByRole("listbox", { name: "条目合集" });
+    expect(
+      within(collectionList).getByRole("option", { name: "不加入合集" }),
+    ).toBeTruthy();
+    expect(
+      within(collectionList).getByRole("option", { name: "项目" }),
+    ).toBeTruthy();
+    expect(
+      within(collectionList).getByRole("option", { name: "＋ 新建合集" }),
+    ).toBeTruthy();
+    expect(
+      within(collectionList).queryByRole("option", { name: "旧项目" }),
+    ).toBeNull();
+    fireEvent.click(within(collectionList).getByRole("option", { name: "项目" }));
+    expect(screen.queryByRole("listbox", { name: "条目合集" })).toBeNull();
+    expect(collectionSelect.textContent).toContain("项目");
 
-    const eventSelect = screen.getByLabelText("归属事件") as HTMLSelectElement;
-    const eventOptionTexts = within(eventSelect)
-      .getAllByRole("option")
-      .map((option) => option.textContent);
-    expect(eventOptionTexts).toContain("不归属事件");
-    expect(eventOptionTexts).toContain("○ 产品评审 · 12月23日");
-
-    fireEvent.change(collectionSelect, { target: { value: "collection-1" } });
-    fireEvent.change(eventSelect, { target: { value: "event-1" } });
+    const eventSelect = screen.getByRole("combobox", { name: "归属事件" });
+    fireEvent.click(eventSelect);
+    const eventList = screen.getByRole("listbox", { name: "归属事件" });
+    expect(
+      within(eventList).getByRole("option", { name: "不归属事件" }),
+    ).toBeTruthy();
+    expect(
+      within(eventList).getByRole("option", { name: "○ 产品评审 · 12月23日" }),
+    ).toBeTruthy();
+    fireEvent.click(
+      within(eventList).getByRole("option", { name: "○ 产品评审 · 12月23日" }),
+    );
+    expect(eventSelect.textContent).toContain("产品评审");
     fireEvent.change(screen.getByLabelText("快速记录内容"), {
       target: { value: "带归属的任务" },
     });
@@ -3817,8 +3833,9 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     ).toContain("已加入合集「项目」 · 已归属事件「产品评审」");
 
     // Inline creation failure keeps the creator and its input open.
-    const failedCollectionSelect = screen.getByLabelText("条目合集") as HTMLSelectElement;
-    fireEvent.change(failedCollectionSelect, { target: { value: "__create__" } });
+    const failedCollectionSelect = screen.getByRole("combobox", { name: "条目合集" });
+    fireEvent.click(failedCollectionSelect);
+    fireEvent.click(screen.getByRole("option", { name: "＋ 新建合集" }));
     const nameInput = screen.getByLabelText("新合集名称") as HTMLInputElement;
     fireEvent.change(nameInput, { target: { value: "新合集" } });
     bridge.createCollection.mockRejectedValueOnce(new Error("合集名称已存在"));
@@ -3847,8 +3864,8 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     fireEvent.click(screen.getByRole("button", { name: "创建" }));
     await waitFor(() => expect(screen.queryByLabelText("新合集名称")).toBeNull());
     expect(
-      (screen.getByLabelText("条目合集") as HTMLSelectElement).value,
-    ).toBe("collection-new");
+      screen.getByRole("combobox", { name: "条目合集" }).textContent,
+    ).toContain("新合集");
     expect(bridge.createCollection).toHaveBeenLastCalledWith(
       expect.objectContaining({ name: "新合集", colorHex: null }),
     );
@@ -3882,6 +3899,36 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     );
     fireEvent.click(screen.getByRole("button", { name: "– 笔记" }));
     expect(screen.queryByLabelText("归属事件")).toBeNull();
+  });
+
+  it("supports keyboard selection, Escape and outside dismissal on editorial pickers", async () => {
+    const bridge = makeBridge({ ...baseSnapshot });
+    await renderApp(bridge);
+    const collectionSelect = screen.getByRole("combobox", { name: "条目合集" });
+    collectionSelect.focus();
+    fireEvent.keyDown(collectionSelect, { key: "ArrowDown" });
+    expect(collectionSelect.getAttribute("aria-expanded")).toBe("true");
+    const list = screen.getByRole("listbox", { name: "条目合集" });
+    expect(
+      within(list)
+        .getByRole("option", { name: "不加入合集" })
+        .getAttribute("aria-selected"),
+    ).toBe("true");
+    fireEvent.keyDown(collectionSelect, { key: "ArrowDown" });
+    fireEvent.keyDown(collectionSelect, { key: "Enter" });
+    expect(screen.queryByRole("listbox", { name: "条目合集" })).toBeNull();
+    expect(collectionSelect.textContent).toContain("项目");
+
+    fireEvent.keyDown(collectionSelect, { key: "ArrowDown" });
+    expect(collectionSelect.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.keyDown(collectionSelect, { key: "Escape" });
+    expect(screen.queryByRole("listbox", { name: "条目合集" })).toBeNull();
+    expect(collectionSelect.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.keyDown(collectionSelect, { key: " " });
+    expect(collectionSelect.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("listbox", { name: "条目合集" })).toBeNull();
   });
 
   it("assigns, reassigns and cancels task event ownership through the inline palette", async () => {

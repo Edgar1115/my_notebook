@@ -1180,12 +1180,199 @@ button:disabled {
 
 /* Keep the two rapid pickers fixed-width, independent of window width. */
 .rapid-select {
+  position: relative;
   min-width: 0;
   max-width: 100%;
   flex: 0 0 auto;
   width: 13rem;
-  border-color: var(--border);
+}
+
+/* Editorial select — printed index card popup instead of a native menu. */
+.editorial-select-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  width: 100%;
+  min-width: 0;
+  min-height: 1.85rem;
+  margin: 0;
+  padding: 0.2rem 0.46rem 0.2rem 0.52rem;
+  border: 1px solid var(--ink-secondary);
+  border-radius: 0;
   background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 0.73rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 90ms linear, border-color 90ms linear;
+}
+
+.editorial-select-trigger:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--surface-raised);
+}
+
+.editorial-select-trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.editorial-select-trigger:disabled {
+  background: var(--paper-shade);
+  border-color: var(--hairline);
+  color: var(--ink-tertiary);
+  opacity: 0.75;
+  cursor: default;
+}
+
+.editorial-select-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editorial-select-chevron {
+  flex: none;
+  width: 0.58rem;
+  height: 0.38rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+  color: var(--ink-secondary);
+  transition: transform 90ms linear;
+}
+
+.editorial-select-trigger[aria-expanded="true"] .editorial-select-chevron {
+  color: var(--accent);
+  transform: rotate(180deg);
+}
+
+.editorial-select-menu {
+  position: fixed;
+  z-index: 400;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--ink);
+  border-top: 3px double var(--rule);
+  border-radius: 0;
+  background: var(--surface-raised);
+  color: var(--ink);
+  box-shadow: 3px 3px 0 var(--hairline);
+}
+
+.editorial-select-menu[data-placement="above"] {
+  border-top: 1px solid var(--ink);
+  border-bottom: 3px double var(--rule);
+}
+
+.editorial-select-heading {
+  flex: none;
+  margin: 0;
+  padding: 0.34rem 0.58rem 0.3rem;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--paper-shade);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 0.53rem;
+  font-weight: 700;
+  line-height: 1.45;
+  letter-spacing: 0.17em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.editorial-select-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0.14rem 0 0.18rem;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-tertiary) transparent;
+}
+
+.editorial-select-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.34rem;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0.36rem 0.58rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 0.8rem;
+  font-weight: 500;
+  line-height: 1.45;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background-color 70ms linear, color 70ms linear;
+}
+
+.editorial-select-option + .editorial-select-option {
+  border-top: 1px solid var(--hairline);
+}
+
+.editorial-select-option.is-selected:not(.is-active) {
+  background: var(--accent-wash);
+}
+
+.editorial-select-option.is-active {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.editorial-select-mark {
+  flex: none;
+  width: 0.8rem;
+  margin-top: 0.04rem;
+  color: var(--accent);
+  font-family: var(--font-headline);
+  font-size: 0.6rem;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.editorial-select-option.is-active .editorial-select-mark {
+  color: var(--paper);
+}
+
+.editorial-select-option.is-create {
+  margin-top: 0.08rem;
+  border-top: 3px double var(--border);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding-top: 0.4rem;
+  padding-bottom: 0.38rem;
+}
+
+.editorial-select-option.is-create.is-active {
+  background: var(--accent);
+  color: var(--paper);
+}
+
+.editorial-select-option.is-create.is-active .editorial-select-mark {
+  color: var(--paper);
 }
 
 .inline-collection-creator {
