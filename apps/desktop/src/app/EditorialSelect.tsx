@@ -149,6 +149,14 @@ export function EditorialSelect({
 
   useEffect(() => {
     if (!open) return;
+    function handleMenuKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+    }
     function handleOutsideMouseDown(event: MouseEvent) {
       const target = event.target as Node | null;
       if (!target) return;
@@ -163,9 +171,11 @@ export function EditorialSelect({
     function handleWindowBlur() {
       setOpen(false);
     }
+    document.addEventListener("keydown", handleMenuKeyDown, true);
     document.addEventListener("mousedown", handleOutsideMouseDown);
     window.addEventListener("blur", handleWindowBlur);
     return () => {
+      document.removeEventListener("keydown", handleMenuKeyDown, true);
       document.removeEventListener("mousedown", handleOutsideMouseDown);
       window.removeEventListener("blur", handleWindowBlur);
     };

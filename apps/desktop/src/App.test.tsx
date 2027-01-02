@@ -3996,6 +3996,108 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     expect(document.activeElement).toBe(recordDate);
   });
 
+  it("keeps calendar focus after mouse month navigation and restores it on Escape for all three date fields", async () => {
+    const bridge = makeBridge({ ...baseSnapshot });
+    await renderApp(bridge);
+
+    async function exerciseDatePicker(
+      input: HTMLInputElement,
+      initialValue: string,
+      expectedNextMonthDay: string,
+      expectedNextYearDay: string,
+      expectedAfterArrow: string,
+      expectedFinalIso: string,
+    ) {
+      fireEvent.click(input);
+      let dialog = screen.getByRole("dialog", { name: "选择日期" });
+      expect(within(dialog).getByText("2026年12月")).toBeTruthy();
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "下个月" }));
+      expect(screen.getByRole("dialog", { name: "选择日期" })).toBeTruthy();
+      expect(within(dialog).getByText("2027年1月")).toBeTruthy();
+      const focusedAfterMonth = document.activeElement as HTMLElement | null;
+      expect(focusedAfterMonth).not.toBeNull();
+      expect(dialog.contains(focusedAfterMonth)).toBe(true);
+      expect(focusedAfterMonth?.getAttribute("aria-label")).toBe(
+        expectedNextMonthDay,
+      );
+      expect(input.value).toBe(initialValue);
+
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "选择日期" })).toBeNull();
+      expect(document.activeElement).toBe(input);
+      expect(input.value).toBe(initialValue);
+
+      fireEvent.click(input);
+      dialog = screen.getByRole("dialog", { name: "选择日期" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "下一年" }));
+      expect(within(dialog).getByText("2027年12月")).toBeTruthy();
+      const focusedAfterYear = document.activeElement as HTMLElement | null;
+      expect(focusedAfterYear).not.toBeNull();
+      expect(dialog.contains(focusedAfterYear)).toBe(true);
+      expect(focusedAfterYear?.getAttribute("aria-label")).toBe(
+        expectedNextYearDay,
+      );
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+      expect((document.activeElement as HTMLElement).getAttribute("aria-label")).toBe(
+        expectedAfterArrow,
+      );
+      fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+      expect(screen.queryByRole("dialog", { name: "选择日期" })).toBeNull();
+      expect(document.activeElement).toBe(input);
+      await waitFor(() => expect(input.value).toBe(expectedFinalIso));
+    }
+
+    const recordDate = screen.getByRole("combobox", {
+      name: "记录日期",
+    }) as HTMLInputElement;
+    await exerciseDatePicker(
+      recordDate,
+      "2026-12-23",
+      "2027年1月23日",
+      "2027年12月23日",
+      "2027年12月24日",
+      "2027-12-24",
+    );
+
+    const taskRow = screen.getByTestId("entry-task-open");
+    fireEvent.click(within(taskRow).getByRole("button", { name: "迁移" }));
+    const palette = await screen.findByRole("group", {
+      name: "迁移未完成任务：「写周报」",
+    });
+    const targetDate = within(palette).getByLabelText(
+      "目标日期",
+    ) as HTMLInputElement;
+    expect(targetDate.value).toBe("2026-12-24");
+    // Day 24 shifts to 2027-12-25 after ArrowRight.
+    await exerciseDatePicker(
+      targetDate,
+      "2026-12-24",
+      "2027年1月24日",
+      "2027年12月24日",
+      "2027年12月25日",
+      "2027-12-25",
+    );
+    expect(
+      screen.getByRole("group", { name: "迁移未完成任务：「写周报」" }),
+    ).toBeTruthy();
+
+    const journalDate = screen.getByRole("combobox", {
+      name: "日记日期",
+    }) as HTMLInputElement;
+    await exerciseDatePicker(
+      journalDate,
+      "2026-12-23",
+      "2027年1月23日",
+      "2027年12月23日",
+      "2027年12月24日",
+      "2027-12-24",
+    );
+    await waitFor(() =>
+      expect(screen.getByText("2027年12月24日 · 星期五")).toBeTruthy(),
+    );
+  });
+
   it("assigns, reassigns and cancels task event ownership through the inline palette", async () => {
     let latest: JournalSnapshot = { ...baseSnapshot, revision: 7 };
     const bridge = makeBridge(latest);
@@ -4765,6 +4867,32 @@ describe("stage 2.5 desktop interaction: appearance, pin, tray commands and shor
     });
     chooseAppearanceMode(dialog, "深色");
     expect(document.documentElement.dataset.appearance).toBe("dark");
+  });
+
+  it("closes only the appearance dropdown on the first Escape and the dialog on the second", async () => {
+    const bridge = makeBridge();
+    await renderApp(bridge);
+    fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
+    const dialog = screen.getByRole("dialog", { name: "外观设置" });
+    const modeTrigger = within(dialog).getByRole("combobox", {
+      name: "外观模式",
+    });
+    expect(document.documentElement.dataset.appearance).toBe("paper");
+
+    fireEvent.click(modeTrigger);
+    expect(modeTrigger.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("listbox", { name: "外观模式" })).toBeTruthy();
+
+    fireEvent.keyDown(modeTrigger, { key: "Escape" });
+    expect(screen.queryByRole("listbox", { name: "外观模式" })).toBeNull();
+    expect(modeTrigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(modeTrigger);
+    expect(screen.getByRole("dialog", { name: "外观设置" })).toBeTruthy();
+    expect(document.documentElement.dataset.appearance).toBe("paper");
+    expect(bridge.updateAppearance).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(modeTrigger, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "外观设置" })).toBeNull();
   });
 
   it("supports Cmd/Ctrl font shortcuts, rapid focus shortcut and IME composition guard", async () => {

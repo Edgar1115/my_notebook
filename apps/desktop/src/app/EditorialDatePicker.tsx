@@ -43,10 +43,104 @@ const FALLBACK_POPOVER_HEIGHT = 320;
 const VIEWPORT_MARGIN = 8;
 const POPOVER_GAP = 4;
 const MAX_POPOVER_HEIGHT = 420;
-const MIN_POPOVER_HEIGHT = 140;
 
 function pad(value: number, length: number): string {
   return String(value).padStart(length, "0");
+}
+
+interface PopoverMetrics {
+  naturalHeight: number;
+  chromeHeight: number;
+  gridRowHeight: number;
+}
+
+interface VisibleBounds {
+  width: number;
+  height: number;
+}
+
+function px(value: string): number {
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Intersects the trigger's rect with the WebView viewport and every clipping
+ * ancestor (the log scroll area, app shell, etc.). A rect that is merely still
+ * inside the viewport but scrolled under an `overflow` container is hidden.
+ */
+function visibleTriggerBounds(
+  trigger: HTMLElement,
+  rect: DOMRect,
+  viewportWidth: number,
+  viewportHeight: number,
+): VisibleBounds {
+  let left = Math.max(rect.left, 0);
+  let top = Math.max(rect.top, 0);
+  let right = Math.min(rect.right, viewportWidth);
+  let bottom = Math.min(rect.bottom, viewportHeight);
+  for (
+    let ancestor = trigger.parentElement;
+    ancestor;
+    ancestor = ancestor.parentElement
+  ) {
+    const style = window.getComputedStyle(ancestor);
+    const clipsX = style.overflowX !== "visible";
+    const clipsY = style.overflowY !== "visible";
+    if (!clipsX && !clipsY) continue;
+    const bounds = ancestor.getBoundingClientRect();
+    if (clipsX) {
+      left = Math.max(left, bounds.left);
+      right = Math.min(right, bounds.right);
+    }
+    if (clipsY) {
+      top = Math.max(top, bounds.top);
+      bottom = Math.min(bottom, bounds.bottom);
+    }
+  }
+  return {
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top),
+  };
+}
+
+function measurePopover(
+  popover: HTMLElement | null,
+  header: HTMLElement | null,
+  weekdays: HTMLElement | null,
+  body: HTMLElement | null,
+  grid: HTMLElement | null,
+): PopoverMetrics {
+  if (!popover) {
+    return {
+      naturalHeight: FALLBACK_POPOVER_HEIGHT,
+      chromeHeight: FALLBACK_POPOVER_HEIGHT,
+      gridRowHeight: 0,
+    };
+  }
+  if (popover.offsetWidth === 0 && popover.offsetHeight === 0) {
+    return {
+      naturalHeight: FALLBACK_POPOVER_HEIGHT,
+      chromeHeight: FALLBACK_POPOVER_HEIGHT,
+      gridRowHeight: 0,
+    };
+  }
+  const style = window.getComputedStyle(popover);
+  const chrome =
+    px(style.paddingTop) +
+    px(style.paddingBottom) +
+    px(style.borderTopWidth) +
+    px(style.borderBottomWidth) +
+    (header ? header.offsetHeight + px(window.getComputedStyle(header).marginBottom) : 0);
+  const bodyHeight = body?.scrollHeight ?? FALLBACK_POPOVER_HEIGHT;
+  const weekdayHeight = weekdays?.offsetHeight ?? 0;
+  const gridRowHeight =
+    grid?.querySelector<HTMLElement>(".editorial-date-day")?.offsetHeight ?? 0;
+  return {
+    naturalHeight: Math.max(1, chrome + bodyHeight),
+    chromeHeight: chrome + weekdayHeight,
+    gridRowHeight,
+  };
 }
 
 function isoFromParts(year: number, month: number, day: number): string {
@@ -106,8 +200,13 @@ export function EditorialDatePicker({
   const popoverId = `${baseId}-calendar`;
   const triggerRef = useRef<HTMLInputElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const weekdaysRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
   const cellRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const focusGridRef = useRef(false);
+  const restoreFocusAfterBusyRef = useRef(false);
   const [open, setOpen] = useState(false);
   const [focusNonce, setFocusNonce] = useState(0);
 
@@ -128,8 +227,26 @@ export function EditorialDatePicker({
     const trigger = triggerRef.current;
     if (!trigger) return;
     const rect = trigger.getBoundingClientRect();
-    const viewportWidth = window.innerWidth || 1024;
-    const viewportHeight = window.innerHeight || 768;
+    const viewportWidth =
+      document.documentElement.clientWidth || window.innerWidth || 1024;
+    const viewportHeight =
+      document.documentElement.clientHeight || window.innerHeight || 768;
+    const hasLayoutBox = rect.width > 0 && rect.height > 0;
+    if (hasLayoutBox) {
+      const visible = visibleTriggerBounds(
+        trigger,
+        rect,
+        viewportWidth,
+        viewportHeight,
+      );
+      if (visible.width <= 0 || visible.height <= 0) {
+        // Scrolled fully behind a clipping container: close without moving
+        // focus or scrolling, so the user's scroll position stays intact.
+        setOpen(false);
+        return;
+      }
+    }
+
     const popover = popoverRef.current;
     const width = Math.min(
       popover?.offsetWidth || FALLBACK_POPOVER_WIDTH,
@@ -141,27 +258,82 @@ export function EditorialDatePicker({
     }
     if (left < VIEWPORT_MARGIN) left = VIEWPORT_MARGIN;
 
+    const metrics = measurePopover(
+      popover,
+      headerRef.current,
+      weekdaysRef.current,
+      bodyRef.current,
+      gridRef.current,
+    );
+    const desiredHeight = Math.min(metrics.naturalHeight, MAX_POPOVER_HEIGHT);
     const belowSpace = Math.max(
-      MIN_POPOVER_HEIGHT,
-      viewportHeight - rect.bottom - POPOVER_GAP - VIEWPORT_MARGIN,
+      0,
+      viewportHeight - VIEWPORT_MARGIN - rect.bottom - POPOVER_GAP,
     );
     const aboveSpace = Math.max(
-      MIN_POPOVER_HEIGHT,
+      0,
       rect.top - POPOVER_GAP - VIEWPORT_MARGIN,
     );
-    const naturalHeight = popover?.scrollHeight || FALLBACK_POPOVER_HEIGHT;
-    const placement =
-      naturalHeight > belowSpace && aboveSpace > belowSpace ? "above" : "below";
-    const available = placement === "above" ? aboveSpace : belowSpace;
-    const maxHeight = Math.max(
-      MIN_POPOVER_HEIGHT,
-      Math.min(MAX_POPOVER_HEIGHT, available),
+    const viewportHeightBudget = Math.max(
+      0,
+      viewportHeight - VIEWPORT_MARGIN * 2,
     );
-    const renderedHeight = Math.min(naturalHeight, maxHeight);
-    const top =
-      placement === "above"
-        ? Math.max(VIEWPORT_MARGIN, rect.top - POPOVER_GAP - renderedHeight)
-        : rect.bottom + POPOVER_GAP;
+
+    let placement: "below" | "above";
+    let top: number;
+    let maxHeight: number;
+    if (desiredHeight <= belowSpace) {
+      placement = "below";
+      maxHeight = Math.min(MAX_POPOVER_HEIGHT, belowSpace);
+      top = rect.bottom + POPOVER_GAP;
+    } else if (desiredHeight <= aboveSpace) {
+      placement = "above";
+      maxHeight = Math.min(MAX_POPOVER_HEIGHT, aboveSpace);
+      const renderedHeight = Math.min(metrics.naturalHeight, maxHeight);
+      top = Math.max(
+        VIEWPORT_MARGIN,
+        rect.top - POPOVER_GAP - renderedHeight,
+      );
+    } else {
+      const bestPlacement = belowSpace >= aboveSpace ? "below" : "above";
+      const bestSpace = Math.max(belowSpace, aboveSpace);
+      const minUsableHeight = Math.min(
+        desiredHeight,
+        metrics.chromeHeight + metrics.gridRowHeight * 2,
+      );
+      if (bestSpace > 0 && bestSpace >= minUsableHeight) {
+        placement = bestPlacement;
+        maxHeight = Math.min(MAX_POPOVER_HEIGHT, bestSpace);
+        if (placement === "below") {
+          top = rect.bottom + POPOVER_GAP;
+        } else {
+          const renderedHeight = Math.min(metrics.naturalHeight, maxHeight);
+          top = Math.max(
+            VIEWPORT_MARGIN,
+            rect.top - POPOVER_GAP - renderedHeight,
+          );
+        }
+      } else {
+        // Tiny windows leave too little room above or below the trigger.
+        // Clamp the popover inside the viewport (even if it overlaps the
+        // trigger) so the header and a scrollable day grid remain reachable.
+        placement = bestPlacement;
+        maxHeight = Math.min(MAX_POPOVER_HEIGHT, viewportHeightBudget);
+        const renderedHeight = Math.min(metrics.naturalHeight, maxHeight);
+        const preferredTop =
+          placement === "below"
+            ? rect.bottom + POPOVER_GAP
+            : rect.top - POPOVER_GAP - renderedHeight;
+        const maxTop = Math.max(
+          VIEWPORT_MARGIN,
+          viewportHeight - VIEWPORT_MARGIN - renderedHeight,
+        );
+        top = Math.max(
+          VIEWPORT_MARGIN,
+          Math.min(preferredTop, maxTop),
+        );
+      }
+    }
     setPosition({ left, top, maxHeight, placement });
   }, []);
 
@@ -189,6 +361,7 @@ export function EditorialDatePicker({
   }
 
   function selectDate(iso: string) {
+    restoreFocusAfterBusyRef.current = true;
     setOpen(false);
     triggerRef.current?.focus();
     onChange(iso);
@@ -205,6 +378,7 @@ export function EditorialDatePicker({
     setViewYear(nextYear);
     setViewMonth(nextMonth);
     setActiveDate(isoFromParts(nextYear, nextMonth, day));
+    requestGridFocus();
   }
 
   function commitActiveDate(nextIso: string) {
@@ -246,7 +420,13 @@ export function EditorialDatePicker({
 
   useEffect(() => {
     if (!open) return;
-    const handleViewportChange = () => reposition();
+    const handleViewportChange = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) {
+        return;
+      }
+      reposition();
+    };
     window.addEventListener("resize", handleViewportChange);
     window.addEventListener("scroll", handleViewportChange, true);
     return () => {
@@ -254,6 +434,20 @@ export function EditorialDatePicker({
       window.removeEventListener("scroll", handleViewportChange, true);
     };
   }, [open, reposition]);
+
+  useEffect(() => {
+    if (!open) return;
+    function handlePickerKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeAndRestore();
+    }
+    document.addEventListener("keydown", handlePickerKeyDown, true);
+    return () =>
+      document.removeEventListener("keydown", handlePickerKeyDown, true);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -295,6 +489,17 @@ export function EditorialDatePicker({
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
+
+  // Some date changes hit the Rust store asynchronously and briefly disable
+  // the input. WebKit blurs a disabled element, so restore focus once the
+  // busy state clears instead of dropping the keyboard user on <body>.
+  useEffect(() => {
+    if (!restoreFocusAfterBusyRef.current || disabled) return;
+    restoreFocusAfterBusyRef.current = false;
+    if (document.activeElement !== triggerRef.current) {
+      triggerRef.current?.focus();
+    }
+  });
 
   useEffect(() => {
     if (!open || !focusGridRef.current) return;
@@ -465,10 +670,10 @@ export function EditorialDatePicker({
               }}
               onKeyDown={handlePopoverKeyDown}
             >
-              <div className="editorial-date-header">
+              <div ref={headerRef} className="editorial-date-header">
                 <button
                   type="button"
-                  className="editorial-date-nav"
+                  className="editorial-date-nav editorial-date-nav-prev-year"
                   aria-label="上一年"
                   onClick={() => shiftViewMonth(-12)}
                 >
@@ -476,7 +681,7 @@ export function EditorialDatePicker({
                 </button>
                 <button
                   type="button"
-                  className="editorial-date-nav"
+                  className="editorial-date-nav editorial-date-nav-prev-month"
                   aria-label="上个月"
                   onClick={() => shiftViewMonth(-1)}
                 >
@@ -487,7 +692,7 @@ export function EditorialDatePicker({
                 </p>
                 <button
                   type="button"
-                  className="editorial-date-nav"
+                  className="editorial-date-nav editorial-date-nav-next-month"
                   aria-label="下个月"
                   onClick={() => shiftViewMonth(1)}
                 >
@@ -495,57 +700,64 @@ export function EditorialDatePicker({
                 </button>
                 <button
                   type="button"
-                  className="editorial-date-nav"
+                  className="editorial-date-nav editorial-date-nav-next-year"
                   aria-label="下一年"
                   onClick={() => shiftViewMonth(12)}
                 >
                   »
                 </button>
               </div>
-              <div className="editorial-date-weekdays" aria-hidden="true">
-                {WEEKDAY_LABELS.map((weekday) => (
-                  <span className="editorial-date-weekday" key={weekday}>
-                    {weekday}
-                  </span>
-                ))}
-              </div>
-              <div
-                className="editorial-date-grid"
-                role="group"
-                aria-label={`${viewYear}年${viewMonth}月`}
-              >
-                {cells.map((cell) => {
-                  const parts = parseIsoDate(cell.iso);
-                  if (!parts) return null;
-                  const selected = cell.iso === value;
-                  const today = cell.iso === todayIso;
-                  const active = cell.iso === activeDate;
-                  return (
-                    <button
-                      key={cell.iso}
-                      ref={(element) => {
-                        cellRefs.current[cell.iso] = element;
-                      }}
-                      type="button"
-                      className={`editorial-date-day${
-                        cell.inMonth ? "" : " is-outside"
-                      }${selected ? " is-selected" : ""}${
-                        today ? " is-today" : ""
-                      }`}
-                      aria-label={dateLabel(parts)}
-                      aria-pressed={selected}
-                      aria-current={today ? "date" : undefined}
-                      tabIndex={active ? 0 : -1}
-                      data-date={cell.iso}
-                      onClick={() => selectDate(cell.iso)}
-                      onKeyDown={(event) =>
-                        handleDayKeyDown(event, cell.iso)
-                      }
-                    >
-                      {cell.day}
-                    </button>
-                  );
-                })}
+              <div ref={bodyRef} className="editorial-date-body">
+                <div
+                  ref={weekdaysRef}
+                  className="editorial-date-weekdays"
+                  aria-hidden="true"
+                >
+                  {WEEKDAY_LABELS.map((weekday) => (
+                    <span className="editorial-date-weekday" key={weekday}>
+                      {weekday}
+                    </span>
+                  ))}
+                </div>
+                <div
+                  ref={gridRef}
+                  className="editorial-date-grid"
+                  role="group"
+                  aria-label={`${viewYear}年${viewMonth}月`}
+                >
+                  {cells.map((cell) => {
+                    const parts = parseIsoDate(cell.iso);
+                    if (!parts) return null;
+                    const selected = cell.iso === value;
+                    const today = cell.iso === todayIso;
+                    const active = cell.iso === activeDate;
+                    return (
+                      <button
+                        key={cell.iso}
+                        ref={(element) => {
+                          cellRefs.current[cell.iso] = element;
+                        }}
+                        type="button"
+                        className={`editorial-date-day${
+                          cell.inMonth ? "" : " is-outside"
+                        }${selected ? " is-selected" : ""}${
+                          today ? " is-today" : ""
+                        }`}
+                        aria-label={dateLabel(parts)}
+                        aria-pressed={selected}
+                        aria-current={today ? "date" : undefined}
+                        tabIndex={active ? 0 : -1}
+                        data-date={cell.iso}
+                        onClick={() => selectDate(cell.iso)}
+                        onKeyDown={(event) =>
+                          handleDayKeyDown(event, cell.iso)
+                        }
+                      >
+                        {cell.day}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>,
             document.body,

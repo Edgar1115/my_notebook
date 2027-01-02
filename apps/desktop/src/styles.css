@@ -264,6 +264,7 @@ button:disabled {
 .top-chrome {
   position: relative;
   flex: none;
+  container-type: inline-size;
   max-height: 55vh;
   overflow-y: auto;
   overflow-x: hidden;
@@ -1457,7 +1458,10 @@ button:disabled {
   box-sizing: border-box;
   width: 17rem;
   max-width: calc(100vw - 1rem);
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  container-type: inline-size;
   padding: 0.48rem 0.54rem 0.56rem;
   border: 1px solid var(--ink);
   border-top: 3px double var(--rule);
@@ -1475,17 +1479,35 @@ button:disabled {
 }
 
 .editorial-date-header {
-  display: flex;
+  flex: none;
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  grid-template-areas: "prev-year prev-month title next-month next-year";
   align-items: center;
-  justify-content: space-between;
-  gap: 0.28rem;
+  column-gap: 0.28rem;
   margin-bottom: 0.32rem;
   padding-bottom: 0.36rem;
   border-bottom: 1px solid var(--border);
 }
 
+.editorial-date-nav-prev-year {
+  grid-area: prev-year;
+}
+
+.editorial-date-nav-prev-month {
+  grid-area: prev-month;
+}
+
+.editorial-date-nav-next-month {
+  grid-area: next-month;
+}
+
+.editorial-date-nav-next-year {
+  grid-area: next-year;
+}
+
 .editorial-date-title {
-  flex: 1 1 auto;
+  grid-area: title;
   min-width: 0;
   margin: 0;
   text-align: center;
@@ -1528,6 +1550,22 @@ button:disabled {
 .editorial-date-nav:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+.editorial-date-body {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-tertiary) transparent;
+}
+
+.editorial-date-weekdays {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-raised);
 }
 
 .editorial-date-weekdays,
@@ -2704,12 +2742,113 @@ button:disabled {
   }
 }
 
+/* Editorial date popover header stacks the four navigation buttons under the
+   month title when the popover itself is too narrow for one row. */
+@container (max-width: 13em) {
+  .editorial-date-header {
+    grid-template-columns: repeat(4, auto);
+    grid-template-areas:
+      "title title title title"
+      "prev-year prev-month next-month next-year";
+    justify-content: center;
+    column-gap: 0.34rem;
+    row-gap: 0.28rem;
+  }
+}
+
+/* Tight mastheads (measured in `em` on the top-chrome container) respond to
+   font scaling as well as viewport width: at 200% text, 561-640px windows get
+   the compact one-row masthead instead of overlapping title and date. */
+@container (max-width: 25em) {
+  .window-actions {
+    justify-content: flex-end;
+    gap: 0.3rem;
+    padding-block: 0.12rem 0.1rem;
+  }
+
+  .issue-folio {
+    display: none;
+  }
+
+  .masthead {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.3rem;
+    padding: 0.1rem 0 0.14rem;
+  }
+
+  .masthead-emblem {
+    display: none;
+  }
+
+  .nameplate {
+    flex: 0 0 auto;
+    align-items: flex-start;
+    text-align: left;
+    padding: 0;
+    min-width: 0;
+  }
+
+  .nameplate-kicker {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .nameplate-title {
+    font-size: clamp(1.65rem, 8vw, 2.2rem);
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+
+  .nameplate-subtitle {
+    letter-spacing: 0.16em;
+  }
+
+  .masthead-date-block {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    gap: 0.35rem;
+    padding-left: 0.35rem;
+    border-left: 2px solid var(--rule);
+  }
+
+  .masthead-date,
+  .masthead-status {
+    min-width: 0;
+  }
+
+  .masthead-status > span:last-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: keep-all;
+  }
+
+  .day-number {
+    font-size: 2.7rem;
+  }
+}
+
 @media (max-width: 560px) {
+  .window-actions {
+    justify-content: flex-start;
+    gap: 0.3rem;
+    padding-block: 0.34rem 0.3rem;
+  }
+
+  .issue-folio {
+    display: block;
+  }
+
   .masthead {
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
     gap: 0.4rem 0.6rem;
+    padding: 0.55rem 0 0.58rem;
   }
 
   .masthead-emblem {
@@ -2724,8 +2863,16 @@ button:disabled {
     min-width: 0;
   }
 
+  .nameplate-kicker {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .nameplate-title {
     font-size: clamp(1.8rem, 8vw, 2.2rem);
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: break-word;
   }
 
   .nameplate-subtitle {
@@ -2733,8 +2880,23 @@ button:disabled {
   }
 
   .masthead-date-block {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    gap: 0.55rem;
     padding-left: 0.55rem;
     border-left: 2px solid var(--rule);
+  }
+
+  .masthead-date,
+  .masthead-status {
+    min-width: 0;
+  }
+
+  .masthead-status > span:last-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: keep-all;
   }
 
   .day-number {
