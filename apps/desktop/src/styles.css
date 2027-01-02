@@ -2756,82 +2756,6 @@ button:disabled {
   }
 }
 
-/* Tight mastheads (measured in `em` on the top-chrome container) respond to
-   font scaling as well as viewport width: at 200% text, 561-640px windows get
-   the compact one-row masthead instead of overlapping title and date. */
-@container (max-width: 25em) {
-  .window-actions {
-    justify-content: flex-end;
-    gap: 0.3rem;
-    padding-block: 0.12rem 0.1rem;
-  }
-
-  .issue-folio {
-    display: none;
-  }
-
-  .masthead {
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.3rem;
-    padding: 0.1rem 0 0.14rem;
-  }
-
-  .masthead-emblem {
-    display: none;
-  }
-
-  .nameplate {
-    flex: 0 0 auto;
-    align-items: flex-start;
-    text-align: left;
-    padding: 0;
-    min-width: 0;
-  }
-
-  .nameplate-kicker {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-
-  .nameplate-title {
-    font-size: clamp(1.65rem, 8vw, 2.2rem);
-    max-width: 100%;
-    white-space: normal;
-    overflow-wrap: break-word;
-  }
-
-  .nameplate-subtitle {
-    letter-spacing: 0.16em;
-  }
-
-  .masthead-date-block {
-    flex: 0 1 auto;
-    min-width: 0;
-    max-width: 100%;
-    gap: 0.35rem;
-    padding-left: 0.35rem;
-    border-left: 2px solid var(--rule);
-  }
-
-  .masthead-date,
-  .masthead-status {
-    min-width: 0;
-  }
-
-  .masthead-status > span:last-child {
-    min-width: 0;
-    overflow-wrap: anywhere;
-    word-break: keep-all;
-  }
-
-  .day-number {
-    font-size: 2.7rem;
-  }
-}
-
 @media (max-width: 560px) {
   .window-actions {
     justify-content: flex-start;
@@ -2901,6 +2825,82 @@ button:disabled {
 
   .day-number {
     font-size: 2.95rem;
+  }
+}
+
+/* Tight one-row masthead: triggered by font-scaled container width (`em`) and
+   a physical minimum. It is intentionally placed after the max-width: 560px
+   rule so the mobile stylesheet cannot overwrite it at 559-560px / 200% text. */
+@container (max-width: 25em) and (min-width: 480px) {
+  .window-actions {
+    justify-content: flex-end;
+    gap: 0.3rem;
+    padding-block: 0.12rem 0.1rem;
+  }
+
+  .issue-folio {
+    display: none;
+  }
+
+  .masthead {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.3rem;
+    padding: 0.08rem 0 0.1rem;
+  }
+
+  .masthead-emblem {
+    display: none;
+  }
+
+  .nameplate {
+    flex: 0 0 auto;
+    align-items: flex-start;
+    text-align: left;
+    padding: 0;
+    min-width: 0;
+  }
+
+  .nameplate-kicker {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .nameplate-title {
+    font-size: clamp(1.65rem, 8vw, 2.2rem);
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+
+  .nameplate-subtitle {
+    letter-spacing: 0.16em;
+  }
+
+  .masthead-date-block {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    gap: 0.35rem;
+    padding-left: 0.35rem;
+    border-left: 2px solid var(--rule);
+  }
+
+  .masthead-date,
+  .masthead-status {
+    min-width: 0;
+  }
+
+  .masthead-status > span:last-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: keep-all;
+  }
+
+  .day-number {
+    font-size: 2.7rem;
   }
 }
 

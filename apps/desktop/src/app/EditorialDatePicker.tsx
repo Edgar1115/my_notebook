@@ -59,6 +59,13 @@ interface VisibleBounds {
   height: number;
 }
 
+interface PendingFocusRestore {
+  /** Set once the picker's own input was disabled by this date operation. */
+  sawDisabled: boolean;
+  /** Set when the user deliberately moves focus to another control. */
+  cancelled: boolean;
+}
+
 function px(value: string): number {
   const parsed = Number.parseFloat(value);
   return Number.isFinite(parsed) ? parsed : 0;
@@ -206,7 +213,7 @@ export function EditorialDatePicker({
   const gridRef = useRef<HTMLDivElement>(null);
   const cellRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const focusGridRef = useRef(false);
-  const restoreFocusAfterBusyRef = useRef(false);
+  const pendingFocusRestoreRef = useRef<PendingFocusRestore | null>(null);
   const [open, setOpen] = useState(false);
   const [focusNonce, setFocusNonce] = useState(0);
 
@@ -361,7 +368,12 @@ export function EditorialDatePicker({
   }
 
   function selectDate(iso: string) {
-    restoreFocusAfterBusyRef.current = true;
+    // Scope focus restoration to this particular selection. It is cleared
+    // after the selection render (sync) or once its busy state clears (async).
+    pendingFocusRestoreRef.current = {
+      sawDisabled: false,
+      cancelled: false,
+    };
     setOpen(false);
     triggerRef.current?.focus();
     onChange(iso);
@@ -492,11 +504,40 @@ export function EditorialDatePicker({
 
   // Some date changes hit the Rust store asynchronously and briefly disable
   // the input. WebKit blurs a disabled element, so restore focus once the
-  // busy state clears instead of dropping the keyboard user on <body>.
+  // busy state clears — but only for this selection and only when the user
+  // has not deliberately moved focus to another control in the meantime.
   useEffect(() => {
-    if (!restoreFocusAfterBusyRef.current || disabled) return;
-    restoreFocusAfterBusyRef.current = false;
-    if (document.activeElement !== triggerRef.current) {
+    function handleFocusMove(event: FocusEvent) {
+      const pending = pendingFocusRestoreRef.current;
+      if (!pending) return;
+      const target = event.target as Node | null;
+      if (!target || target === triggerRef.current) return;
+      if (target === document.body || target === document.documentElement) {
+        return;
+      }
+      if (popoverRef.current?.contains(target)) return;
+      pending.cancelled = true;
+    }
+    document.addEventListener("focusin", handleFocusMove, true);
+    return () => document.removeEventListener("focusin", handleFocusMove, true);
+  }, []);
+
+  useEffect(() => {
+    const pending = pendingFocusRestoreRef.current;
+    if (!pending) return;
+    if (disabled) {
+      pending.sawDisabled = true;
+      return;
+    }
+    pendingFocusRestoreRef.current = null;
+    if (!pending.sawDisabled || pending.cancelled) return;
+    const active = document.activeElement;
+    const focusUnclaimed =
+      active === null ||
+      active === document.body ||
+      active === document.documentElement ||
+      active === triggerRef.current;
+    if (focusUnclaimed && active !== triggerRef.current) {
       triggerRef.current?.focus();
     }
   });

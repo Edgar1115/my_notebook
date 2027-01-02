@@ -182,6 +182,16 @@ function dateView(date: string, offsetDays: number): LocalDateView {
   };
 }
 
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function emptyReport(overrides: Partial<MigrationReportView> = {}): MigrationReportView {
   return {
     performed: false,
@@ -4096,6 +4106,111 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     await waitFor(() =>
       expect(screen.getByText("2027年12月24日 · 星期五")).toBeTruthy(),
     );
+  });
+
+  it("keeps focus on a control the user chose while an async date request is pending", async () => {
+    const bridge = makeBridge({ ...baseSnapshot });
+    await renderApp(bridge);
+    const pendingRequest = createDeferred<LocalDateView>();
+    bridge.shiftLocalDate.mockImplementationOnce(() => pendingRequest.promise);
+    const journalDate = screen.getByRole("combobox", {
+      name: "日记日期",
+    }) as HTMLInputElement;
+
+    fireEvent.click(journalDate);
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "选择日期" })).getByRole(
+        "button",
+        { name: "2026年12月24日" },
+      ),
+    );
+    expect(journalDate.disabled).toBe(true);
+
+    const navButton = within(
+      screen.getByRole("navigation", { name: "主导航" }),
+    ).getByRole("button", { name: "合集" });
+    navButton.focus();
+    expect(document.activeElement).toBe(navButton);
+
+    await act(async () => {
+      pendingRequest.resolve(dateView("2026-12-24", 0));
+      await pendingRequest.promise;
+    });
+    await waitFor(() => expect(journalDate.value).toBe("2026-12-24"));
+    expect(journalDate.disabled).toBe(false);
+    expect(document.activeElement).toBe(navButton);
+  });
+
+  it("restores focus to the date input after an async date request disabled it", async () => {
+    const bridge = makeBridge({ ...baseSnapshot });
+    await renderApp(bridge);
+    const pendingRequest = createDeferred<LocalDateView>();
+    bridge.shiftLocalDate.mockImplementationOnce(() => pendingRequest.promise);
+    const journalDate = screen.getByRole("combobox", {
+      name: "日记日期",
+    }) as HTMLInputElement;
+
+    fireEvent.click(journalDate);
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "选择日期" })).getByRole(
+        "button",
+        { name: "2026年12月24日" },
+      ),
+    );
+    expect(journalDate.disabled).toBe(true);
+    // WebKit blurs a focused input when the busy state disables it.
+    journalDate.blur();
+    expect(document.activeElement).not.toBe(journalDate);
+
+    await act(async () => {
+      pendingRequest.resolve(dateView("2026-12-24", 0));
+      await pendingRequest.promise;
+    });
+    await waitFor(() => expect(journalDate.value).toBe("2026-12-24"));
+    expect(journalDate.disabled).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(journalDate));
+
+    fireEvent.keyDown(journalDate, { key: "ArrowDown" });
+    expect(screen.getByRole("dialog", { name: "选择日期" })).toBeTruthy();
+  });
+
+  it("clears focus restoration after a synchronous date selection before unrelated busy changes", async () => {
+    const bridge = makeBridge({ ...baseSnapshot });
+    await renderApp(bridge);
+    const recordDate = screen.getByRole("combobox", {
+      name: "记录日期",
+    }) as HTMLInputElement;
+
+    fireEvent.click(recordDate);
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "选择日期" })).getByRole(
+        "button",
+        { name: "2026年12月24日" },
+      ),
+    );
+    expect(recordDate.value).toBe("2026-12-24");
+    expect(screen.queryByRole("dialog", { name: "选择日期" })).toBeNull();
+
+    const pendingRequest = createDeferred<LocalDateView>();
+    bridge.shiftLocalDate.mockImplementationOnce(() => pendingRequest.promise);
+    fireEvent.click(screen.getByRole("button", { name: "后一天 ›" }));
+    expect(bridge.shiftLocalDate).toHaveBeenLastCalledWith({
+      date: "2026-12-23",
+      offsetDays: 1,
+    });
+    recordDate.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    await act(async () => {
+      pendingRequest.resolve(dateView("2026-12-24", 0));
+      await pendingRequest.promise;
+    });
+    await waitFor(() =>
+      expect(screen.getByText("2026年12月24日 · 星期四")).toBeTruthy(),
+    );
+    expect(recordDate.disabled).toBe(false);
+    expect(document.activeElement).not.toBe(recordDate);
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("assigns, reassigns and cancels task event ownership through the inline palette", async () => {
