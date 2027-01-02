@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import type { JournalCollection, JournalEntryKind } from "@desktodo/contracts";
+import { EditorialDatePicker } from "../../app/EditorialDatePicker";
 import { EditorialSelect, type EditorialSelectOption } from "../../app/EditorialSelect";
 import type { RapidDraft } from "../../app/uiState";
 import type { EventOption } from "./eventOptions";
@@ -220,14 +221,12 @@ export function RapidLogPanel({
       {showRecordDate && kind !== "note" ? (
         <div className="record-date-row">
           <label htmlFor="rapid-record-date">记录日期</label>
-          <input
+          <EditorialDatePicker
             id="rapid-record-date"
-            className="date-picker"
-            type="date"
-            aria-label="记录日期"
+            label="记录日期"
             value={recordDateValue}
             disabled={controlsDisabled}
-            onChange={(event) => onDraftChange({ recordDate: event.target.value })}
+            onChange={(value) => onDraftChange({ recordDate: value })}
           />
         </div>
       ) : null}

@@ -5,6 +5,7 @@ import type {
   JournalSnapshot,
   LocalDateView,
 } from "@desktodo/contracts";
+import { EditorialDatePicker } from "../../app/EditorialDatePicker";
 import {
   monthFromDate,
   type CollectionEditDraft,
@@ -216,14 +217,11 @@ export function DailyLog({
         >
           后一天 ›
         </button>
-        <input
-          type="date"
-          className="date-picker"
-          aria-label="日记日期"
+        <EditorialDatePicker
+          label="日记日期"
           value={dateView.date}
           disabled={busy}
-          onChange={(event) => {
-            const value = event.target.value;
+          onChange={(value) => {
             if (value) onSelectDate(value);
           }}
         />

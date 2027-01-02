@@ -5,6 +5,8 @@ import type {
   JournalMonth,
   TaskActionOptionsView,
 } from "@desktodo/contracts";
+import { EditorialDatePicker } from "../../app/EditorialDatePicker";
+import { EditorialSelect } from "../../app/EditorialSelect";
 import type { CollectionEditDraft } from "../../app/uiState";
 import type { EventOption } from "./eventOptions";
 import type { InlineAction } from "./types";
@@ -298,13 +300,11 @@ export function InlineActionPanel({
         <>
           {action !== "plan" ? (
             <div className="palette-date-row">
-              <input
-                className="date-picker"
-                type="date"
-                aria-label="目标日期"
+              <EditorialDatePicker
+                label="目标日期"
                 value={targetDate}
                 disabled={controlsDisabled}
-                onChange={(event) => setPickedDate(event.target.value)}
+                onChange={(value) => setPickedDate(value)}
               />
               <button
                 type="button"
@@ -321,20 +321,18 @@ export function InlineActionPanel({
             <label className="palette-label" htmlFor={`palette-month-${entry.id}`}>
               目标月份
             </label>
-            <select
+            <EditorialSelect
               id={`palette-month-${entry.id}`}
-              className="date-picker palette-select"
-              aria-label="目标月份"
+              label="目标月份"
+              menuHeading="月份索引 · MONTHS"
               value={String(monthIndex)}
+              options={options.months.map((item, index) => ({
+                value: String(index),
+                label: item.title,
+              }))}
               disabled={controlsDisabled}
-              onChange={(event) => setPickedMonthIndex(Number(event.target.value))}
-            >
-              {options.months.map((item, index) => (
-                <option key={item.iso} value={String(index)}>
-                  {item.title}
-                </option>
-              ))}
-            </select>
+              onChange={(value) => setPickedMonthIndex(Number(value))}
+            />
           </div>
 
           <div className="palette-actions">

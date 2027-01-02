@@ -1624,7 +1624,9 @@ describe("stage 2.2 monthly log and calendar", () => {
       page: "monthly",
     });
     expect(screen.getByLabelText("目标日期")).toHaveProperty("value", "2027-01-01");
-    expect(screen.getByLabelText("目标月份")).toHaveProperty("value", "1");
+    expect(
+      screen.getByRole("combobox", { name: "目标月份" }).textContent,
+    ).toContain("2027年1月");
   });
 });
 
@@ -1828,7 +1830,9 @@ describe("stage 2.2 future log, inline migration and task transitions", () => {
       "value",
       "2026-12-01",
     );
-    expect(within(palette).getByLabelText("目标月份")).toHaveProperty("value", "1");
+    expect(
+      within(palette).getByRole("combobox", { name: "目标月份" }).textContent,
+    ).toContain("2027年2月");
     fireEvent.click(
       within(palette).getByRole("button", { name: "移到该月月日志" }),
     );
@@ -1886,7 +1890,9 @@ describe("stage 2.2 future log, inline migration and task transitions", () => {
       "value",
       "2026-12-24",
     );
-    expect(within(palette).getByLabelText("目标月份")).toHaveProperty("value", "1");
+    expect(
+      within(palette).getByRole("combobox", { name: "目标月份" }).textContent,
+    ).toContain("2027年1月");
     expect(
       within(palette).getByRole("button", { name: "迁移到所选日期" }),
     ).toBeTruthy();
@@ -1897,9 +1903,10 @@ describe("stage 2.2 future log, inline migration and task transitions", () => {
     fireEvent.change(within(palette).getByLabelText("目标日期"), {
       target: { value: "2026-12-25" },
     });
-    fireEvent.change(within(palette).getByLabelText("目标月份"), {
-      target: { value: "2" },
-    });
+    fireEvent.click(
+      within(palette).getByRole("combobox", { name: "目标月份" }),
+    );
+    fireEvent.click(screen.getByRole("option", { name: "2027年2月" }));
     fireEvent.click(
       within(palette).getByRole("button", { name: "迁移到该月未来日志" }),
     );
@@ -1920,7 +1927,9 @@ describe("stage 2.2 future log, inline migration and task transitions", () => {
       "value",
       "2026-12-25",
     );
-    expect(within(retained).getByLabelText("目标月份")).toHaveProperty("value", "2");
+    expect(
+      within(retained).getByRole("combobox", { name: "目标月份" }).textContent,
+    ).toContain("2027年2月");
 
     fireEvent.click(
       within(retained).getByRole("button", { name: "迁移到所选日期" }),
@@ -3929,6 +3938,57 @@ describe("stage 2.4 reflections, full inline editing, rapid pickers and event as
     expect(collectionSelect.getAttribute("aria-expanded")).toBe("true");
     fireEvent.mouseDown(document.body);
     expect(screen.queryByRole("listbox", { name: "条目合集" })).toBeNull();
+  });
+
+  it("opens the editorial date calendar, selects days and supports keyboard navigation", async () => {
+    const bridge = makeBridge({ ...baseSnapshot });
+    await renderApp(bridge);
+    const recordDate = screen.getByRole("combobox", {
+      name: "记录日期",
+    }) as HTMLInputElement;
+    expect(recordDate.value).toBe("2026-12-23");
+
+    fireEvent.click(recordDate);
+    let dialog = screen.getByRole("dialog", { name: "选择日期" });
+    expect(within(dialog).getByText("2026年12月")).toBeTruthy();
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole("button", { name: "2026年12月23日" }),
+    );
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole("button", { name: "2026年12月24日" }),
+    );
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole("button", { name: "2026年12月31日" }),
+    );
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(within(dialog).getByText("2027年1月")).toBeTruthy();
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole("button", { name: "2027年1月1日" }),
+    );
+    fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+    expect(screen.queryByRole("dialog", { name: "选择日期" })).toBeNull();
+    expect(recordDate.value).toBe("2027-01-01");
+
+    fireEvent.click(recordDate);
+    dialog = screen.getByRole("dialog", { name: "选择日期" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "下一年" }));
+    expect(within(dialog).getByText("2028年1月")).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "上个月" }));
+    expect(within(dialog).getByText("2027年12月")).toBeTruthy();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "2027年12月25日" }),
+    );
+    expect(screen.queryByRole("dialog", { name: "选择日期" })).toBeNull();
+    expect(recordDate.value).toBe("2027-12-25");
+
+    fireEvent.click(recordDate);
+    dialog = screen.getByRole("dialog", { name: "选择日期" });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "选择日期" })).toBeNull();
+    expect(recordDate.value).toBe("2027-12-25");
+    expect(document.activeElement).toBe(recordDate);
   });
 
   it("assigns, reassigns and cancels task event ownership through the inline palette", async () => {

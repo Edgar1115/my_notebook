@@ -1091,7 +1091,7 @@ button:disabled {
   color: var(--ink-secondary);
 }
 
-.record-date-row .date-picker {
+.record-date-row .editorial-date-input {
   font-size: 0.74rem;
 }
 
@@ -1373,6 +1373,237 @@ button:disabled {
 
 .editorial-select-option.is-create.is-active .editorial-select-mark {
   color: var(--paper);
+}
+
+/* Editorial date — engraved date field and almanac calendar popup. */
+.editorial-date {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  width: 8.4rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.editorial-date-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 1.72rem;
+  height: auto;
+  margin: 0;
+  padding: 0.18rem 1.62rem 0.18rem 0.46rem;
+  border: 1px solid var(--ink-secondary);
+  border-radius: 0;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 0.73rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.025em;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background-color 90ms linear, border-color 90ms linear;
+}
+
+.editorial-date-input:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--surface-raised);
+}
+
+.editorial-date-input[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.editorial-date-input:disabled {
+  background: var(--paper-shade);
+  border-color: var(--hairline);
+  color: var(--ink-tertiary);
+  opacity: 0.75;
+  cursor: default;
+}
+
+.editorial-date-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.editorial-date-icon {
+  position: absolute;
+  right: 0.44rem;
+  top: 50%;
+  width: 0.92rem;
+  height: 0.92rem;
+  transform: translateY(-50%);
+  fill: none;
+  stroke: var(--ink-secondary);
+  stroke-width: 1.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.editorial-date-input[aria-expanded="true"] + .editorial-date-icon {
+  stroke: var(--accent);
+}
+
+.editorial-date-popover {
+  position: fixed;
+  z-index: 400;
+  box-sizing: border-box;
+  width: 17rem;
+  max-width: calc(100vw - 1rem);
+  overflow-y: auto;
+  padding: 0.48rem 0.54rem 0.56rem;
+  border: 1px solid var(--ink);
+  border-top: 3px double var(--rule);
+  border-radius: 0;
+  background: var(--surface-raised);
+  color: var(--ink);
+  box-shadow: 3px 3px 0 var(--hairline);
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-tertiary) transparent;
+}
+
+.editorial-date-popover[data-placement="above"] {
+  border-top: 1px solid var(--ink);
+  border-bottom: 3px double var(--rule);
+}
+
+.editorial-date-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.28rem;
+  margin-bottom: 0.32rem;
+  padding-bottom: 0.36rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.editorial-date-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  text-align: center;
+  color: var(--ink);
+  font-family: var(--font-headline);
+  font-size: 0.86rem;
+  font-weight: 900;
+  line-height: 1.3;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.editorial-date-nav {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-family: var(--font-headline);
+  font-size: 0.86rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 70ms linear, color 70ms linear,
+    border-color 70ms linear;
+}
+
+.editorial-date-nav:hover:not(:disabled) {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.editorial-date-nav:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.editorial-date-weekdays,
+.editorial-date-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  column-gap: 2px;
+  row-gap: 2px;
+}
+
+.editorial-date-weekday {
+  padding: 0.1rem 0;
+  border-bottom: 1px solid var(--hairline);
+  text-align: center;
+  color: var(--ink-tertiary);
+  font-family: var(--font-ui);
+  font-size: 0.55rem;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.06em;
+}
+
+.editorial-date-grid {
+  margin-top: 0.22rem;
+}
+
+.editorial-date-day {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  height: 1.72rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-headline);
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color 70ms linear, color 70ms linear,
+    border-color 70ms linear;
+}
+
+.editorial-date-day.is-outside {
+  background: var(--surface);
+  color: var(--ink-tertiary);
+  font-weight: 400;
+}
+
+.editorial-date-day:hover,
+.editorial-date-day.is-outside:hover {
+  background: var(--accent-soft);
+  border-color: var(--border);
+}
+
+.editorial-date-day.is-today {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.editorial-date-day.is-selected,
+.editorial-date-day.is-selected:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.editorial-date-day:focus-visible {
+  position: relative;
+  z-index: 1;
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .inline-collection-creator {
@@ -1984,7 +2215,7 @@ button:disabled {
   color: var(--ink-secondary);
 }
 
-.palette-select {
+.palette-month-row .editorial-select {
   flex: 0 1 18rem;
   width: 18rem;
   min-width: 0;
