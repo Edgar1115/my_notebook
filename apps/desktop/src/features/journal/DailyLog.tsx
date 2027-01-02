@@ -179,6 +179,9 @@ export function DailyLog({
   return (
     <section className="page daily-page" aria-label="日记">
       <div className="page-heading">
+        <span className="page-kicker" aria-hidden="true">
+          THE DAILY JOURNAL · 每日手记
+        </span>
         <h2 className="page-title">日记</h2>
         <p className="page-legend">
           快速记录：• 任务　○ 事件　– 笔记 · 状态：× 已完成　~ 已取消　&gt;
@@ -226,40 +229,46 @@ export function DailyLog({
         />
       </div>
 
-      <RapidLogPanel
-        pageDate={dateView.date}
-        draft={draft}
-        onDraftChange={onDraftChange}
-        disabled={!writable}
-        busy={busy}
-        onSubmit={onSubmitRapid}
-        collections={snapshot.collections}
-        eventOptions={eventOptions}
-        onCreateCollection={actions.createCollectionForRapid}
-        focusSignal={rapidFocusSignal}
-      />
+      <div className="daily-front-grid">
+        <div className="daily-lead-column">
+          <RapidLogPanel
+            pageDate={dateView.date}
+            draft={draft}
+            onDraftChange={onDraftChange}
+            disabled={!writable}
+            busy={busy}
+            onSubmit={onSubmitRapid}
+            collections={snapshot.collections}
+            eventOptions={eventOptions}
+            onCreateCollection={actions.createCollectionForRapid}
+            focusSignal={rapidFocusSignal}
+          />
 
-      {feedback ? (
-        <p
-          className={`feedback feedback-${feedback.tone}`}
-          role={feedback.tone === "error" ? "alert" : "status"}
-        >
-          {feedback.text}
-        </p>
-      ) : null}
+          {feedback ? (
+            <p
+              className={`feedback feedback-${feedback.tone}`}
+              role={feedback.tone === "error" ? "alert" : "status"}
+            >
+              {feedback.text}
+            </p>
+          ) : null}
+        </div>
 
-      <DailyReflectionEditor
-        date={dateView.date}
-        savedText={savedReflection}
-        draft={reflectionDraft}
-        writable={writable}
-        busy={busy}
-        writeProtectionTitle={snapshot.writeProtection?.title}
-        onChange={onReflectionChange}
-        onClearDraft={onReflectionClear}
-        onSave={onSaveReflection}
-        onReload={onReloadReflection}
-      />
+        <aside className="daily-aside-column">
+          <DailyReflectionEditor
+            date={dateView.date}
+            savedText={savedReflection}
+            draft={reflectionDraft}
+            writable={writable}
+            busy={busy}
+            writeProtectionTitle={snapshot.writeProtection?.title}
+            onChange={onReflectionChange}
+            onClearDraft={onReflectionClear}
+            onSave={onSaveReflection}
+            onReload={onReloadReflection}
+          />
+        </aside>
+      </div>
 
       <h3 className="section-label">
         {recordTitle}（{dailyEntries.length}）

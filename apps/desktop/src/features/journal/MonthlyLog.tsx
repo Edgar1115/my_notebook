@@ -312,6 +312,9 @@ export function MonthlyLog({
   return (
     <section className="page monthly-page" aria-label="月日志">
       <div className="page-heading">
+        <span className="page-kicker" aria-hidden="true">
+          THE MONTHLY ALMANAC · 月度纪事
+        </span>
         <h2 className="page-title">月日志</h2>
         <p className="page-legend">
           月历中高亮日期已有记录，点击日期可进入当天日记。
@@ -347,41 +350,47 @@ export function MonthlyLog({
         </button>
       </div>
 
-      {calendarError ? (
-        <div className="inline-error" role="alert">
-          <span>无法载入月历：{calendarError}</span>
-          <button
-            type="button"
-            className="pill-button"
-            onClick={() => setCalendarReload((value) => value + 1)}
-          >
-            重试
-          </button>
+      <div className="monthly-lead-grid">
+        <div className="monthly-calendar-column">
+          {calendarError ? (
+            <div className="inline-error" role="alert">
+              <span>无法载入月历：{calendarError}</span>
+              <button
+                type="button"
+                className="pill-button"
+                onClick={() => setCalendarReload((value) => value + 1)}
+              >
+                重试
+              </button>
+            </div>
+          ) : null}
+
+          {calendar ? (
+            <MonthCalendar calendar={calendar} onSelectDate={onOpenDaily} />
+          ) : !calendarError ? (
+            <p className="hint" role="status">
+              正在载入月历…
+            </p>
+          ) : null}
         </div>
-      ) : null}
 
-      {calendar ? (
-        <MonthCalendar calendar={calendar} onSelectDate={onOpenDaily} />
-      ) : !calendarError ? (
-        <p className="hint" role="status">
-          正在载入月历…
-        </p>
-      ) : null}
-
-      <RapidLogPanel
-        pageDate={`${month.year}-${String(month.month).padStart(2, "0")}-01`}
-        draft={draft}
-        onDraftChange={onDraftChange}
-        disabled={!writable}
-        busy={busy}
-        onSubmit={submitMonthly}
-        showRecordDate={false}
-        placeholder="添加月日志条目…"
-        inputLabel="月日志快速记录内容"
-        collections={snapshot.collections}
-        eventOptions={eventOptions}
-        onCreateCollection={actions.createCollectionForRapid}
-      />
+        <div className="monthly-entry-column">
+          <RapidLogPanel
+            pageDate={`${month.year}-${String(month.month).padStart(2, "0")}-01`}
+            draft={draft}
+            onDraftChange={onDraftChange}
+            disabled={!writable}
+            busy={busy}
+            onSubmit={submitMonthly}
+            showRecordDate={false}
+            placeholder="添加月日志条目…"
+            inputLabel="月日志快速记录内容"
+            collections={snapshot.collections}
+            eventOptions={eventOptions}
+            onCreateCollection={actions.createCollectionForRapid}
+          />
+        </div>
+      </div>
 
       {feedback ? (
         <p

@@ -170,6 +170,25 @@ const COLLECTION_RENAME_CONFLICT =
 const COLLECTION_MISSING_CONFLICT =
   "编辑冲突：合集不存在或已被删除，草稿已保留，请重新载入";
 
+function MastheadEmblem() {
+  return (
+    <svg
+      className="masthead-emblem"
+      viewBox="0 0 80 80"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle cx="40" cy="40" r="36" />
+      <circle cx="40" cy="40" r="31" strokeDasharray="1 2.5" />
+      <path d="M40 8v7M22 14l4 6M58 14l-4 6M9 32l7 2M71 32l-7 2" />
+      <path d="M20 50c7-3 14-3 20 0 6-3 13-3 20 0v12c-7-3-14-3-20 0-6-3-13-3-20 0V50Z" />
+      <path d="M40 50v12M25 54c4-1.5 8-1.5 11 0M25 58c4-1.5 8-1.5 11 0M44 54c3-1.5 7-1.5 11 0M44 58c3-1.5 7-1.5 11 0" />
+      <path d="M45 46c4-12 10-21 19-29-2 11-6 21-14 29M45 46l-3 4M50 37l4 1M54 31l4 1M58 25l3 1" />
+      <path d="M40 17l2.5 2.5L40 22l-2.5-2.5L40 17Z" />
+    </svg>
+  );
+}
+
 function SystemNotices({
   snapshot,
   startupReport,
@@ -1840,6 +1859,9 @@ export function App({
     >
       <header className="top-chrome">
         <div className="window-actions" role="toolbar" aria-label="窗口控制">
+          <span className="issue-folio" aria-hidden="true">
+            VOL. I · 手记晨昏刊
+          </span>
           <button
             type="button"
             className={`pill-button window-action-button pin-button${pinned ? " active" : ""}`}
@@ -1870,23 +1892,35 @@ export function App({
           </button>
         </div>
         <div className="masthead">
-          <span className="day-number" aria-hidden="true">
-            {Number(todayDay)}
-          </span>
-          <div className="masthead-date">
-            <span className="weekday">{snapshot.today.weekday}</span>
-            <span className="month">
-              {todayYear}年{Number(todayMonth)}月
+          <MastheadEmblem />
+          <div className="nameplate">
+            <span className="nameplate-kicker" aria-hidden="true">
+              THE DAILY LEDGER
             </span>
-            <span className="masthead-status">
-              <span className="status-dot" aria-hidden="true" />
-              <span>{mastheadStatus(snapshot, activeTab)}</span>
+            <span className="nameplate-title">Desk Todo</span>
+            <span className="nameplate-subtitle" aria-hidden="true">
+              桌面手记 · 晨昏刊
             </span>
+          </div>
+          <div className="masthead-date-block">
+            <span className="day-number" aria-hidden="true">
+              {Number(todayDay)}
+            </span>
+            <div className="masthead-date">
+              <span className="weekday">{snapshot.today.weekday}</span>
+              <span className="month">
+                {todayYear}年{Number(todayMonth)}月
+              </span>
+              <span className="masthead-status">
+                <span className="status-dot" aria-hidden="true" />
+                <span>{mastheadStatus(snapshot, activeTab)}</span>
+              </span>
+            </div>
           </div>
         </div>
 
         <nav className="primary-tabs" aria-label="主导航">
-          {PRIMARY_TABS.map((tab) => (
+          {PRIMARY_TABS.map((tab, index) => (
             <button
               key={tab.id}
               type="button"
@@ -1897,7 +1931,10 @@ export function App({
                 dispatch({ type: "setPrimaryTab", tab: tab.id });
               }}
             >
-              {tab.label}
+              <span className="nav-index" aria-hidden="true">
+                {String(index + 1).padStart(2, "0")}
+              </span>
+              <span>{tab.label}</span>
             </button>
           ))}
         </nav>
@@ -1965,7 +2002,7 @@ export function App({
           {activeTab === "journal" ? (
           <>
             <nav className="journal-tabs" aria-label="日志视图">
-              {JOURNAL_MODES.map((mode) => (
+              {JOURNAL_MODES.map((mode, index) => (
                 <button
                   key={mode.id}
                   type="button"
@@ -1976,7 +2013,10 @@ export function App({
                     setFeedback(null);
                   }}
                 >
-                  {mode.label}
+                  <span className="journal-tab-index" aria-hidden="true">
+                    {String(index + 1).padStart(2, "0")}
+                  </span>
+                  <span>{mode.label}</span>
                 </button>
               ))}
             </nav>

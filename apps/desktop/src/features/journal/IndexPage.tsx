@@ -91,6 +91,9 @@ export function IndexPage({
   return (
     <section className="page index-page" aria-label="索引">
       <div className="page-heading">
+        <span className="page-kicker" aria-hidden="true">
+          THE GENERAL INDEX · 总索引
+        </span>
         <h2 className="page-title">索引</h2>
         <p className="page-legend">
           自动汇总所有日志、合集与反思，不需要手动维护；点击「打开」即可跳转。

@@ -60,9 +60,14 @@ export function AppearanceSettingsDialog({
         aria-label="外观设置"
       >
         <header className="appearance-dialog-header">
-          <h2 id={titleId} className="appearance-dialog-title">
-            外观设置
-          </h2>
+          <div className="appearance-dialog-heading">
+            <span className="page-kicker" aria-hidden="true">
+              EDITORIAL OFFICE · 版务设置
+            </span>
+            <h2 id={titleId} className="appearance-dialog-title">
+              外观设置
+            </h2>
+          </div>
           <button
             type="button"
             className="pill-button appearance-done"

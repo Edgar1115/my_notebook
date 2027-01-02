@@ -210,7 +210,7 @@ export function FutureLog({
     );
   }
 
-  function renderCard(monthInfo: MonthInfoView) {
+  function renderCard(monthInfo: MonthInfoView, index: number) {
     const entries = monthEntries(monthInfo.month);
     const scope = futureDraftScope(monthInfo.month);
     const draft = drafts[scope] ?? EMPTY_RAPID_DRAFT;
@@ -221,7 +221,12 @@ export function FutureLog({
         key={monthInfo.iso}
       >
         <div className="future-month-header">
-          <h3 className="future-month-title">{monthInfo.title}</h3>
+          <div className="future-month-heading-group">
+            <span className="future-month-index" aria-hidden="true">
+              {String(index + 1).padStart(2, "0")}
+            </span>
+            <h3 className="future-month-title">{monthInfo.title}</h3>
+          </div>
           {entries.length > 0 ? (
             <span className="future-month-count">{entries.length} 条</span>
           ) : null}
@@ -323,6 +328,9 @@ export function FutureLog({
   return (
     <section className="page future-page" aria-label="未来日志">
       <div className="page-heading">
+        <span className="page-kicker" aria-hidden="true">
+          THE FORWARD ALMANAC · 未来日程
+        </span>
         <h2 className="page-title">未来日志</h2>
         <p className="page-legend">
           按月份安排将来的任务、事件和笔记；用「移到」可把到期的条目移入某天或月日志。
@@ -383,7 +391,9 @@ export function FutureLog({
       ) : null}
 
       {range ? (
-        <div className="future-cards">{range.months.map(renderCard)}</div>
+        <div className="future-cards">
+          {range.months.map((monthInfo, index) => renderCard(monthInfo, index))}
+        </div>
       ) : !rangeError ? (
         <p className="hint" role="status">
           正在载入未来月份…

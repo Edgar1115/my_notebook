@@ -163,6 +163,10 @@ export function RapidLogPanel({
 
   return (
     <section className="rapid-panel" aria-label="快速记录">
+      <p className="rapid-kicker" aria-hidden="true">
+        <span>速记栏</span>
+        <span>QUICK DESK</span>
+      </p>
       {showKindSelector ? (
         <div className="kind-row">
           <div className="kind-buttons" role="group" aria-label="条目类型">

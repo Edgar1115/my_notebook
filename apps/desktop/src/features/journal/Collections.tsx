@@ -538,6 +538,9 @@ export function Collections({
   return (
     <section className="page collections-page" aria-label="合集">
       <div className="page-heading">
+        <span className="page-kicker" aria-hidden="true">
+          THE COLLECTED LEDGER · 合集档案
+        </span>
         <h2 className="page-title">合集</h2>
         <p className="page-legend">
           把相关的任务、事件和笔记汇聚到一起；日志条目加入合集只做引用，不会复制内容。
